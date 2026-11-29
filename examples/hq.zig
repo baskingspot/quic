@@ -65,7 +65,15 @@ var test_server: Endpoint = undefined;
 
 /// A server listening and a client to connect, over the endpoints `client` and
 /// `server`, which are file-scope variables because an endpoint must not move.
-fn PairOf(comptime E: type, comptime client: *E, comptime server: *E) type {
+/// `options` is what both ends advertise: a test that wants a different idle
+/// timeout names it per pair rather than changing `parameters` under every
+/// other test.
+fn PairOf(
+    comptime E: type,
+    comptime client: *E,
+    comptime server: *E,
+    comptime options: quic.TransportParameters,
+) type {
     return struct {
         const Self = @This();
 
@@ -106,7 +114,7 @@ fn PairOf(comptime E: type, comptime client: *E, comptime server: *E) type {
                 .certificate = @embedFile("tls_server_crt"),
                 .key = @embedFile("tls_server_key"),
                 .alpn = &.{alpn},
-                .parameters = parameters,
+                .parameters = options,
             });
         }
 
@@ -128,7 +136,7 @@ fn PairOf(comptime E: type, comptime client: *E, comptime server: *E) type {
                 .peer = peer,
                 .alpn = &.{alpn},
                 .trust = .insecure,
-                .parameters = parameters,
+                .parameters = options,
             });
         }
 
@@ -148,7 +156,7 @@ fn PairOf(comptime E: type, comptime client: *E, comptime server: *E) type {
     };
 }
 
-const Pair = PairOf(Endpoint, &test_client, &test_server);
+const Pair = PairOf(Endpoint, &test_client, &test_server, parameters);
 
 /// The server half of an exchange: accept, read the request to its FIN,
 /// answer, and wait for the client to close.
@@ -620,7 +628,7 @@ const LossSizing = quic_io.Sizing(.{ .stream_ring = 16384 });
 const LossEndpoint = quic_io.Endpoint(LossSizing);
 var loss_client: LossEndpoint = undefined;
 var loss_server: LossEndpoint = undefined;
-const LossPair = PairOf(LossEndpoint, &loss_client, &loss_server);
+const LossPair = PairOf(LossEndpoint, &loss_client, &loss_server, parameters);
 
 /// What the server answers under loss: the whole stream ring, and no byte
 /// equal to its neighbor, so a range delivered twice or at the wrong offset
@@ -1188,4 +1196,63 @@ test "RFC 9000 §4.6, a peer that opens what it may and closes nothing cannot ma
     try io.sleep(.fromMilliseconds(settle_ms), .awake);
     try testing.expectEqual(@as(u32, 3), poolCapacity(&test_server, io));
     connection.close(io);
+}
+
+// -- The idle timeout ----------------------------------------------------------
+//
+// §10.1: a connection with nothing to send ends after its idle timeout, counted
+// from the last packet that opened. The symptom in `baskingspot/quic#8` was the
+// opposite: two endpoints that had nothing to say acknowledged each other's
+// ACK-only packets, every one of those answers restarted the peer's timer, and
+// the application waited on a connection that would never end.
+
+/// A few hundred milliseconds, for the whole test. The handshake over loopback
+/// finishes in a few, so this leaves it two orders of magnitude of room and
+/// still costs the suite a third of a second.
+const idle_ms = 300;
+
+/// Both ends, because the effective timeout is the smaller of the two nonzero
+/// ones: naming it on one end would measure the other.
+const idle_parameters: quic.TransportParameters = .{ .max_idle_timeout = idle_ms };
+
+/// Five idle timeouts, so both timers have fired with room to spare. Closing
+/// the connections turns a regression into a failed assertion rather than a
+/// test job that never returns.
+const idle_watchdog_ms = 5 * idle_ms;
+
+const IdlePair = PairOf(Endpoint, &test_client, &test_server, idle_parameters);
+
+/// The http driver's watchdog, for the reason it exists there: a wait on a
+/// connection that is kept alive forever still looks like a passing test.
+/// Closing both ends returns `error.ConnectionClosed` to the waiters, which is
+/// not `error.IdleTimeout`, so the test fails in bounded time.
+fn idleWatchdog(io: Io, connections: []const quic_io.Connection) Io.Cancelable!void {
+    try io.sleep(.fromMilliseconds(idle_watchdog_ms), .awake);
+    for (connections) |connection| connection.close(io);
+}
+
+test "RFC 9000 §10.1, two endpoints with nothing to say reach the idle timeout" {
+    var pair: IdlePair = undefined;
+    try pair.init();
+    defer pair.deinit();
+    const io = pair.io;
+
+    var accepting = try io.concurrent(Endpoint.accept, .{ &test_server, io });
+    defer _ = accepting.cancel(io) catch {};
+    const client = try pair.connect();
+    const server = try accepting.await(io);
+
+    // From here neither application writes, reads, opens, or closes anything:
+    // the only packets either endpoint can compose are acknowledgments.
+    const connections = [_]quic_io.Connection{ client, server };
+    var guard = try io.concurrent(idleWatchdog, .{ io, &connections });
+    defer guard.cancel(io) catch {};
+
+    // §10.1 is the application's failure, not a quiet stop: every waiter on
+    // the connection gets what `Core.onTimers` recorded. With the ACK-only
+    // regression, each acknowledgment is answered with another, `received_at`
+    // moves every few milliseconds, and these waits end only on the watchdog's
+    // `error.ConnectionClosed`.
+    try testing.expectError(error.IdleTimeout, client.acceptStream(io));
+    try testing.expectError(error.IdleTimeout, server.acceptStream(io));
 }
