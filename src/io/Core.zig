@@ -1605,10 +1605,22 @@ test "RFC 9002 §6.1.2, a loss timer's STREAM data leaves in the same turn, with
     // threshold passes; and then nothing is left in flight to arm a probe.
     var ping: [64]u8 = undefined;
     const length = try f.core.conn.writeFrames(.app, &.{0x01}, &ping, .data(f.core.clock()));
+    // §5.2: the first sample *sets* the estimate, so it cannot be seeded. Give
+    // the ping a 300 ms round trip on the machine's own clock instead. A
+    // loopback round trip is microseconds, which leaves the loss delay at the
+    // 1 ms granularity and lets a slow scheduler declare packet 0 lost at the
+    // ACK, before the timer this test is about can ever be armed.
+    f.core.origin = Io.Timestamp.subDuration(f.core.origin, .fromMilliseconds(300));
     try f.acknowledge(ping[0..length]);
     const due = f.core.recovery.deadline(f.core.conn.recoveryOptions());
     try testing.expectEqual(Recovery.TimerKind.loss, due.kind);
-    try io.sleep(.fromNanoseconds(@intCast(due.at -| f.core.clock() + 1)), .awake);
+
+    // Advance the machine's clock to the deadline rather than sleeping to it:
+    // the clock reads `origin`, so moving that back moves now forward, and the
+    // turn below is the same one every run.
+    const ahead: Io.Duration = .fromNanoseconds(@intCast(due.at -| f.core.clock() + 1));
+    f.core.origin = Io.Timestamp.subDuration(f.core.origin, ahead);
+    try testing.expect(f.core.clock() >= due.at);
 
     // One turn of the sender fires the timer, and the bytes go again before it
     // parks: not at the next wake, which here would never come. They are no
