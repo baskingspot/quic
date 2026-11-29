@@ -595,7 +595,11 @@ fn reclaim(self: *Core, index: u16) void {
     const entry = &self.conn.streams[index];
     if (entry.canRecv()) drain(&entry.recv);
     self.conn.closeStream(idOf(entry)) catch return;
-    slot.* = .{ .generation = slot.generation };
+    // A writer can still be registered on `changed` until it returns from its
+    // wait. Keep the condition alive; only the slot's bookkeeping resets.
+    slot.handle = .none;
+    slot.owe_reset = false;
+    slot.owe_stop = false;
 }
 
 fn drain(recv: *quic.ReceiveStream) void {
