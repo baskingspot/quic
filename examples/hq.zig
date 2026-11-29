@@ -732,7 +732,7 @@ test "a local send shutdown wakes a writer blocked by flow control" {
     var serving = try io.concurrent(acceptSilentlyLoss, .{io});
     defer serving.cancel(io) catch {};
     const connection = try pair.connect();
-    const stream = try sendRequest(connection, io);
+    const stream = try connection.openStream(io, .bidi);
     var writing = try io.concurrent(writeAll, .{ stream, io, &streaming_body });
 
     // The first ring is acknowledged and reused. The second fills the peer's
@@ -749,7 +749,7 @@ test "a local send shutdown wakes a writer blocked by flow control" {
     try testing.expectError(error.StreamClosed, writing.await(io));
     stream.close(io);
 
-    const second = try sendRequest(connection, io);
+    const second = try connection.openStream(io, .bidi);
     var second_writing = try io.concurrent(writeAll, .{ second, io, &streaming_body });
     try io.sleep(.fromMilliseconds(25), .awake);
     second.close(io);
