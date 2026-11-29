@@ -1168,10 +1168,12 @@ const LossFixture = struct {
     recv_buffer: [64]u8 = undefined,
     server_send_buffer: [64]u8 = undefined,
     server_recv_buffer: [64]u8 = undefined,
+    server_send_buffer_b: [64]u8 = undefined,
+    server_recv_buffer_b: [64]u8 = undefined,
     stream_slots: [1]quic.StreamTable.Slot = undefined,
     streams: [1]Conn.Stream = undefined,
-    server_stream_slots: [1]quic.StreamTable.Slot = undefined,
-    server_streams: [1]Conn.Stream = undefined,
+    server_stream_slots: [2]quic.StreamTable.Slot = undefined,
+    server_streams: [2]Conn.Stream = undefined,
     datagram_in: [1500]u8 = undefined,
     datagram_out: [1500]u8 = undefined,
     plaintext: [1500]u8 = undefined,
@@ -1183,7 +1185,7 @@ const LossFixture = struct {
     written: [Conn.stream_frames_per_packet]Conn.Written = undefined,
     slots: [1]Slot = undefined,
     records: [8]Record = undefined,
-    parameter_bytes: [3][64]u8 = undefined,
+    parameter_bytes: [2][64]u8 = undefined,
 
     const client_id = [_]u8{0xc1};
     const server_id = [_]u8{0x5e};
@@ -1249,22 +1251,42 @@ const LossFixture = struct {
         errdefer socket.close(io);
 
         // Each stub stands in for TLS: the same secrets on both ends, and the
-        // other end's transport parameters. The server grants one stream.
+        // other end's transport parameters. The server grants one stream of
+        // each kind, and a 64-byte window on one.
         const client_parameters = self.encode(0, .client, .{ .initial_source_connection_id = &client_id });
         const both: quic.handshake.Secrets = .{ .client = &secrets[0], .server = &secrets[1] };
         const app: quic.handshake.Secrets = .{ .client = &secrets[2], .server = &secrets[3] };
         const server_parameters = self.encode(1, .server, .{
             .original_destination_connection_id = &server_id,
             .initial_source_connection_id = &server_id,
-            .initial_max_data = 64,
+            // Room for the 64-byte ring and a frame header: the connection
+            // window is spent on headers too, so exactly 64 would split the
+            // write across two packets.
+            .initial_max_data = 256,
             .initial_max_stream_data_bidi_remote = 64,
+            .initial_max_stream_data_uni = 64,
             .initial_max_streams_bidi = 1,
+            .initial_max_streams_uni = 1,
         });
         self.client_stub = .{ .handshake_secrets = both, .app_secrets = app, .peer_parameters = server_parameters };
         self.server_stub = .{ .handshake_secrets = both, .app_secrets = app, .peer_parameters = client_parameters };
 
         self.streams = .{.{ .send_buffer = &self.send_buffer, .recv_buffer = &self.recv_buffer }};
-        self.server_streams = .{.{ .send_buffer = &self.server_send_buffer, .recv_buffer = &self.server_recv_buffer }};
+        // The server's window is what the client may send it, so the bytes a
+        // test writes from the client land in the server's ring. One stream of
+        // each kind needs one entry each.
+        self.server_streams = .{
+            .{
+                .send_buffer = &self.server_send_buffer,
+                .recv_buffer = &self.server_recv_buffer,
+                .recv_limit_bytes = 64,
+            },
+            .{
+                .send_buffer = &self.server_send_buffer_b,
+                .recv_buffer = &self.server_recv_buffer_b,
+                .recv_limit_bytes = 64,
+            },
+        };
         self.core.init(.{
             .io = io,
             .socket = socket,
@@ -1295,11 +1317,11 @@ const LossFixture = struct {
             .stream_slots = &self.server_stream_slots,
             .streams = &self.server_streams,
             .max_streams_bidi = 1,
-            .transport_parameters = self.encode(2, .server, .{
-                .original_destination_connection_id = &server_id,
-                .initial_source_connection_id = &server_id,
-                .initial_max_streams_bidi = 1,
-            }),
+            .max_streams_uni = 1,
+            .receive_limit = 256,
+            // The same bytes the client's stub was handed, so the fixture cannot
+            // advertise one window and hold another.
+            .transport_parameters = server_parameters,
         });
         try self.server.installSpaces();
     }
@@ -1310,6 +1332,15 @@ const LossFixture = struct {
         self.observer.close(io);
         self.threaded.deinit();
         self.* = undefined;
+    }
+
+    /// Send what the core owes, and feed back what the server acknowledges.
+    fn exchange(self: *LossFixture, io: Io) !void {
+        _ = try self.core.turn();
+        var datagram: [1500]u8 = undefined;
+        const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } };
+        const message = try self.observer.receiveTimeout(io, &datagram, timeout);
+        try self.acknowledge(message.data);
     }
 
     /// Hand the server a datagram, and the core what the server acknowledges.
@@ -1329,28 +1360,194 @@ const LossFixture = struct {
 
 /// File scope: the fixture holds two machines, which must not move.
 var loss_fixture: LossFixture = .{};
+var reclaim_fixture: LossFixture = .{};
 
-test "a reclaimed slot keeps its condition until the waiter returns" {
-    var threaded: Io.Threaded = .init_single_threaded;
-    defer threaded.deinit();
-    const io = threaded.io();
-    var slot: Slot = .{ .handle = .released, .generation = 7 };
+/// The handle above the core. These tests drive `Stream.write`, because that is
+/// what registers on the condition in production; the core alone cannot show
+/// the call site they pin.
+const Stream = @import("../io.zig").Stream;
 
-    // Register one waiter, then signal it. Reclaiming the slot must preserve
-    // both until the waiter consumes the signal and returns.
-    _ = slot.changed.state.fetchAdd(.{ .waiters = 1, .signals = 0 }, .monotonic);
-    slot.changed.broadcast(io);
-    resetSlot(&slot);
+/// An `Io` that is the real one with one entry changed: a `futexWait` on the one
+/// futex a test names is held after it wakes, until the test lets it go. That is
+/// the boundary `Io.Condition` crosses between its wake and consuming the
+/// signal, and there is no other place to stand on it: the waiter is inside
+/// `wait`, with the connection's mutex already let go.
+///
+/// Every other entry is the real vtable's, handed the real userdata, so nothing
+/// but the watched wait changes and the code under test cannot tell this is here.
+const GatedIo = struct {
+    real: Io = undefined,
+    vtable: Io.VTable = undefined,
+    /// The futex whose waits are held, or null for none.
+    watched: ?*const u32 = null,
+    /// Waiters that have entered the watched wait, so a signal can find them.
+    parked: std.atomic.Value(u32) = .init(0),
+    /// Waiters that woke and are held before consuming their signal.
+    held: std.atomic.Value(u32) = .init(0),
+    /// The test's hand on the held waiters: releasing bumps it.
+    gate: std.atomic.Value(u32) = .init(0),
+
+    /// This fake's vtable over the real userdata: every entry but the watched
+    /// wait is the real implementation, and it needs the pointer it was built
+    /// with. `self` is the file-scope `gated`, which the override also uses.
+    fn io(self: *GatedIo) Io {
+        return .{ .userdata = self.real.userdata, .vtable = &self.vtable };
+    }
+
+    fn wait(_: ?*anyopaque, ptr: *const u32, expected: u32, timeout: Io.Timeout) Io.Cancelable!void {
+        const self = &gated;
+        const watched = self.watched orelse return self.real.futexWaitTimeout(u32, ptr, expected, timeout);
+        if (ptr != watched) return self.real.futexWaitTimeout(u32, ptr, expected, timeout);
+        // A condition registers its waiter before it unlocks and gets here, so
+        // a broadcast from this point finds it. That is the order a test needs.
+        self.announce(&self.parked);
+        try self.real.futexWaitTimeout(u32, ptr, expected, timeout);
+        // Woken, and not yet consumed: hold until the test says go. The gate is
+        // read before the hold is announced, because the test releases it as
+        // soon as it sees the hold: a version read after that would match the
+        // release and sleep through it.
+        const version = self.gate.load(.acquire);
+        self.announce(&self.held);
+        while (self.gate.load(.acquire) == version) try self.real.futexWait(u32, &self.gate.raw, version);
+    }
+
+    /// Bump `counter` and wake whoever waits for it, which is the test.
+    fn announce(self: *GatedIo, counter: *std.atomic.Value(u32)) void {
+        _ = counter.fetchAdd(1, .release);
+        self.real.futexWake(u32, &counter.raw, 1);
+    }
+
+    /// Let every held waiter go.
+    fn release(self: *GatedIo) void {
+        self.announce(&self.gate);
+    }
+
+    /// Put the real vtable in place with the watched wait replaced.
+    fn arm(real: Io, watched: *const u32) void {
+        gated = .{ .real = real, .watched = watched, .vtable = real.vtable.* };
+        gated.vtable.futexWait = wait;
+    }
+};
+
+/// File scope: where the fake in `GatedIo.arm` lives, so the pointer it hands
+/// out outlives the test's stack.
+var gated: GatedIo = .{};
+
+/// Wait until `counter` leaves `from`. The gated `Io` wakes on every bump, and a
+/// bump between the load and the wait makes the wait return at once.
+///
+/// Bounded: if the writer never gets there the fixture broke, and a test that
+/// hangs is worse than one that fails.
+fn awaitCounter(io: Io, counter: *std.atomic.Value(u32), from: u32) !void {
+    const deadline = Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake });
+    while (counter.load(.acquire) == from) {
+        try io.futexWaitTimeout(u32, &counter.raw, from, .{ .deadline = deadline });
+        if (counter.load(.acquire) == from and deadline.untilNow(io).raw.nanoseconds >= 0) {
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+/// A writer parked in its stream's condition and held after the wake that frees
+/// the ring, on a slot production reclamation has already freed.
+const Suspended = struct {
+    io: Io,
+    writer: Io.Future(Stream.WriteError!usize),
+    slot: *Slot,
+};
+
+/// Steps 1 to 4: fill the send ring so `Stream.write` parks, let the peer
+/// acknowledge the bytes, hold the writer after its wake but before it consumes
+/// the signal, then finish the stream, acknowledge that, and release the handle.
+fn parkWriter(real: Io, f: *LossFixture) !Suspended {
+    // A one-way stream this endpoint opened: the send half is the whole stream,
+    // so only its FIN has to be acknowledged before the slot can go back.
+    const id = (stream_id.Kind{ .initiator = .client, .direction = .uni }).at(0) catch unreachable;
+    const entry = try f.core.conn.openStream(id);
+    const index = f.core.indexOf(entry);
+    const handle = f.core.hold(index);
+    const slot = &f.core.storage.slots[index];
+    const stream: Stream = .{ .core = &f.core, .index = index, .generation = handle.generation, .id = handle.id };
+
+    // The core's broadcasts go through the same `Io` as the waiter's park, so
+    // the wake the test holds is the production one.
+    GatedIo.arm(real, &slot.changed.epoch.raw);
+    const io = gated.io();
+    f.core.io = io;
+
+    // 1. Fill the ring, so the next write has nowhere to put a byte and parks.
+    const payload = @as([64]u8, @splat(0x5a));
+    try testing.expectEqual(f.send_buffer.len, payload.len);
+    try testing.expectEqual(payload.len, try stream.tryWrite(io, &payload));
+    var writer = try io.concurrent(Stream.write, .{ stream, io, "x" });
+    errdefer _ = writer.cancel(io) catch {};
+    try awaitCounter(io, &gated.parked, 0);
+
+    {
+        try f.core.mutex.lock(io);
+        defer f.core.mutex.unlock(io);
+
+        // 2. Peer progress frees ring space and broadcasts: the writer's wake.
+        try f.exchange(io);
+
+        // 3. It woke, and has not consumed the signal yet.
+        try awaitCounter(io, &gated.held, 0);
+
+        // 4. FIN, its acknowledgment, then the release. Both halves are over,
+        //    so the `reclaim` in `release` is the call that frees the slot.
+        f.core.finishSending(index);
+        try f.exchange(io);
+        f.core.release(index);
+        try testing.expectEqual(Handle.none, slot.handle);
+
+        // The bookkeeping reset; the condition a waiter is still registered on
+        // did not, because it has a signal left to consume.
+        const state = slot.changed.state.load(.monotonic);
+        try testing.expectEqual(@as(u16, 1), state.waiters);
+        try testing.expectEqual(@as(u16, 1), state.signals);
+    }
+
+    return .{ .io = io, .writer = writer, .slot = slot };
+}
+
+/// A condition with nothing left registered on it, and no signal stuck in it.
+fn expectSettled(slot: *Slot) !void {
     const state = slot.changed.state.load(.monotonic);
-    try testing.expectEqual(@as(u16, 1), state.waiters);
-    try testing.expectEqual(@as(u16, 1), state.signals);
+    try testing.expectEqual(@as(u16, 0), state.waiters);
+    try testing.expectEqual(@as(u16, 0), state.signals);
+}
 
-    var streams: [1]Conn.Stream = .{.{}};
-    var slots: [1]Slot = .{slot};
-    var core: Core = undefined;
-    core.storage.slots = &slots;
-    core.conn.streams = &streams;
-    try testing.expectError(error.StreamClosed, core.held(0, 6));
+test "a reclaimed slot's held writer returns StreamClosed" {
+    const f = &reclaim_fixture;
+    f.* = .{};
+    try f.init();
+    defer f.deinit();
+
+    var suspended = try parkWriter(f.threaded.io(), f);
+    const io = suspended.io;
+    defer _ = suspended.writer.cancel(io) catch {};
+
+    // 5. Let it go. The handle names a slot that was released, so the write
+    //    fails rather than landing in whatever stream holds the slot next.
+    gated.release();
+    try testing.expectError(error.StreamClosed, suspended.writer.await(io));
+    try expectSettled(suspended.slot);
+}
+
+test "a reclaimed slot's held writer cancels without underflowing" {
+    const f = &reclaim_fixture;
+    f.* = .{};
+    try f.init();
+    defer f.deinit();
+
+    var suspended = try parkWriter(f.threaded.io(), f);
+    const io = suspended.io;
+    defer _ = suspended.writer.cancel(io) catch {};
+
+    // 5. Cancel instead of resuming: deregistering a waiter has to take its own
+    //    counts down, not the counts of a condition that was reset under it.
+    try testing.expectError(error.Canceled, suspended.writer.cancel(io));
+    try expectSettled(suspended.slot);
 }
 
 test "RFC 9000 §19.5, a stop-sending code survives close and is sent once" {
