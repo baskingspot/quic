@@ -78,10 +78,11 @@ pub const Slot = struct {
     /// Read waits on it; the receiver broadcasts it when the stream changes.
     changed: Io.Condition = .init,
     handle: Handle = .none,
-    /// A RESET_STREAM the sender owes: `shutdown(.both)`, a peer's
-    /// STOP_SENDING, or a lost one.
+    /// A RESET_STREAM the sender owes: `Stream.reset`, `shutdown(.both)`, a
+    /// peer's STOP_SENDING, or a lost one.
     owe_reset: bool = false,
-    /// A STOP_SENDING the sender owes: `shutdown(.recv)`, or a lost one.
+    /// A STOP_SENDING the sender owes: `Stream.stopSending`, `shutdown(.recv)`,
+    /// or a lost one.
     owe_stop: bool = false,
 };
 
@@ -390,21 +391,21 @@ pub fn release(self: *Core, index: u16) void {
     self.replenish();
 }
 
-/// §3.5: ask the peer to stop sending, if the receive half is still taking
-/// bytes. Code 0, the application's to define.
-pub fn stopReceiving(self: *Core, index: u16) void {
+/// §3.5: ask the peer to stop sending with application error `code`, if the
+/// receive half is still taking bytes.
+pub fn stopReceiving(self: *Core, index: u16, code: u64) void {
     const entry = &self.conn.streams[index];
     if (!entry.canRecv()) return;
-    if (entry.recv.onStopSending(0) == null) return;
+    if (entry.recv.onStopSending(code) == null) return;
     self.storage.slots[index].owe_stop = true;
 }
 
-/// §3.1: abandon the send half with RESET_STREAM, code 0. A half that already
-/// ended, or was already reset, owes nothing.
-pub fn resetSending(self: *Core, index: u16) void {
+/// §3.1: abandon the send half with RESET_STREAM carrying application error
+/// `code`. A half that already ended, or was already reset, owes nothing.
+pub fn resetSending(self: *Core, index: u16, code: u64) void {
     const entry = &self.conn.streams[index];
     if (!entry.canSend()) return;
-    entry.send.reset(0) catch return;
+    entry.send.reset(code) catch return;
     self.storage.slots[index].owe_reset = true;
 }
 

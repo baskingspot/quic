@@ -925,8 +925,10 @@ pub const Stream = struct {
     /// - `.recv`: STOP_SENDING, and reads return 0 from here.
     /// - `.both`: RESET_STREAM, then STOP_SENDING.
     ///
-    /// Both frames carry application error code 0. A half that is already
-    /// over, or that a unidirectional stream never had, is left alone.
+    /// Both frames carry application error code 0, the "nothing wrong" path.
+    /// Use `reset` or `stopSending` to put a non-zero code on the wire. A half
+    /// that is already over, or that a unidirectional stream never had, is
+    /// left alone.
     pub fn shutdown(self: Stream, io: Io, how: ShutdownHow) ShutdownError!void {
         const core = self.core;
         try core.mutex.lock(io);
@@ -935,12 +937,40 @@ pub const Stream = struct {
         try core.alive();
         switch (how) {
             .send => core.finishSending(self.index),
-            .recv => core.stopReceiving(self.index),
+            .recv => core.stopReceiving(self.index, 0),
             .both => {
-                core.resetSending(self.index);
-                core.stopReceiving(self.index);
+                core.resetSending(self.index, 0);
+                core.stopReceiving(self.index, 0);
             },
         }
+        core.storage.slots[self.index].changed.broadcast(io);
+        core.wake.signal(io);
+    }
+
+    /// §19.4: abandon the send half with RESET_STREAM carrying application
+    /// error `code`. A half that already ended, or was already reset, is left
+    /// alone; the receive half goes on.
+    pub fn reset(self: Stream, io: Io, code: u64) ShutdownError!void {
+        const core = self.core;
+        try core.mutex.lock(io);
+        defer core.mutex.unlock(io);
+        _ = try core.held(self.index, self.generation);
+        try core.alive();
+        core.resetSending(self.index, code);
+        core.storage.slots[self.index].changed.broadcast(io);
+        core.wake.signal(io);
+    }
+
+    /// §19.5: ask the peer to stop sending with application error `code`.
+    /// Reads return 0 from here. A receive half that is already over is left
+    /// alone; the send half goes on.
+    pub fn stopSending(self: Stream, io: Io, code: u64) ShutdownError!void {
+        const core = self.core;
+        try core.mutex.lock(io);
+        defer core.mutex.unlock(io);
+        _ = try core.held(self.index, self.generation);
+        try core.alive();
+        core.stopReceiving(self.index, code);
         core.storage.slots[self.index].changed.broadcast(io);
         core.wake.signal(io);
     }
@@ -956,7 +986,7 @@ pub const Stream = struct {
         _ = core.held(self.index, self.generation) catch return;
         if (core.phase != .closed) {
             core.finishSending(self.index);
-            core.stopReceiving(self.index);
+            core.stopReceiving(self.index, 0);
         }
         core.release(self.index);
         core.wake.signal(io);
