@@ -56,6 +56,12 @@ pub const max_ack_delay_limit: u64 = 1 << 14;
 pub const default_max_ack_delay: u64 = 25;
 /// §18.2: active_connection_id_limit below this is invalid.
 pub const min_active_connection_id_limit: u64 = 2;
+/// §4.6: a stream count above 2^60 would permit a stream id that a
+/// variable-length integer cannot carry, so §4.6 makes the parameter with such
+/// a count a TRANSPORT_PARAMETER_ERROR and a MAX_STREAMS frame with one a
+/// FRAME_ENCODING_ERROR. The count is per direction: 2^60 streams of one kind
+/// name ids up to 2^62 - 1, which is §16's ceiling.
+pub const max_stream_count: u64 = 1 << 60;
 /// §18.2: the default when active_connection_id_limit is absent.
 pub const default_active_connection_id_limit: u64 = 2;
 
@@ -202,8 +208,8 @@ fn apply(id: Id, value: []const u8, role: Role, out: *TransportParameters) Error
             out.initial_max_stream_data_bidi_remote = try readInt(value);
         },
         .initial_max_stream_data_uni => out.initial_max_stream_data_uni = try readInt(value),
-        .initial_max_streams_bidi => out.initial_max_streams_bidi = try readInt(value),
-        .initial_max_streams_uni => out.initial_max_streams_uni = try readInt(value),
+        .initial_max_streams_bidi => out.initial_max_streams_bidi = try readStreamCount(value),
+        .initial_max_streams_uni => out.initial_max_streams_uni = try readStreamCount(value),
         .ack_delay_exponent => {
             const exponent = try readInt(value);
             if (exponent > max_ack_delay_exponent) return error.InvalidValue;
@@ -265,10 +271,10 @@ pub fn encode(writer: *Writer, parameters: TransportParameters, role: Role) Erro
         try writeInt(writer, .initial_max_stream_data_uni, value);
     }
     if (parameters.initial_max_streams_bidi) |value| {
-        try writeInt(writer, .initial_max_streams_bidi, value);
+        try writeStreamCount(writer, .initial_max_streams_bidi, value);
     }
     if (parameters.initial_max_streams_uni) |value| {
-        try writeInt(writer, .initial_max_streams_uni, value);
+        try writeStreamCount(writer, .initial_max_streams_uni, value);
     }
     if (parameters.ack_delay_exponent) |value| {
         if (value > max_ack_delay_exponent) return error.InvalidValue;
@@ -315,6 +321,15 @@ fn readInt(value: []const u8) Error!u64 {
     // A parameter carries exactly one integer, so trailing bytes are malformed.
     if (!cursor.atEnd()) return error.InvalidValue;
     return number;
+}
+
+/// §4.6: an initial_max_streams value is a stream count, and a count above 2^60
+/// names a stream id §16 has no encoding for. 2^60 itself is the last count
+/// that fits.
+fn readStreamCount(value: []const u8) Error!u64 {
+    const count = try readInt(value);
+    if (count > max_stream_count) return error.InvalidValue;
+    return count;
 }
 
 /// A connection ID parameter holds the bytes of a connection ID, so at most 20
@@ -398,6 +413,13 @@ fn writeInt(writer: *Writer, id: Id, value: u64) Error!void {
     var scratch: Writer = .init(&buf);
     try writeVarint(&scratch, value);
     try writeParam(writer, id, scratch.written());
+}
+
+/// §4.6: a count above 2^60 would be one the peer must answer with
+/// TRANSPORT_PARAMETER_ERROR, so it is refused here instead of sent.
+fn writeStreamCount(writer: *Writer, id: Id, value: u64) Error!void {
+    if (value > max_stream_count) return error.InvalidValue;
+    try writeInt(writer, id, value);
 }
 
 fn writeU16(writer: *Writer, value: u16) Error!void {
@@ -614,6 +636,40 @@ test "RFC 9000 §18.2, out-of-range values are refused" {
     var trailing_writer: Writer = .init(&trailing_buf);
     try putParam(&trailing_writer, 0x01, &.{ 0x01, 0x02 });
     try testing.expectError(error.InvalidValue, decode(trailing_writer.written(), .client, &params));
+}
+
+test "RFC 9000 §4.6, a stream count above 2^60 is refused in both directions" {
+    // initial_max_streams_bidi and initial_max_streams_uni, one at a time.
+    for ([_]u64{ 0x08, 0x09 }) |id| {
+        // One more than the last count whose stream ids fit a variable-length
+        // integer; it would permit an id §16 cannot encode.
+        var buf: [64]u8 = undefined;
+        var writer: Writer = .init(&buf);
+        try putIntParam(&writer, id, max_stream_count + 1);
+        var params: TransportParameters = .{};
+        try testing.expectError(error.InvalidValue, decode(writer.written(), .client, &params));
+
+        // The boundary itself is legal: 2^60 streams of one kind end at id
+        // 2^62 - 1, which is the largest one there is.
+        var ok_buf: [64]u8 = undefined;
+        var ok: Writer = .init(&ok_buf);
+        try putIntParam(&ok, id, max_stream_count);
+        try decode(ok.written(), .client, &params);
+        try expectEqual(
+            max_stream_count,
+            params.initial_max_streams_bidi orelse params.initial_max_streams_uni,
+        );
+    }
+
+    // The encoder does not write what the peer must refuse, and it refuses
+    // before anything is written.
+    var buf: [64]u8 = undefined;
+    var writer: Writer = .init(&buf);
+    const too_many: TransportParameters = .{
+        .initial_max_streams_bidi = max_stream_count + 1,
+    };
+    try testing.expectError(error.InvalidValue, encode(&writer, too_many, .client));
+    try expectEqual(@as(u32, 0), writer.pos);
 }
 
 test "RFC 9000 §18.2, a parameter this version does not define is ignored" {

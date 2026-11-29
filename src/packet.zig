@@ -187,6 +187,25 @@ pub const Short = struct {
     }
 };
 
+/// §17.2 and §17.3.1: whether the reserved bits of an unprotected first byte
+/// are set.
+///
+/// A long header reserves 0x0c and a short header 0x18, and both sit under the
+/// bits header protection masks, so the question has no answer until that
+/// protection is removed. A set bit is a connection error and not a dropped
+/// packet, which is why this is a predicate and not something the parser
+/// refuses: `parseLong` and `parseShort` read the byte while it is still
+/// masked, and their errors are packets to skip.
+///
+/// §17.2.3 for 0-RTT and §17.2.4 for Handshake name the same two bits as
+/// §17.2.2 for Initial, so this one answer covers every long header that
+/// carries a packet number. Retry's low four bits are unused rather than
+/// reserved (§17.2.5) and Version Negotiation has none.
+pub fn reservedBitsSet(first: u8) bool {
+    const mask: u8 = if (first & 0x80 != 0) 0x0c else 0x18;
+    return first & mask != 0;
+}
+
 pub const Packet = union(enum) {
     version_negotiation: VersionNegotiation,
     retry: Retry,
@@ -779,6 +798,26 @@ test "every prefix of a packet is truncated, not a crash" {
         } else |_| {}
     }
     try expectEqual(@as(usize, 0), (try parseLong(bytes)).rest.len);
+}
+
+test "RFC 9000 §17.2 and §17.3.1, the reserved bits are the two the caller must zero" {
+    // Long headers: Initial (0x00), 0-RTT (0x01), and Handshake (0x02).
+    for ([_]u8{ 0xc0, 0xd0, 0xe0 }) |first| {
+        try expect(!reservedBitsSet(first | 0x03));
+        try expect(reservedBitsSet(first | 0x04));
+        try expect(reservedBitsSet(first | 0x08));
+        try expect(reservedBitsSet(first | 0x0c));
+    }
+
+    // Short header: the spin bit and the key phase are not reserved, and the
+    // packet number length is not either.
+    try expect(!reservedBitsSet(0x40));
+    try expect(!reservedBitsSet(0x60));
+    try expect(!reservedBitsSet(0x44));
+    try expect(!reservedBitsSet(0x43));
+    try expect(reservedBitsSet(0x48));
+    try expect(reservedBitsSet(0x50));
+    try expect(reservedBitsSet(0x58));
 }
 
 test "fuzz the header parser" {

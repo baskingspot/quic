@@ -716,3 +716,15 @@ All notable changes to quic are recorded here. The format follows
 - `Conn.writeAck` sized its buffers for a single received range, so eight
   fragments could overflow the varint scratch into a panic. Both buffers now
   follow `Conn.range_capacity`.
+- A packet whose reserved bits in byte 0 are set, after both header and packet
+  protection are removed, now closes the connection with PROTOCOL_VIOLATION
+  (RFC 9000 §17.2 and §17.3.1). `Conn` read byte 0 and never looked at the two
+  bits, so the packet was accepted with its frames, and a peer that got the
+  header wrong saw no error. The check runs on the unprotected byte before any
+  frame is read, and `Conn.Datagram.next` reports it instead of dropping the
+  packet.
+- An `initial_max_streams_bidi` or `initial_max_streams_uni` above 2^60 is now
+  TRANSPORT_PARAMETER_ERROR (RFC 9000 §4.6). `TransportParameters.decode`
+  accepted the count, which permits a stream id that a variable-length integer
+  cannot carry, and the connection then had no way to refuse it. 2^60 is still
+  accepted: it names ids up to 2^62 - 1, the largest there is.
