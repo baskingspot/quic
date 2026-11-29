@@ -679,7 +679,10 @@ fn serveStreaming(io: Io, queued: *std.atomic.Value(bool), completed: *std.atomi
     var request: [64]u8 = undefined;
     try testing.expectEqualStrings("GET /index.html\r\n", try readAll(stream, io, &request));
     queued.store(true, .release);
-    try writeAll(stream, io, &streaming_body);
+    const accepted = try stream.tryWrite(io, &streaming_body);
+    try testing.expectEqual(LossSizing.limits.stream_ring, accepted);
+    try testing.expectError(error.NoSpace, stream.tryWrite(io, streaming_body[accepted..]));
+    try writeAll(stream, io, streaming_body[accepted..]);
     try stream.shutdown(io, .send);
     completed.store(true, .release);
     try testing.expectError(error.ConnectionClosed, connection.acceptStream(io));

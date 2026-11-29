@@ -860,25 +860,46 @@ pub const Stream = struct {
         const core = self.core;
         try core.mutex.lock(io);
         defer core.mutex.unlock(io);
-        if (bytes.len == 0) return 0;
         while (true) {
-            const entry = try core.held(self.index, self.generation);
-            try core.alive();
-            if (!entry.canSend()) return error.WrongDirection;
-            const send = &entry.send;
-            if (send.stop_sending_code != null) return error.StreamReset;
-            if (send.reset_code != null or send.final_size != null) return error.StreamClosed;
-            assert(send.acked <= send.written);
-            assert(send.written - send.acked <= send.buffer.len);
-            const room = send.buffer.len - @as(usize, @intCast(send.written - send.acked));
-            if (room > 0) {
-                const count = @min(room, bytes.len);
-                send.write(bytes[0..count]) catch unreachable;
-                core.wake.signal(io);
-                return count;
-            }
-            try core.storage.slots[self.index].changed.wait(io, &core.mutex);
+            const count = self.writeAvailable(io, bytes) catch |err| switch (err) {
+                error.NoSpace => {
+                    try core.storage.slots[self.index].changed.wait(io, &core.mutex);
+                    continue;
+                },
+                else => |e| return e,
+            };
+            return count;
         }
+    }
+
+    /// `write` without the wait: `error.NoSpace` when the send ring is full.
+    /// The caller keeps the unaccepted suffix and retries after the peer
+    /// acknowledges more bytes.
+    pub fn tryWrite(self: Stream, io: Io, bytes: []const u8) WriteError!usize {
+        const core = self.core;
+        try core.mutex.lock(io);
+        defer core.mutex.unlock(io);
+        return self.writeAvailable(io, bytes);
+    }
+
+    /// One nonblocking write with the connection's mutex held.
+    fn writeAvailable(self: Stream, io: Io, bytes: []const u8) WriteError!usize {
+        const core = self.core;
+        if (bytes.len == 0) return 0;
+        const entry = try core.held(self.index, self.generation);
+        try core.alive();
+        if (!entry.canSend()) return error.WrongDirection;
+        const send = &entry.send;
+        if (send.stop_sending_code != null) return error.StreamReset;
+        if (send.reset_code != null or send.final_size != null) return error.StreamClosed;
+        assert(send.acked <= send.written);
+        assert(send.written - send.acked <= send.buffer.len);
+        const room = send.buffer.len - @as(usize, @intCast(send.written - send.acked));
+        if (room == 0) return error.NoSpace;
+        const count = @min(room, bytes.len);
+        send.write(bytes[0..count]) catch unreachable;
+        core.wake.signal(io);
+        return count;
     }
 
     /// End one half of the stream, or both, the way QUIC can:
