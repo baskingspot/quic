@@ -9144,6 +9144,24 @@ test "RFC 9000 §12.4, PATH_CHALLENGE and PATH_RESPONSE in Handshake are PROTOCO
     }
 }
 
+test "RFC 9000 §12.4, NEW_CONNECTION_ID in Handshake is PROTOCOL_VIOLATION" {
+    var f: FrameFixture = .{};
+    f.init();
+
+    const value: frame.Frame = .{ .new_connection_id = .{
+        .sequence = 1,
+        .retire_prior_to = 0,
+        .connection_id = "x",
+        .reset_token = @splat(0x33),
+    } };
+    try testing.expectError(
+        error.WrongFrameSpace,
+        f.feedFrame(&f.server, &f.client, .handshake, value),
+    );
+    const opened = try f.feedFrame(&f.server, &f.client, .app, value);
+    try testing.expectEqual(@as(usize, 1), opened.frames.len);
+}
+
 test "RFC 9000 §12.4, DATA_BLOCKED and STREAM_DATA_BLOCKED in Handshake are PROTOCOL_VIOLATION" {
     var f: FrameFixture = .{};
     f.init();

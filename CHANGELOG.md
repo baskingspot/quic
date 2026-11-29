@@ -639,6 +639,18 @@ All notable changes to quic are recorded here. The format follows
 
 ### Fixed
 
+- A frame in a packet number space that does not allow it closes the
+  connection with PROTOCOL_VIOLATION instead of being accepted. This covers
+  PATH_CHALLENGE, PATH_RESPONSE, DATA_BLOCKED, STREAM_DATA_BLOCKED,
+  STREAMS_BLOCKED, NEW_CONNECTION_ID, and RETIRE_CONNECTION_ID in Initial or
+  Handshake (RFC 9000 §12.4). A NEW_TOKEN sent by a client and a
+  RETIRE_CONNECTION_ID for a sequence number this endpoint never issued are
+  also PROTOCOL_VIOLATION (§19.7, §19.16).
+- A packet with no frames closes with PROTOCOL_VIOLATION, an ACK for a packet
+  never sent closes with PROTOCOL_VIOLATION rather than FRAME_ENCODING_ERROR,
+  a STREAMS_BLOCKED count above 2^60 closes with FRAME_ENCODING_ERROR, and a
+  frame cut short closes with FRAME_ENCODING_ERROR rather than INTERNAL_ERROR
+  (RFC 9000 §12.4, §13.1, §19.14).
 - An ACK-only packet no longer owes an acknowledgment. `Conn` recorded every
   packet that opened in its ACK ranges, ACK-only ones included, so `acksOwed`
   answered true for them and the io layer acknowledged them back. Two endpoints
