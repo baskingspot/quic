@@ -53,7 +53,7 @@ fn readAll(stream: quic_io.Stream, io: Io, buffer: []u8) (quic_io.Stream.ReadErr
     }
 }
 
-/// Write all of `bytes` with `write` itself. They must fit the send buffer.
+/// Write all of `bytes` with `write` itself, waiting for ring space as needed.
 fn writeAll(stream: quic_io.Stream, io: Io, bytes: []const u8) quic_io.Stream.WriteError!void {
     var sent: usize = 0;
     while (sent < bytes.len) sent += try stream.write(io, bytes[sent..]);
