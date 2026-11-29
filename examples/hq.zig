@@ -352,6 +352,138 @@ test "RFC 9000 §19.4, a RESET_STREAM fails a Stream.Reader, and err says so" {
     try serving.await(io);
 }
 
+// -- Application error codes --------------------------------------------------
+//
+// QUIC carries these and does not interpret them. HTTP/3 puts them on
+// RESET_STREAM and STOP_SENDING; `baskingspot/http#41` needs a malformed
+// request's reset to carry H3_MESSAGE_ERROR rather than 0.
+
+const h3_message_error: u64 = 0x10e;
+const h3_request_cancelled: u64 = 0x10c;
+
+/// Write until the peer's STOP_SENDING lands: `write` is `error.StreamReset`
+/// from then on. A full send ring parks in `write` until the stop or an
+/// acknowledgment wakes it.
+fn waitForStop(stream: quic_io.Stream, io: Io) !void {
+    const start = Io.Timestamp.now(io, .awake);
+    while (true) {
+        _ = stream.write(io, "x") catch |err| switch (err) {
+            error.StreamReset => return,
+            else => |e| return e,
+        };
+        const elapsed = start.durationTo(Io.Timestamp.now(io, .awake));
+        if (elapsed.nanoseconds > 5 * std.time.ns_per_s) return error.TestUnexpectedResult;
+    }
+}
+
+/// Accept, read the request to its FIN, and reset the send half with `code`.
+fn resetWithCode(io: Io) !void {
+    const connection = try test_server.accept(io);
+    const stream = try connection.acceptStream(io);
+    defer stream.close(io);
+    var request: [64]u8 = undefined;
+    _ = try readAll(stream, io, &request);
+    try stream.reset(io, h3_message_error);
+    try testing.expectError(error.ConnectionClosed, connection.acceptStream(io));
+}
+
+test "RFC 9000 §19.4, Stream.reset carries the application error code" {
+    var pair: Pair = undefined;
+    try pair.init();
+    defer pair.deinit();
+    const io = pair.io;
+
+    var serving = try io.concurrent(resetWithCode, .{io});
+    defer serving.cancel(io) catch {};
+    const connection = try pair.connect();
+    const stream = try sendRequest(connection, io);
+
+    var buffer: [64]u8 = undefined;
+    var vector = [_][]u8{&buffer};
+    try testing.expectError(error.StreamReset, stream.read(io, &vector));
+    const peer = connection.core.conn.stream(stream.id) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?u64, h3_message_error), peer.recv.reset_code);
+
+    stream.close(io);
+    connection.close(io);
+    try serving.await(io);
+}
+
+/// A client stream carrying the request but no FIN: the server's receive half
+/// is still taking bytes when it stops.
+fn sendOpenRequest(connection: quic_io.Connection, io: Io) !quic_io.Stream {
+    const stream = try connection.openStream(io, .bidi);
+    try writeAll(stream, io, "GET /index.html\r\n");
+    return stream;
+}
+
+/// Accept, and stop receiving with `code` before the request's FIN: a stop
+/// after the receive half is over has nothing to send (§3.5).
+fn stopWithCode(io: Io) !void {
+    const connection = try test_server.accept(io);
+    const stream = try connection.acceptStream(io);
+    try stream.stopSending(io, h3_request_cancelled);
+    // The handler's `defer stream.close(io)` must not rewrite the code or
+    // queue a second STOP_SENDING.
+    stream.close(io);
+    try testing.expectError(error.ConnectionClosed, connection.acceptStream(io));
+}
+
+test "RFC 9000 §19.5, Stream.stopSending carries the application error code" {
+    var pair: Pair = undefined;
+    try pair.init();
+    defer pair.deinit();
+    const io = pair.io;
+
+    var serving = try io.concurrent(stopWithCode, .{io});
+    defer serving.cancel(io) catch {};
+    const connection = try pair.connect();
+    const stream = try sendOpenRequest(connection, io);
+
+    var response: [8]u8 = undefined;
+    var vector = [_][]u8{&response};
+    try testing.expectEqual(@as(usize, 0), try stream.read(io, &vector));
+    try waitForStop(stream, io);
+    const peer = connection.core.conn.stream(stream.id) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?u64, h3_request_cancelled), peer.send.stop_sending_code);
+
+    stream.close(io);
+    connection.close(io);
+    try serving.await(io);
+}
+
+/// Accept, and close before the request's FIN: a FIN back, and STOP_SENDING
+/// with code 0.
+fn closeWithFin(io: Io) !void {
+    const connection = try test_server.accept(io);
+    const stream = try connection.acceptStream(io);
+    stream.close(io);
+    try testing.expectError(error.ConnectionClosed, connection.acceptStream(io));
+}
+
+test "RFC 9000 §3.1, Stream.close ends the send half with FIN and stops the peer with code 0" {
+    var pair: Pair = undefined;
+    try pair.init();
+    defer pair.deinit();
+    const io = pair.io;
+
+    var serving = try io.concurrent(closeWithFin, .{io});
+    defer serving.cancel(io) catch {};
+    const connection = try pair.connect();
+    const stream = try sendOpenRequest(connection, io);
+
+    var response: [8]u8 = undefined;
+    var vector = [_][]u8{&response};
+    try testing.expectEqual(@as(usize, 0), try stream.read(io, &vector));
+    try waitForStop(stream, io);
+    const peer = connection.core.conn.stream(stream.id) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?u64, 0), peer.send.stop_sending_code);
+
+    stream.close(io);
+    connection.close(io);
+    try serving.await(io);
+}
+
 // -- Forged first datagrams ----------------------------------------------------
 //
 // §8.1: an endpoint has one connection to give, so what a stranger can do with

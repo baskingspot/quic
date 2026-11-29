@@ -7,6 +7,12 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- `quic_io.Stream.reset(code)` and `Stream.stopSending(code)` put an
+  application error code on RESET_STREAM (§19.4) and STOP_SENDING (§19.5), so
+  a protocol above QUIC can send its own code, such as HTTP/3's
+  H3_MESSAGE_ERROR or H3_REQUEST_CANCELLED. `shutdown` and `close` still send
+  code 0. The first stop-sending code wins, so a handler's `defer close` does
+  not rewrite it.
 - `SendStream` reuses send-ring storage after the peer acknowledges a
   contiguous prefix. `quic_io.Stream.write` waits while the ring is full, so
   one stream can carry more than `SizingLimits.stream_ring` over its life.
