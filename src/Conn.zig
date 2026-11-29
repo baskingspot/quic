@@ -156,9 +156,10 @@ pub const Error = protection.Error ||
         /// connection sends to. It is not this connection's packet, so the
         /// caller drops it rather than closing anything.
         WrongConnectionId,
-        /// §13.1, §19.7, §19.16, and §19.20: the peer sent a frame, or named a
-        /// packet or connection ID, that its role or state does not permit.
-        /// The connection closes with PROTOCOL_VIOLATION.
+        /// §13.1, §17.2, §17.3.1, §19.7, §19.16, and §19.20: the peer sent a
+        /// frame, or named a packet or connection ID, that its role or state
+        /// does not permit, or a packet whose reserved bits are set after
+        /// protection is removed. The connection closes with PROTOCOL_VIOLATION.
         ProtocolViolation,
         /// §10.2.1 and §10.2.2: this connection has sent or received a
         /// CONNECTION_CLOSE, so it processes no more packets. Only the close
@@ -1231,6 +1232,15 @@ fn open(self: *Conn, at: Located, plaintext: []u8) Error!Raw {
         plaintext,
     );
 
+    // §17.2 and §17.3.1: the reserved bits are zero before protection, and an
+    // endpoint that finds them set after removing both header and packet
+    // protection closes the connection with PROTOCOL_VIOLATION. The AEAD covers
+    // this byte, so only a peer holding the keys reaches the check, and a
+    // masked byte an attacker can flip never becomes a close (§9.5 of
+    // RFC 9001). It is a connection error and not a dropped packet: `Datagram`
+    // returns this one rather than skipping the bytes.
+    if (packet.reservedBitsSet(at.bytes[0])) return error.ProtocolViolation;
+
     // §7.2: the long header's Source Connection ID is the name the peer uses,
     // and it is only trusted once the packet it arrived in decrypts.
     try self.nameFrom(at);
@@ -1659,6 +1669,11 @@ pub const Datagram = struct {
                 // The plaintext buffer is the caller's to size, and running out
                 // of it is not the peer's doing: report it, do not drop it.
                 error.NoSpace => return err,
+                // §17.2 and §17.3.1: a reserved bit in an authenticated header
+                // is the peer's own bytes saying something invalid. Dropping it
+                // would hide a protocol violation, so the walk stops as it does
+                // for a frame that will not parse.
+                error.ProtocolViolation => return err,
                 else => {
                     assert(self.dropped < math.maxInt(u16));
                     self.dropped += 1;
@@ -2552,8 +2567,10 @@ fn onNewToken(self: *Conn, space: SpaceId) Error!void {
     if (space != .app) return error.WrongFrameSpace;
 }
 
-/// §19.11: the largest MAX_STREAMS count that can describe a stream id.
-const max_streams: u64 = 1 << 60;
+/// §19.11: the largest MAX_STREAMS count that can describe a stream id. The
+/// same bound applies to initial_max_streams_bidi and initial_max_streams_uni,
+/// which is why `TransportParameters` holds it.
+const max_streams: u64 = TransportParameters.max_stream_count;
 
 /// §19.5: the peer will not read this stream any more.
 ///
@@ -4923,6 +4940,118 @@ test "RFC 9000 §12.3, a Handshake packet opens in the handshake space" {
     try testing.expectEqual(@as(?u64, null), client.initial.?.largest_received);
 }
 
+test "RFC 9000 §17.2, a long header with a reserved bit set is PROTOCOL_VIOLATION" {
+    var acked: [16]Recovery.SentPacket = undefined;
+    var lost: [16]Recovery.SentPacket = undefined;
+    var report: Recovery.Events = .init(&acked, &lost);
+    var stream_events: [16]StreamEvent = undefined;
+    const dcid = [_]u8{ 0x31, 0x31, 0x30, 0x30 };
+    var client_loss: LossTables = .{};
+    var client: Conn = .init(.{
+        .role = .client,
+        .loss = client_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &.{ 0xb1, 0xb2 },
+    });
+    var server_loss: LossTables = .{};
+    var server: Conn = .init(.{
+        .role = .server,
+        .loss = server_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &.{ 0xb1, 0xb2 },
+        .source_connection_id = &dcid,
+    });
+    const client_secret: [protection.secret_length]u8 = @splat(0xc1);
+    const server_secret: [protection.secret_length]u8 = @splat(0xc2);
+    installHandshake(&client, &server, client_secret, server_secret);
+
+    var datagram: [512]u8 = undefined;
+    var plaintext: [1400]u8 = undefined;
+    var frames: [8]frame.Frame = undefined;
+
+    // §17.2.2 and §17.2.4 name the same two bits, so one of each covers every
+    // long header that carries a packet number. Initial comes first: a Handshake
+    // packet makes a server discard its Initial keys (§17.2.2.1).
+    for ([_]SpaceId{ .initial, .handshake }) |id| {
+        const payload = pings(4);
+        const sent = try sealWithReservedBit(&client, id, &payload, &datagram);
+        // Unprotection is an XOR over the caller's bytes, so the second reader
+        // of this packet gets a copy of the bytes as they came off the wire.
+        var again: [512]u8 = undefined;
+        @memcpy(again[0..sent], datagram[0..sent]);
+
+        // Through the walk a server on a socket uses: the error is the
+        // connection's, so the packet is not counted as dropped.
+        var walk: Conn.Datagram = .init(datagram[0..sent]);
+        try testing.expectError(
+            error.ProtocolViolation,
+            walk.next(&server, &plaintext, &frames, &stream_events, &report, 0),
+        );
+        try testing.expectEqual(@as(u16, 0), walk.dropped);
+
+        // And through `feed`, the one-packet entry point.
+        try testing.expectError(
+            error.ProtocolViolation,
+            server.feed(again[0..sent], &plaintext, &frames, &stream_events, &report, 0),
+        );
+    }
+
+    // A refused packet was never received: nothing is owed an acknowledgment,
+    // no packet number was consumed, and nothing was handed to a stream.
+    try testing.expect(!server.ackOwed(.initial));
+    try testing.expect(!server.ackOwed(.handshake));
+    try testing.expectEqual(@as(?u64, null), server.initial.?.largest_received);
+    try testing.expectEqual(@as(?u64, null), server.handshake.?.largest_received);
+    try testing.expectEqual(@as(u64, 0), server.initial.?.next_packet_number);
+    try testing.expectEqual(@as(u64, 0), server.handshake.?.next_packet_number);
+}
+
+test "RFC 9000 §17.3.1, a 1-RTT packet with a reserved bit set is PROTOCOL_VIOLATION" {
+    var acked: [16]Recovery.SentPacket = undefined;
+    var lost: [16]Recovery.SentPacket = undefined;
+    var report: Recovery.Events = .init(&acked, &lost);
+    var stream_events: [16]StreamEvent = undefined;
+    const dcid = [_]u8{ 0x32, 0x32, 0x30, 0x30 };
+    var client_loss: LossTables = .{};
+    var client: Conn = .init(.{
+        .role = .client,
+        .loss = client_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &.{ 0xb3, 0xb4 },
+    });
+    var server_loss: LossTables = .{};
+    var server: Conn = .init(.{
+        .role = .server,
+        .loss = server_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &.{ 0xb3, 0xb4 },
+        .source_connection_id = &dcid,
+    });
+    const client_secret: [protection.secret_length]u8 = @splat(0xc3);
+    const server_secret: [protection.secret_length]u8 = @splat(0xc4);
+    installApp(&client, &server, client_secret, server_secret);
+
+    var datagram: [512]u8 = undefined;
+    var plaintext: [1400]u8 = undefined;
+    var frames: [8]frame.Frame = undefined;
+    const payload = pings(4);
+    const sent = try sealWithReservedBit(&client, .app, &payload, &datagram);
+
+    // §17.3.1's reserved mask is 0x18, which is beside the spin bit and the key
+    // phase rather than above them, so a check that used the long-header mask
+    // would read a packet with these bits set as valid.
+    var walk: Conn.Datagram = .init(datagram[0..sent]);
+    try testing.expectError(
+        error.ProtocolViolation,
+        walk.next(&server, &plaintext, &frames, &stream_events, &report, 0),
+    );
+    try testing.expectEqual(@as(u16, 0), walk.dropped);
+    try testing.expectEqual(@as(?u64, null), server.app.?.largest_received);
+    try testing.expect(!server.ackOwed(.app));
+}
+
 test "RFC 9000 §12.3, a space with no keys is an error and not a second kind of empty" {
     var acked: [16]Recovery.SentPacket = undefined;
     var lost: [16]Recovery.SentPacket = undefined;
@@ -5595,6 +5724,70 @@ test "RFC 9000 §18.2, a malformed parameter set is TRANSPORT_PARAMETER_ERROR" {
     var client = fixture.client();
     try testing.expectError(error.TransportParameter, client.installSpaces());
     try testing.expect(client.peer == null);
+}
+
+test "RFC 9000 §18.2, a maximum initial_max_data is a limit and not an error" {
+    // §18.2 puts no ceiling on initial_max_data or the three
+    // initial_max_stream_data_* values beyond §16's rule that a parameter is a
+    // variable-length integer, and the largest one is legal. It is adopted as a
+    // limit: nothing adds it to another number that could overflow, so a bound
+    // here would refuse a peer the RFC allows. initial_max_streams_* is the
+    // different case, because a count above 2^60 names a stream id that has no
+    // encoding.
+    var buffer: [256]u8 = undefined;
+    var fixture: AdoptionFixture = .init(AdoptionFixture.serverParameters(&buffer, .{
+        .initial_max_data = varint.max,
+        .initial_max_stream_data_bidi_remote = varint.max,
+        .initial_max_stream_data_uni = varint.max,
+        .initial_max_streams_bidi = 1,
+    }));
+    var client = fixture.client();
+    try client.installSpaces();
+    try testing.expectEqual(varint.max, client.peer.?.max_data);
+    try testing.expectEqual(varint.max, client.peer.?.stream_data.bidi_remote);
+
+    // The stream's own limit is the same number, taken whole.
+    const opened = try client.openStream(0);
+    try testing.expectEqual(varint.max, opened.send.limit);
+
+    // The whole window is available, and spending it lands exactly on the limit
+    // rather than wrapping past it.
+    try testing.expectEqual(varint.max, client.send_window.available());
+    try client.send_window.onSent(varint.max);
+    try testing.expectEqual(@as(u64, 0), client.send_window.available());
+    try testing.expectError(error.FlowControl, client.send_window.onSent(1));
+}
+
+test "RFC 9000 §4.6, initial_max_streams above 2^60 is TRANSPORT_PARAMETER_ERROR" {
+    // Everything a client must accept from a server, plus one count: §4.6
+    // makes the offending parameter the connection error, not some later
+    // frame. The count is appended by hand because the encoder refuses to
+    // write one this large.
+    var buffer: [128]u8 = undefined;
+    const identity = AdoptionFixture.serverParameters(&buffer, .{});
+    var writer: Writer = .init(buffer[identity.len..]);
+    try varint.write(&writer, 0x09); // initial_max_streams_uni
+    try varint.write(&writer, 8); // a value this large takes the 8-byte form
+    try varint.write(&writer, max_streams + 1);
+
+    var fixture: AdoptionFixture = .init(buffer[0 .. identity.len + writer.pos]);
+    var client = fixture.client();
+    try testing.expectError(error.TransportParameter, client.installSpaces());
+    // TRANSPORT_PARAMETER_ERROR is the close code the io layer gives that
+    // error, and nothing was adopted from the parameters that carried it.
+    try testing.expect(client.peer == null);
+
+    // The same bytes with the boundary count are adopted, so the refusal was
+    // the count and not the shape it arrived in. 2^60 streams of one kind end
+    // at id 2^62 - 1, which is the largest stream id there is.
+    var at_boundary: Writer = .init(buffer[identity.len..]);
+    try varint.write(&at_boundary, 0x09);
+    try varint.write(&at_boundary, 8);
+    try varint.write(&at_boundary, max_streams);
+    var accepted: AdoptionFixture = .init(buffer[0 .. identity.len + at_boundary.pos]);
+    var second = accepted.client();
+    try second.installSpaces();
+    try testing.expectEqual(max_streams, second.peer.?.max_streams.uni);
 }
 
 test "RFC 9000 §18.2, the peer's parameters carry their defaults and units" {
@@ -8555,6 +8748,39 @@ fn installHandshake(
     server_secret: [protection.secret_length]u8,
 ) void {
     installPaired(client, server, .handshake, client_secret, server_secret);
+}
+
+/// One packet `sender` seals with a reserved bit of byte 0 set: the header a
+/// peer that got §17.2 or §17.3.1 wrong puts on the wire.
+///
+/// The reserved bits are inside the AEAD's header, so they are set before
+/// protection and sealed over, not flipped afterwards: a header protection mask
+/// is an XOR, and setting them on the unprotected byte is what survives it. The
+/// low bit of each mask (0x04 for a long header, 0x08 for a short one) is used,
+/// because one bit set is enough to make the header invalid.
+fn sealWithReservedBit(sender: *Conn, id: SpaceId, payload: []const u8, out: []u8) Error!u32 {
+    const pn: u64 = 0;
+    const pn_len: u3 = 2;
+    var writer: Writer = .init(out);
+    const pn_offset = switch (id) {
+        .initial, .handshake => (try packet.writeLong(&writer, .{
+            .kind = if (id == .initial) .initial else .handshake,
+            .destination_connection_id = sender.destination_connection_id,
+            .source_connection_id = sender.source_connection_id,
+            .packet_number_len = pn_len,
+            .body_len = @as(u32, pn_len) + @as(u32, @intCast(payload.len)) + protection.tag_length,
+        })).packet_number,
+        .app => (try packet.writeShort(&writer, .{
+            .destination_connection_id = sender.destination_connection_id,
+            .packet_number_len = pn_len,
+        })).packet_number,
+    };
+    try packet_number.write(&writer, pn, pn_len);
+
+    out[0] |= if (out[0] & 0x80 != 0) 0x04 else 0x08;
+
+    const space = try sender.spaceFor(id);
+    return protection.sealPacket(&space.send_keys, pn, pn_offset, pn_len, payload, out);
 }
 
 fn installApp(
