@@ -639,6 +639,14 @@ All notable changes to quic are recorded here. The format follows
 
 ### Fixed
 
+- An ACK-only packet no longer owes an acknowledgment. `Conn` recorded every
+  packet that opened in its ACK ranges, ACK-only ones included, so `acksOwed`
+  answered true for them and the io layer acknowledged them back. Two endpoints
+  doing that acknowledge each other forever: every ACK-only packet refreshed the
+  peer's idle timer, and `error.IdleTimeout` could never fire while the
+  application made no progress (RFC 9000 §13.2.1). `Conn.Opened` now reports
+  `ack_eliciting`, true unless every frame in the packet was ACK, PADDING, or
+  CONNECTION_CLOSE, and only those packets are recorded.
 - `quic-io` sent what a loss timer declared lost only at the sender's next
   wake, not when the timer fired: it flushed before it fired the timers, then
   parked. With nothing else in flight no probe timer was armed to wake it, so a
