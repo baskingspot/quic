@@ -718,6 +718,45 @@ test "RFC 9000 §13.3, one stream carries more than its send ring as acknowledgm
     try serving.await(io);
 }
 
+fn acceptSilentlyLoss(io: Io) !void {
+    const connection = try loss_server.accept(io);
+    _ = try connection.acceptStream(io);
+    try io.sleep(.fromSeconds(10), .awake);
+}
+
+test "a local send shutdown wakes a writer blocked by flow control" {
+    var pair: LossPair = undefined;
+    try pair.init();
+    defer pair.deinit();
+    const io = pair.io;
+    var serving = try io.concurrent(acceptSilentlyLoss, .{io});
+    defer serving.cancel(io) catch {};
+    const connection = try pair.connect();
+    const stream = try sendRequest(connection, io);
+    var writing = try io.concurrent(writeAll, .{ stream, io, &streaming_body });
+
+    // The first ring is acknowledged and reused. The second fills the peer's
+    // stream window, so the next write waits with no response reader.
+    for (0..1000) |_| {
+        loss_client.core.mutex.lockUncancelable(io);
+        const entry = loss_client.core.held(stream.index, stream.generation) catch unreachable;
+        const written = entry.send.written;
+        loss_client.core.mutex.unlock(io);
+        if (written >= 2 * LossSizing.limits.stream_ring) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try stream.shutdown(io, .send);
+    try testing.expectError(error.StreamClosed, writing.await(io));
+    stream.close(io);
+
+    const second = try sendRequest(connection, io);
+    var second_writing = try io.concurrent(writeAll, .{ second, io, &streaming_body });
+    try io.sleep(.fromMilliseconds(25), .awake);
+    second.close(io);
+    try testing.expectError(error.StreamClosed, second_writing.await(io));
+    connection.close(io);
+}
+
 // -- Pooled streams --------------------------------------------------------------
 //
 // A stream's buffers come from its endpoint's pool, which takes them from the

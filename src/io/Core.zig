@@ -384,6 +384,7 @@ pub fn release(self: *Core, index: u16) void {
     assert(slot.handle == .held);
     slot.handle = .released;
     slot.generation +%= 1;
+    slot.changed.broadcast(self.io);
     self.reclaim(index);
     self.rearm();
     self.replenish();

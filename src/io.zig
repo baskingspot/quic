@@ -882,10 +882,32 @@ pub const Stream = struct {
         return self.writeAvailable(io, bytes);
     }
 
+    /// Wait until `write` can accept a byte or fails. This lets an upper-layer
+    /// mutex be released while peer progress is the only way forward.
+    pub fn waitWrite(self: Stream, io: Io) WriteError!void {
+        const core = self.core;
+        try core.mutex.lock(io);
+        defer core.mutex.unlock(io);
+        while (try self.sendRoom() == 0) {
+            try core.storage.slots[self.index].changed.wait(io, &core.mutex);
+        }
+    }
+
     /// One nonblocking write with the connection's mutex held.
     fn writeAvailable(self: Stream, io: Io, bytes: []const u8) WriteError!usize {
-        const core = self.core;
         if (bytes.len == 0) return 0;
+        const room = try self.sendRoom();
+        if (room == 0) return error.NoSpace;
+        const count = @min(room, bytes.len);
+        const entry = try self.core.held(self.index, self.generation);
+        entry.send.write(bytes[0..count]) catch unreachable;
+        self.core.wake.signal(io);
+        return count;
+    }
+
+    /// Free send-ring bytes, or zero when peer progress is required.
+    fn sendRoom(self: Stream) WriteError!usize {
+        const core = self.core;
         const entry = try core.held(self.index, self.generation);
         try core.alive();
         if (!entry.canSend()) return error.WrongDirection;
@@ -894,12 +916,7 @@ pub const Stream = struct {
         if (send.reset_code != null or send.final_size != null) return error.StreamClosed;
         assert(send.acked <= send.written);
         assert(send.written - send.acked <= send.buffer.len);
-        const room = send.buffer.len - @as(usize, @intCast(send.written - send.acked));
-        if (room == 0) return error.NoSpace;
-        const count = @min(room, bytes.len);
-        send.write(bytes[0..count]) catch unreachable;
-        core.wake.signal(io);
-        return count;
+        return send.buffer.len - @as(usize, @intCast(send.written - send.acked));
     }
 
     /// End one half of the stream, or both, the way QUIC can:
@@ -924,6 +941,7 @@ pub const Stream = struct {
                 core.stopReceiving(self.index);
             },
         }
+        core.storage.slots[self.index].changed.broadcast(io);
         core.wake.signal(io);
     }
 

@@ -11,6 +11,7 @@ All notable changes to quic are recorded here. The format follows
   contiguous prefix. `quic_io.Stream.write` waits while the ring is full, so
   one stream can carry more than `SizingLimits.stream_ring` over its life.
   `quic_io.Stream.tryWrite` returns `error.NoSpace` instead of waiting.
+  `quic_io.Stream.waitWrite` waits for space or a terminal stream state.
 - `quic_io.Stream.id` exposes the QUIC stream id. A protocol above QUIC
   (HTTP/3) keys its streams by that number. The machine already had it; the
   I/O handle did not.
