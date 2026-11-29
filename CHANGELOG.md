@@ -639,6 +639,13 @@ All notable changes to quic are recorded here. The format follows
 
 ### Fixed
 
+- A server that receives a ClientHello without the
+  `quic_transport_parameters` extension now closes with the
+  `missing_extension` TLS alert, 0x016d, instead of completing the handshake
+  and failing on the empty parameters as TRANSPORT_PARAMETER_ERROR (RFC 9001
+  §8.2). The draft extension (`0xffa5`) does not satisfy the requirement. An
+  extension that is present with no bytes is legal and stays distinct from an
+  absent one.
 - A frame in a packet number space that does not allow it closes the
   connection with PROTOCOL_VIOLATION instead of being accepted. This covers
   PATH_CHALLENGE, PATH_RESPONSE, DATA_BLOCKED, STREAM_DATA_BLOCKED,

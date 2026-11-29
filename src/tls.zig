@@ -514,7 +514,11 @@ pub const Tls = struct {
     our_parameters: []u8,
     our_parameters_len: u32 = 0,
     peer_parameters: []u8,
-    peer_parameters_len: u32 = 0,
+    /// The peer's transport parameters, once the extension that carries them
+    /// arrives. Null means the extension is absent; a present extension with
+    /// no bytes records `0`, which is legal and not the same thing (§8.2 of
+    /// RFC 9001).
+    peer_parameters_len: ?u32 = null,
     alpn: []u8,
     alpn_len: u8 = 0,
     /// Our one extension, pointing at `our_parameters`. The core borrows this
@@ -538,9 +542,12 @@ pub const Tls = struct {
     /// The client's Finished, composed once the server's arrives.
     finished_composed: bool = false,
     failed: bool = false,
-    /// The transport error code for `failed`: `0x100 + alert`, or
-    /// `0x100 + internal_error`.
+    /// The transport error code for `failed`: `0x100 + our_alert`, `0x100 +
+    /// alert`, or `0x100 + internal_error`.
     failure: u64 = crypto_error + internal_error,
+    /// The alert description this endpoint chose for its own failure, when it
+    /// has one more specific than `internal_error`.
+    our_alert: ?u8 = null,
     /// The alert description the peer sent, when one arrived.
     alert: ?u8 = null,
     /// The traffic secrets the last `secrets` call reported, one pair per
@@ -661,11 +668,14 @@ pub const Tls = struct {
         return .{ .ctx = self, .vtable = &vtable };
     }
 
-    /// The peer's transport parameters, or null until they arrive. Copied out
-    /// of the message that carried them, so it outlives the handshake.
+    /// The peer's transport parameters, or null until the extension that
+    /// carries them arrives. A present extension with no bytes returns an
+    /// empty slice, never null: presence is not a property of the length.
+    /// Copied out of the message that carried them, so it outlives the
+    /// handshake.
     pub fn peerTransportParameters(self: *const Tls) ?[]const u8 {
-        if (self.peer_parameters_len == 0) return null;
-        return self.peer_parameters[0..self.peer_parameters_len];
+        const len = self.peer_parameters_len orelse return null;
+        return self.peer_parameters[0..len];
     }
 
     /// The ALPN protocol the handshake settled on, or null.
@@ -892,14 +902,25 @@ pub const Tls = struct {
             .client => |*client| client.peerExtensions(),
             .server => |*server| server.peerExtensions(),
         };
+        var present = false;
         for (extensions) |extra| {
             if (extra.extension_type != transport_parameters_type) continue;
+            present = true;
             // Captured once: the sink's slices borrow the message that carried
             // them, so a second visit reads whatever that buffer holds now.
-            if (self.peer_parameters_len != 0) break;
+            if (self.peer_parameters_len != null) break;
             if (extra.data.len > self.peer_parameters.len) return error.NoSpace;
             @memcpy(self.peer_parameters[0..extra.data.len], extra.data);
             self.peer_parameters_len = @intCast(extra.data.len);
+        }
+        // §8.2 of RFC 9001: a server that receives a ClientHello without the
+        // extension closes with missing_extension, 0x016d in QUIC. The rule is
+        // QUIC's, so it lives here and not in the transport-agnostic core. A
+        // present extension with no bytes is legal and passes this check; its
+        // parameters are decoded (and refused) by the machine.
+        if (self.role == .server and !present) {
+            self.our_alert = @backingInt(tls.alert.Description.missing_extension);
+            return error.HandshakeFailed;
         }
         const protocol = switch (self.engine) {
             .client => |*client| client.selectedAlpn(),
@@ -978,10 +999,7 @@ pub const Tls = struct {
 
     fn fail(self: *Tls, err: anyerror) seam.Error {
         self.failed = true;
-        self.failure = if (self.alert) |description|
-            crypto_error + description
-        else
-            crypto_error + internal_error;
+        self.failure = crypto_error + (self.our_alert orelse self.alert orelse internal_error);
         // A caller-owned buffer that is too small is the caller's error, and
         // the machine names it, whether this driver found it (`NoSpace`) or
         // tls's encoder did (`BufferTooShort`); everything else is a failed
@@ -1165,6 +1183,153 @@ fn carry(from: seam.Driver, to: seam.Driver) seam.Error!bool {
         moved = true;
     }
     return moved;
+}
+
+/// Where one ClientHello extension sits, and the vector that contains it.
+const ClientHelloExtension = struct {
+    /// Offset of the extension's 2-byte type field.
+    at: usize,
+    /// Offset of the ClientHello's 2-byte extensions-length field.
+    list_at: usize,
+    len: u16,
+    list_len: u16,
+};
+
+/// Walk a ClientHello's extension block. The tests below edit a real hello,
+/// so the offsets come from the message and not from a hardcoded layout.
+fn findClientHelloExtension(msg: []const u8, wanted: u16) ?ClientHelloExtension {
+    if (msg.len < 4 + 2 + 32 + 1 + 2 + 1 + 2) return null;
+    var at: usize = 4 + 2 + 32;
+    const session_id_len = msg[at];
+    at += 1 + session_id_len;
+    if (at + 2 > msg.len) return null;
+    const suites_len = std.mem.readInt(u16, msg[at..][0..2], .big);
+    at += 2 + suites_len;
+    if (at + 1 > msg.len) return null;
+    const compression_len = msg[at];
+    at += 1 + compression_len;
+    if (at + 2 > msg.len) return null;
+    const extensions_len = std.mem.readInt(u16, msg[at..][0..2], .big);
+    const list_at = at;
+    at += 2;
+    const end = at + extensions_len;
+    if (end > msg.len) return null;
+    while (at + 4 <= end) {
+        const extension_type = std.mem.readInt(u16, msg[at..][0..2], .big);
+        const extension_len = std.mem.readInt(u16, msg[at + 2 ..][0..2], .big);
+        if (at + 4 + extension_len > end) return null;
+        if (extension_type == wanted) {
+            return .{ .at = at, .list_at = list_at, .len = extension_len, .list_len = extensions_len };
+        }
+        at += 4 + extension_len;
+    }
+    return null;
+}
+
+/// Remove an extension whole and repair the handshake and extension lengths.
+fn removeClientHelloExtension(msg: []u8, found: ClientHelloExtension) []u8 {
+    const removed: usize = 4 + @as(usize, found.len);
+    const new_len = msg.len - removed;
+    @memmove(msg[found.at..new_len], msg[found.at + removed ..]);
+    std.mem.writeInt(u24, msg[1..4], @intCast(new_len - 4), .big);
+    std.mem.writeInt(u16, msg[found.list_at..][0..2], @intCast(found.list_len - removed), .big);
+    return msg[0..new_len];
+}
+
+/// Keep an extension but empty its payload, which is legal and distinct from
+/// the extension being absent (RFC 9001 §8.2).
+fn emptyClientHelloExtension(msg: []u8, found: ClientHelloExtension) []u8 {
+    const removed: usize = found.len;
+    const new_len = msg.len - removed;
+    @memmove(msg[found.at + 4 .. new_len], msg[found.at + 4 + removed ..]);
+    std.mem.writeInt(u16, msg[found.at + 2 ..][0..2], 0, .big);
+    std.mem.writeInt(u24, msg[1..4], @intCast(new_len - 4), .big);
+    std.mem.writeInt(u16, msg[found.list_at..][0..2], @intCast(found.list_len - removed), .big);
+    return msg[0..new_len];
+}
+
+const transport_limits: Limits = .{
+    .chain = fixture.certificate_der,
+    .alpn = 2,
+    .parameters = 64,
+};
+const TransportStorage = Storage(transport_limits);
+
+const TransportPair = struct {
+    server: seam.Driver,
+    hello: []u8,
+};
+
+/// A client and server driver over fresh storage, with transport parameters
+/// set on both ends and a real ClientHello composed. The storages must
+/// outlive the pair.
+fn transportPair(client: *TransportStorage, server: *TransportStorage) !TransportPair {
+    client.init();
+    server.init();
+    const insecure: Trust = .insecure;
+    const credentials = try server.credentials(fixture.certificate, fixture.key);
+    const client_driver = try client.start(.{ .client = .{
+        .policy = insecure.policy(),
+        .alpn = &.{"h3"},
+    } }, @splat(0x11));
+    const server_driver = try server.start(.{ .server = .{
+        .credentials = credentials,
+        .alpn = &.{"h3"},
+    } }, @splat(0x22));
+    try client_driver.setTransportParameters("client");
+    try server_driver.setTransportParameters("server");
+    const hello = (try client_driver.next()).?;
+    return .{ .server = server_driver, .hello = @constCast(hello.bytes) };
+}
+
+// RFC 9001 §8.2 - a server that receives a ClientHello without the
+// quic_transport_parameters extension closes with missing_extension, 0x016d.
+// The draft extension does not satisfy the requirement, and an extension that
+// is present with no bytes is not absent.
+test "RFC 9001 §8.2, a ClientHello without transport parameters is missing_extension" {
+    const missing = crypto_error + @backingInt(tls.alert.Description.missing_extension);
+
+    // Absent: the two-byte extension is not in the ClientHello at all.
+    {
+        var client: TransportStorage = undefined;
+        var server: TransportStorage = undefined;
+        defer client.deinit();
+        defer server.deinit();
+        const pair = try transportPair(&client, &server);
+        const found = findClientHelloExtension(pair.hello, transport_parameters_type).?;
+        try pair.server.feed(.initial, removeClientHelloExtension(pair.hello, found));
+        try testing.expectError(error.HandshakeFailed, pair.server.next());
+        try testing.expectEqual(missing, pair.server.errorCode());
+    }
+
+    // Only the draft extension: 0xffa5 is not 0x0039, so it is absent too.
+    {
+        var client: TransportStorage = undefined;
+        var server: TransportStorage = undefined;
+        defer client.deinit();
+        defer server.deinit();
+        const pair = try transportPair(&client, &server);
+        const found = findClientHelloExtension(pair.hello, transport_parameters_type).?;
+        std.mem.writeInt(u16, pair.hello[found.at..][0..2], 0xffa5, .big);
+        try pair.server.feed(.initial, pair.hello);
+        try testing.expectError(error.HandshakeFailed, pair.server.next());
+        try testing.expectEqual(missing, pair.server.errorCode());
+    }
+
+    // Present but empty: legal, and not a missing extension. The machine gets
+    // the empty parameter set and refuses it on its own terms.
+    {
+        var client: TransportStorage = undefined;
+        var server: TransportStorage = undefined;
+        defer client.deinit();
+        defer server.deinit();
+        const pair = try transportPair(&client, &server);
+        const found = findClientHelloExtension(pair.hello, transport_parameters_type).?;
+        try pair.server.feed(.initial, emptyClientHelloExtension(pair.hello, found));
+        _ = (try pair.server.next()).?;
+        const parameters = (try pair.server.peerTransportParameters()) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(usize, 0), parameters.len);
+    }
 }
 
 test "RFC 9001 §4, a Storage of the smallest limits that hold the fixture completes a handshake" {
