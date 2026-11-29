@@ -1414,9 +1414,12 @@ const GatedIo = struct {
         // a broadcast from this point finds it. That is the order a test needs.
         self.announce(&self.parked);
         try self.real.futexWaitTimeout(u32, ptr, expected, timeout);
-        // Woken, and not yet consumed: hold until the test says go.
-        self.announce(&self.held);
+        // Woken, and not yet consumed: hold until the test says go. The gate is
+        // read before the hold is announced, because the test releases it as
+        // soon as it sees the hold: a version read after that would match the
+        // release and sleep through it.
         const version = self.gate.load(.acquire);
+        self.announce(&self.held);
         while (self.gate.load(.acquire) == version) try self.real.futexWait(u32, &self.gate.raw, version);
     }
 
