@@ -511,7 +511,8 @@ fn onPacket(self: *Core, opened: Conn.Opened, now: Conn.Duration) Failure!void {
 
 /// The sent 1-RTT packets an ACK cleared: a reset they carried is acknowledged
 /// on its stream (§3.1). The machine already acknowledged the stream bytes, and
-/// a handshake space keeps no records.
+/// a handshake space keeps no records. Wake writers because acknowledged bytes
+/// also free send-ring storage.
 fn onAcked(self: *Core, id: Conn.SpaceId, packets: []const Recovery.SentPacket) Failure!void {
     if (id != .app) return;
     for (packets) |packet| {
@@ -527,6 +528,7 @@ fn onAcked(self: *Core, id: Conn.SpaceId, packets: []const Recovery.SentPacket) 
         }
         self.storage.records[index] = .{};
     }
+    for (self.storage.slots) |*slot| slot.changed.broadcast(self.io);
 }
 
 /// Packets declared lost (§6.1 of RFC 9002): a handshake space replays its

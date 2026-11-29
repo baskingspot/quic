@@ -1,9 +1,9 @@
 //! The sending half of a stream, RFC 9000 §3.1, with §4.1 flow control.
 //!
-//! The application writes into a buffer it owns, and asks for segments to
+//! The application writes into a ring it owns, and asks for segments to
 //! packetize. Each segment is the next run of unsent bytes that the peer's
-//! limit allows, and the stream reports how far the peer has acknowledged so the
-//! application can reuse the front of the buffer.
+//! limit allows. Acknowledged bytes leave the retransmission window, so their
+//! ring storage can carry later offsets.
 //!
 //! The state machine is §3.1's: Ready, Send, Data Sent, Data Recvd, Reset Sent,
 //! Reset Recvd. Transitions happen on what is actually sent and acknowledged,
@@ -42,7 +42,8 @@ pub const Error = error{
     NoSpace,
     /// The stream already ended or was reset; the application cannot write.
     Closed,
-    /// More bytes than the stream holds were written at an offset.
+    /// More bytes than the stream holds were written at an offset, or one
+    /// contiguous slice was requested across the ring's physical end.
     OutOfBounds,
 };
 
@@ -75,7 +76,8 @@ pub const lost_capacity = 8;
 
 id: u64,
 state: State = .ready,
-/// The application's bytes. Borrowed; the stream owns nothing.
+/// The unacknowledged bytes, indexed by absolute offset modulo the length.
+/// Borrowed; the stream owns nothing.
 buffer: []u8,
 /// How many bytes the application has written, from offset 0.
 written: u64 = 0,
@@ -124,14 +126,17 @@ pub fn write(self: *SendStream, bytes: []const u8) Error!void {
     if (self.final_size != null) return error.Closed;
     if (self.reset_code != null) return error.Closed;
     if (self.state == .data_recvd or self.state == .reset_recvd) return error.Closed;
+    if (bytes.len == 0) return;
 
-    // The only mutator of `written` is this function, and it never passes the
-    // end of the buffer, so the subtraction below cannot wrap.
-    assert(self.written <= self.buffer.len);
-    const space = self.buffer.len - @as(usize, @intCast(self.written));
+    assert(self.acked <= self.written);
+    assert(self.written - self.acked <= self.buffer.len);
+    const space = self.buffer.len - @as(usize, @intCast(self.written - self.acked));
     if (bytes.len > space) return error.NoSpace;
 
-    @memcpy(self.buffer[@intCast(self.written)..][0..bytes.len], bytes);
+    const start: usize = @intCast(self.written % self.buffer.len);
+    const first = @min(bytes.len, self.buffer.len - start);
+    @memcpy(self.buffer[start..][0..first], bytes[0..first]);
+    @memcpy(self.buffer[0 .. bytes.len - first], bytes[first..]);
     self.written += bytes.len;
 }
 
@@ -208,11 +213,12 @@ pub fn peekSegment(self: *const SendStream, max_len: u32) ?Segment {
     const available = @min(self.limit, self.written) - self.sent;
     const length: u64 = @min(available, max_len);
     const offset = self.sent;
-    const fin = if (self.final_size) |size| offset + length == size else false;
+    const bytes = self.slice(offset, @intCast(length));
+    const fin = if (self.final_size) |size| offset + bytes.len == size else false;
 
     return .{
         .offset = offset,
-        .data = self.buffer[@intCast(offset)..][0..@intCast(length)],
+        .data = bytes,
         .fin = fin,
     };
 }
@@ -230,11 +236,11 @@ fn peekLost(self: *const SendStream, max_len: u32) ?Segment {
     assert(run.start < run.end);
     assert(run.end <= self.sent);
     const length = @min(run.end - run.start, max_len);
-    const end = run.start + length;
-    const fin = self.fin_lost and end == self.final_size.?;
+    const bytes = self.slice(run.start, @intCast(length));
+    const fin = self.fin_lost and run.start + bytes.len == self.final_size.?;
     return .{
         .offset = run.start,
-        .data = self.buffer[@intCast(run.start)..@intCast(end)],
+        .data = bytes,
         .fin = fin,
         .retransmit = true,
     };
@@ -296,10 +302,22 @@ fn trimLost(self: *SendStream) void {
     if (self.lost_len > 0 and self.lost[0].start < self.acked) self.lost[0].start = self.acked;
 }
 
+/// One contiguous run in the ring, shorter at its physical end.
+fn slice(self: *const SendStream, offset: u64, length: u32) []const u8 {
+    assert(offset >= self.acked);
+    assert(offset + length <= self.written);
+    const start: usize = @intCast(offset % self.buffer.len);
+    return self.buffer[start..][0..@min(length, self.buffer.len - start)];
+}
+
 /// The bytes to put in a retransmission of `[offset, offset + length)`.
+/// A range that crosses the ring's physical end is `error.OutOfBounds`; ask
+/// for its two contiguous runs instead.
 pub fn data(self: *const SendStream, offset: u64, length: u32) Error![]const u8 {
-    if (offset + length > self.written) return error.OutOfBounds;
-    return self.buffer[@intCast(offset)..][0..length];
+    if (offset < self.acked or offset + length > self.written) return error.OutOfBounds;
+    const bytes = self.slice(offset, length);
+    if (bytes.len != length) return error.OutOfBounds;
+    return bytes;
 }
 
 /// §4.1: a MAX_STREAM_DATA frame. A limit that does not increase is ignored.
@@ -504,6 +522,43 @@ test "RFC 9000 §3.1, a write that does not fit is refused whole" {
     // An empty write is always fine: it appends nothing and cannot be short.
     try stream.write("");
     try testing.expectEqual(@as(u64, 3), stream.written);
+}
+
+test "RFC 9000 §13.3, acknowledged ring storage wraps without losing a retransmission" {
+    var buffer: [8]u8 = undefined;
+    var stream: SendStream = .init(0, &buffer, 1000);
+    try stream.write("abcdefgh");
+    try testing.expectEqualStrings("abcde", stream.nextSegment(5).?.data);
+    try stream.onAck(0, 5, false);
+
+    // The five acknowledged bytes are the only storage the next write reuses.
+    try stream.write("ijklm");
+    try testing.expectError(error.NoSpace, stream.write("n"));
+    try testing.expectEqual(@as(u64, 13), stream.written);
+    try testing.expectEqualStrings("fgh", stream.nextSegment(16).?.data);
+    try testing.expectEqualStrings("ijklm", stream.nextSegment(16).?.data);
+
+    // This lost range crosses the ring's end. It goes again as two contiguous
+    // segments with their absolute wire offsets unchanged.
+    stream.onLost(5, 8, false);
+    const old = stream.nextSegment(16).?;
+    try testing.expectEqual(@as(u64, 5), old.offset);
+    try testing.expectEqualStrings("fgh", old.data);
+    const wrapped = stream.nextSegment(16).?;
+    try testing.expectEqual(@as(u64, 8), wrapped.offset);
+    try testing.expectEqualStrings("ijklm", wrapped.data);
+    try testing.expectError(error.OutOfBounds, stream.data(5, 8));
+    try testing.expectEqualStrings("ijklm", try stream.data(8, 5));
+
+    try stream.onAck(5, 8, false);
+    try stream.write("nopqr");
+    try stream.finish();
+    const before_end = stream.nextSegment(16).?;
+    try testing.expectEqualStrings("nop", before_end.data);
+    try testing.expect(!before_end.fin);
+    const last = stream.nextSegment(16).?;
+    try testing.expectEqualStrings("qr", last.data);
+    try testing.expect(last.fin);
 }
 
 test "RFC 9000 §3.1, Data Sent is reached by finishing, not by writing" {
