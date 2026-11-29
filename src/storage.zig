@@ -34,9 +34,9 @@ pub const Limits = struct {
     /// Streams live at once, both directions and both initiators: the stream
     /// table's length, and so the most the advertised stream counts may sum to.
     streams: u16 = 4,
-    /// Each stream's receive ring and send buffer, and so the per-stream window
-    /// advertised (§4.1). The send buffer does not wrap: a stream carries at
-    /// most this many bytes out over its life.
+    /// Each stream's receive ring and send ring, and so the per-stream window
+    /// advertised (§4.1). Acknowledged send bytes free their ring storage, so a
+    /// stream can carry more than this over its life.
     stream_ring: u32 = 4096,
     /// Sent packets tracked per packet number space for loss recovery.
     sent_packets: u16 = 32,

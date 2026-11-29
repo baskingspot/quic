@@ -78,9 +78,9 @@ pub const SizingLimits = struct {
     /// length of the machine's stream table, which `listen` and `connect`
     /// allocate whole. A stream's buffers are allocated only while it lives.
     streams: u16 = 4,
-    /// Each stream's receive ring and send buffer, and so the per-stream window
-    /// this endpoint advertises (§4.1). The send buffer does not wrap: a stream
-    /// carries at most this many bytes out over its life.
+    /// Each stream's receive ring and send ring, and so the per-stream window
+    /// this endpoint advertises (§4.1). Acknowledged send bytes free their ring
+    /// storage, so a stream can carry more than this over its life.
     stream_ring: u32 = 4096,
     /// Sent packets tracked per packet number space for loss recovery.
     sent_packets: u16 = 32,
@@ -158,8 +158,8 @@ pub fn Sizing(comptime limits_given: SizingLimits) type {
         /// §4.1: the connection window, every ring full.
         pub const receive_limit: u64 = @as(u64, streams) * ring;
 
-        /// One stream's buffers, the item the endpoint's pool hands out: what
-        /// it sends, which does not wrap, and the ring it receives into.
+        /// One stream's buffers, the item the endpoint's pool hands out: the
+        /// ring it sends from and the ring it receives into.
         pub const StreamSlot = struct {
             send: [ring]u8,
             recv: [ring]u8,
@@ -853,26 +853,70 @@ pub const Stream = struct {
         }
     }
 
-    /// Queue as much of `bytes` as the send buffer holds and wake the sender.
-    /// Returns how many were queued; `error.NoSpace` once the buffer is spent,
-    /// because it does not wrap (`SizingLimits.stream_ring`).
+    /// Queue as much of `bytes` as the send ring holds and wake the sender.
+    /// Returns how many were queued. A full ring waits for the peer to
+    /// acknowledge bytes, which frees their storage for later offsets.
     pub fn write(self: Stream, io: Io, bytes: []const u8) WriteError!usize {
         const core = self.core;
         try core.mutex.lock(io);
         defer core.mutex.unlock(io);
+        while (true) {
+            const count = self.writeAvailable(io, bytes) catch |err| switch (err) {
+                error.NoSpace => {
+                    try core.storage.slots[self.index].changed.wait(io, &core.mutex);
+                    continue;
+                },
+                else => |e| return e,
+            };
+            return count;
+        }
+    }
+
+    /// `write` without the wait: `error.NoSpace` when the send ring is full.
+    /// The caller keeps the unaccepted suffix and retries after the peer
+    /// acknowledges more bytes.
+    pub fn tryWrite(self: Stream, io: Io, bytes: []const u8) WriteError!usize {
+        const core = self.core;
+        try core.mutex.lock(io);
+        defer core.mutex.unlock(io);
+        return self.writeAvailable(io, bytes);
+    }
+
+    /// Wait until `write` can accept a byte or fails. This lets an upper-layer
+    /// mutex be released while peer progress is the only way forward.
+    pub fn waitWrite(self: Stream, io: Io) WriteError!void {
+        const core = self.core;
+        try core.mutex.lock(io);
+        defer core.mutex.unlock(io);
+        while (try self.sendRoom() == 0) {
+            try core.storage.slots[self.index].changed.wait(io, &core.mutex);
+        }
+    }
+
+    /// One nonblocking write with the connection's mutex held.
+    fn writeAvailable(self: Stream, io: Io, bytes: []const u8) WriteError!usize {
+        if (bytes.len == 0) return 0;
+        const room = try self.sendRoom();
+        if (room == 0) return error.NoSpace;
+        const count = @min(room, bytes.len);
+        const entry = try self.core.held(self.index, self.generation);
+        entry.send.write(bytes[0..count]) catch unreachable;
+        self.core.wake.signal(io);
+        return count;
+    }
+
+    /// Free send-ring bytes, or zero when peer progress is required.
+    fn sendRoom(self: Stream) WriteError!usize {
+        const core = self.core;
         const entry = try core.held(self.index, self.generation);
         try core.alive();
         if (!entry.canSend()) return error.WrongDirection;
         const send = &entry.send;
         if (send.stop_sending_code != null) return error.StreamReset;
         if (send.reset_code != null or send.final_size != null) return error.StreamClosed;
-        assert(send.written <= send.buffer.len);
-        const room = send.buffer.len - @as(usize, @intCast(send.written));
-        if (room == 0) return error.NoSpace;
-        const count = @min(room, bytes.len);
-        send.write(bytes[0..count]) catch unreachable;
-        core.wake.signal(io);
-        return count;
+        assert(send.acked <= send.written);
+        assert(send.written - send.acked <= send.buffer.len);
+        return send.buffer.len - @as(usize, @intCast(send.written - send.acked));
     }
 
     /// End one half of the stream, or both, the way QUIC can:
@@ -897,6 +941,7 @@ pub const Stream = struct {
                 core.stopReceiving(self.index);
             },
         }
+        core.storage.slots[self.index].changed.broadcast(io);
         core.wake.signal(io);
     }
 

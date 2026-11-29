@@ -384,6 +384,7 @@ pub fn release(self: *Core, index: u16) void {
     assert(slot.handle == .held);
     slot.handle = .released;
     slot.generation +%= 1;
+    slot.changed.broadcast(self.io);
     self.reclaim(index);
     self.rearm();
     self.replenish();
@@ -511,7 +512,8 @@ fn onPacket(self: *Core, opened: Conn.Opened, now: Conn.Duration) Failure!void {
 
 /// The sent 1-RTT packets an ACK cleared: a reset they carried is acknowledged
 /// on its stream (§3.1). The machine already acknowledged the stream bytes, and
-/// a handshake space keeps no records.
+/// a handshake space keeps no records. Wake writers because acknowledged bytes
+/// also free send-ring storage.
 fn onAcked(self: *Core, id: Conn.SpaceId, packets: []const Recovery.SentPacket) Failure!void {
     if (id != .app) return;
     for (packets) |packet| {
@@ -527,6 +529,7 @@ fn onAcked(self: *Core, id: Conn.SpaceId, packets: []const Recovery.SentPacket) 
         }
         self.storage.records[index] = .{};
     }
+    for (self.storage.slots) |*slot| slot.changed.broadcast(self.io);
 }
 
 /// Packets declared lost (§6.1 of RFC 9002): a handshake space replays its
@@ -592,7 +595,15 @@ fn reclaim(self: *Core, index: u16) void {
     const entry = &self.conn.streams[index];
     if (entry.canRecv()) drain(&entry.recv);
     self.conn.closeStream(idOf(entry)) catch return;
-    slot.* = .{ .generation = slot.generation };
+    resetSlot(slot);
+}
+
+fn resetSlot(slot: *Slot) void {
+    // A writer can still be registered on `changed` until it returns from its
+    // wait. Keep the condition alive; only the slot's bookkeeping resets.
+    slot.handle = .none;
+    slot.owe_reset = false;
+    slot.owe_stop = false;
 }
 
 fn drain(recv: *quic.ReceiveStream) void {
@@ -1319,6 +1330,29 @@ const LossFixture = struct {
 
 /// File scope: the fixture holds two machines, which must not move.
 var loss_fixture: LossFixture = .{};
+
+test "a reclaimed slot keeps its condition until the waiter returns" {
+    var threaded: Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var slot: Slot = .{ .handle = .released, .generation = 7 };
+
+    // Register one waiter, then signal it. Reclaiming the slot must preserve
+    // both until the waiter consumes the signal and returns.
+    _ = slot.changed.state.fetchAdd(.{ .waiters = 1, .signals = 0 }, .monotonic);
+    slot.changed.broadcast(io);
+    resetSlot(&slot);
+    const state = slot.changed.state.load(.monotonic);
+    try testing.expectEqual(@as(u16, 1), state.waiters);
+    try testing.expectEqual(@as(u16, 1), state.signals);
+
+    var streams: [1]Conn.Stream = .{.{}};
+    var slots: [1]Slot = .{slot};
+    var core: Core = undefined;
+    core.storage.slots = &slots;
+    core.conn.streams = &streams;
+    try testing.expectError(error.StreamClosed, core.held(0, 6));
+}
 
 test "RFC 9002 §6.1.2, a loss timer's STREAM data leaves in the same turn, with nothing else in flight" {
     const f = &loss_fixture;
