@@ -392,7 +392,8 @@ pub fn release(self: *Core, index: u16) void {
 }
 
 /// §3.5: ask the peer to stop sending with application error `code`, if the
-/// receive half is still taking bytes.
+/// receive half is still taking bytes and was not already asked. The first
+/// code wins, so `close` after `Stream.stopSending` owes nothing.
 pub fn stopReceiving(self: *Core, index: u16, code: u64) void {
     const entry = &self.conn.streams[index];
     if (!entry.canRecv()) return;
@@ -1177,8 +1178,12 @@ const LossFixture = struct {
     lost: [8]Recovery.SentPacket = undefined,
     send_buffer: [64]u8 = undefined,
     recv_buffer: [64]u8 = undefined,
+    server_send_buffer: [64]u8 = undefined,
+    server_recv_buffer: [64]u8 = undefined,
     stream_slots: [1]quic.StreamTable.Slot = undefined,
     streams: [1]Conn.Stream = undefined,
+    server_stream_slots: [1]quic.StreamTable.Slot = undefined,
+    server_streams: [1]Conn.Stream = undefined,
     datagram_in: [1500]u8 = undefined,
     datagram_out: [1500]u8 = undefined,
     plaintext: [1500]u8 = undefined,
@@ -1271,6 +1276,7 @@ const LossFixture = struct {
         self.server_stub = .{ .handshake_secrets = both, .app_secrets = app, .peer_parameters = client_parameters };
 
         self.streams = .{.{ .send_buffer = &self.send_buffer, .recv_buffer = &self.recv_buffer }};
+        self.server_streams = .{.{ .send_buffer = &self.server_send_buffer, .recv_buffer = &self.server_recv_buffer }};
         self.core.init(.{
             .io = io,
             .socket = socket,
@@ -1298,9 +1304,13 @@ const LossFixture = struct {
             .destination_connection_id = &client_id,
             .source_connection_id = &server_id,
             .tls = self.server_stub.driver(),
+            .stream_slots = &self.server_stream_slots,
+            .streams = &self.server_streams,
+            .max_streams_bidi = 1,
             .transport_parameters = self.encode(2, .server, .{
                 .original_destination_connection_id = &server_id,
                 .initial_source_connection_id = &server_id,
+                .initial_max_streams_bidi = 1,
             }),
         });
         try self.server.installSpaces();
@@ -1353,6 +1363,42 @@ test "a reclaimed slot keeps its condition until the waiter returns" {
     core.storage.slots = &slots;
     core.conn.streams = &streams;
     try testing.expectError(error.StreamClosed, core.held(0, 6));
+}
+
+test "RFC 9000 §19.5, a stop-sending code survives close and is sent once" {
+    const f = &loss_fixture;
+    f.* = .{};
+    try f.init();
+    defer f.deinit();
+    const io = f.threaded.io();
+
+    const entry = try f.core.conn.openStream(0);
+    const index = f.core.indexOf(entry);
+    // The application stops with a code, then closes on the way out, both
+    // before the sender runs: the handler's `defer stream.close(io)` pattern.
+    f.core.stopReceiving(index, 0x10c);
+    f.core.finishSending(index);
+    f.core.stopReceiving(index, 0);
+    _ = try f.core.turn();
+
+    // The STOP_SENDING went out beside the FIN. Feed them in the order the
+    // socket has them; the stop is the one that sets the peer's code.
+    var datagram: [1500]u8 = undefined;
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } };
+    const message = try f.observer.receiveTimeout(io, &datagram, timeout);
+    try f.acknowledge(message.data);
+    var peer = f.server.stream(entry.send.id) orelse return error.TestUnexpectedResult;
+    if (peer.send.stop_sending_code == null) {
+        const next = try f.observer.receiveTimeout(io, &datagram, timeout);
+        try f.acknowledge(next.data);
+        peer = f.server.stream(entry.send.id) orelse return error.TestUnexpectedResult;
+    }
+    try testing.expectEqual(@as(?u64, 0x10c), peer.send.stop_sending_code);
+
+    // A close after the frame went out queues nothing more and keeps the code.
+    f.core.stopReceiving(index, 0);
+    try testing.expectEqual(false, f.core.storage.slots[index].owe_stop);
+    try testing.expectEqual(@as(?u64, 0x10c), f.core.conn.streams[index].recv.stop_sending_code);
 }
 
 test "RFC 9002 §6.1.2, a loss timer's STREAM data leaves in the same turn, with nothing else in flight" {

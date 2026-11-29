@@ -194,10 +194,15 @@ pub fn onReset(self: *ReceiveStream, error_code: u64, final_size: u64) Error!voi
 /// §3.5: the application is no longer interested. Returns the error code to put
 /// in a STOP_SENDING frame, or null when there is nothing to send.
 ///
+/// The first call wins. A second one, such as `Stream.close` from a handler's
+/// `defer` after it already stopped with a code, is a no-op: rewriting the
+/// code would put 0 on the wire and lose the application's.
+///
 /// STREAM frames that arrive afterwards still count against flow control, so
 /// this does not stop `onData` from accounting; it stops it from storing.
 pub fn onStopSending(self: *ReceiveStream, error_code: u64) ?u64 {
     if (self.state != .recv and self.state != .size_known) return null;
+    if (self.stop_sending_code != null) return null;
     self.stop_sending_code = error_code;
     return error_code;
 }
@@ -416,6 +421,9 @@ test "RFC 9000 §3.5, STOP_SENDING is answered once and only while receiving" {
     var ring: [16]u8 = undefined;
     var stream: ReceiveStream = .init(0, &ring, 16);
     try testing.expectEqual(@as(?u64, 7), stream.onStopSending(7));
+    // The first code wins: a close after the stop must not rewrite it.
+    try testing.expectEqual(@as(?u64, null), stream.onStopSending(9));
+    try testing.expectEqual(@as(?u64, 7), stream.stop_sending_code);
     // Frames after the stop are still accounted for flow control.
     _ = try stream.onData(0, "abc", false);
     try testing.expectEqual(@as(u64, 3), stream.highest);

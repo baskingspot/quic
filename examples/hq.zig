@@ -422,11 +422,10 @@ fn sendOpenRequest(connection: quic_io.Connection, io: Io) !quic_io.Stream {
 fn stopWithCode(io: Io) !void {
     const connection = try test_server.accept(io);
     const stream = try connection.acceptStream(io);
-    defer stream.close(io);
     try stream.stopSending(io, h3_request_cancelled);
-    // A FIN tells the client its request is done, so it can look at the stop
-    // without waiting for this side to read anything more.
-    try stream.shutdown(io, .send);
+    // The handler's `defer stream.close(io)` must not rewrite the code or
+    // queue a second STOP_SENDING.
+    stream.close(io);
     try testing.expectError(error.ConnectionClosed, connection.acceptStream(io));
 }
 

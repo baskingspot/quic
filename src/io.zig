@@ -963,7 +963,8 @@ pub const Stream = struct {
 
     /// §19.5: ask the peer to stop sending with application error `code`.
     /// Reads return 0 from here. A receive half that is already over is left
-    /// alone; the send half goes on.
+    /// alone; the send half goes on. The first code wins: a second call, or a
+    /// later `close`, does not rewrite it or put a second frame on the wire.
     pub fn stopSending(self: Stream, io: Io, code: u64) ShutdownError!void {
         const core = self.core;
         try core.mutex.lock(io);
