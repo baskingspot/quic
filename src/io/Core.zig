@@ -1044,24 +1044,12 @@ fn end(self: *Core, err: Failure) void {
 
 /// §20.1: the transport error code a failure closes the connection with.
 fn transportCode(self: *Core, err: Failure) u64 {
-    const code: error_code.Transport = switch (err) {
-        error.HandshakeFailed => return if (self.conn.tls) |tls| tls.errorCode() else 0x01,
-        error.FlowControl => .flow_control_error,
-        error.StreamLimit => .stream_limit_error,
-        error.StreamState => .stream_state_error,
-        error.FinalSize => .final_size_error,
-        error.TransportParameter => .transport_parameter_error,
-        error.ProtocolViolation, error.WrongFrameSpace, error.NonMinimalFrameType => .protocol_violation,
-        error.UnknownFrameType,
-        error.InvalidFrameType,
-        error.InvalidAckRange,
-        error.InvalidRetirePriorTo,
-        error.EmptyToken,
-        error.StreamCountTooLarge,
-        => .frame_encoding_error,
-        else => .internal_error,
-    };
-    return code.toInt();
+    // The handshake is the one failure whose code only the driver knows: it is
+    // CRYPTO_ERROR plus the TLS alert.
+    if (err == error.HandshakeFailed) {
+        return if (self.conn.tls) |tls| tls.errorCode() else error_code.Transport.internal_error.toInt();
+    }
+    return error_code.forConnectionError(err).toInt();
 }
 
 // -- Bookkeeping -----------------------------------------------------------

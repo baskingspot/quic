@@ -138,7 +138,8 @@ pub const Error = protection.Error ||
         /// peer-visible, not a dropped packet: the connection closes with
         /// STREAM_LIMIT_ERROR.
         StreamLimit,
-        /// §12.4: STREAM frames belong to the application space only.
+        /// §12.4 Table 3: the frame is not permitted in this packet number
+        /// space, which is PROTOCOL_VIOLATION.
         WrongFrameSpace,
         /// §2.1: the stream cannot carry data in this direction, or it is the
         /// other endpoint's to open.
@@ -147,16 +148,17 @@ pub const Error = protection.Error ||
         /// kind. This is the caller's own open being refused, never a peer
         /// violation, so it is not a connection error.
         NoStreamCredit,
-        /// §19.11: a MAX_STREAMS frame that permits a stream id this protocol
-        /// cannot encode, which is FRAME_ENCODING_ERROR for the caller to close
-        /// with.
+        /// §19.11 and §19.14: a MAX_STREAMS or STREAMS_BLOCKED count that
+        /// permits a stream id this protocol cannot encode, which is
+        /// FRAME_ENCODING_ERROR for the caller to close with.
         StreamCountTooLarge,
         /// §7.2: a long header names a different endpoint than the one this
         /// connection sends to. It is not this connection's packet, so the
         /// caller drops it rather than closing anything.
         WrongConnectionId,
-        /// §19.20: the peer sent a frame that only one role may send, which is
-        /// a connection error (PROTOCOL_VIOLATION) and not a caller mistake.
+        /// §13.1, §19.7, §19.16, and §19.20: the peer sent a frame, or named a
+        /// packet or connection ID, that its role or state does not permit.
+        /// The connection closes with PROTOCOL_VIOLATION.
         ProtocolViolation,
         /// §10.2.1 and §10.2.2: this connection has sent or received a
         /// CONNECTION_CLOSE, so it processes no more packets. Only the close
@@ -677,6 +679,11 @@ pub const Opened = struct {
     packet_number: u64,
     header_len: u32,
     packet_len: u32,
+    /// §13.2.1: a packet is ack-eliciting unless every frame in it is ACK,
+    /// PADDING, or CONNECTION_CLOSE. An ACK-only packet is never acknowledged,
+    /// and two endpoints that acknowledge each other's acknowledgments keep
+    /// each other's idle timers alive forever.
+    ack_eliciting: bool,
     /// The frames the machine did not act on, in wire order, borrowed from
     /// `payload`. CRYPTO frames went to the driver, STREAM, RESET_STREAM, and
     /// STOP_SENDING frames to their stream, MAX_DATA, MAX_STREAM_DATA, and
@@ -1120,7 +1127,7 @@ pub fn feed(
 
     const raw = try self.open(try self.locate(datagram), plaintext);
     const opened = try self.finish(raw, frames, stream_events, events, now);
-    try self.commitPacket(raw.id, raw.packet_number);
+    try self.commitPacket(raw.id, raw.packet_number, opened.ack_eliciting);
     return opened;
 }
 
@@ -1137,8 +1144,11 @@ pub fn feed(
 /// handshake on the client's Finished, and §4.9.2 discards the Handshake space
 /// there, so the space the walk was recording into has to be finished with
 /// first.
-fn commitPacket(self: *Conn, id: SpaceId, number: u64) Error!void {
-    self.commit(id, number);
+fn commitPacket(self: *Conn, id: SpaceId, number: u64, ack_eliciting: bool) Error!void {
+    // §13.2.1: an acknowledgment is never owed for a packet that carried only
+    // ACK, PADDING, or CONNECTION_CLOSE. Recording it would owe one anyway,
+    // and two endpoints acknowledging each other's acknowledgments never stop.
+    if (ack_eliciting) self.commit(id, number);
     // The packet may have closed the connection, which is the one case where
     // there is nothing left to install and no error to report: the caller gets
     // the Opened it asked for.
@@ -1305,11 +1315,38 @@ fn finish(
     // previous call's records behind for the caller to read twice.
     events.clear();
 
+    // §12.4: "An endpoint MUST treat receipt of a packet containing no frames
+    // as a connection error of type PROTOCOL_VIOLATION." A payload of PADDING
+    // is a frame and stays legal, so this tests the empty payload itself and
+    // not whether anything ack-eliciting was found.
+    if (raw.payload.len == 0) return error.ProtocolViolation;
+
     var cursor: Cursor = .init(raw.payload);
     var count: usize = 0;
     var stream_count: usize = 0;
+    var ack_eliciting = false;
     while (!cursor.atEnd()) {
-        switch (try frame.read(&cursor)) {
+        const parsed_frame = try frame.read(&cursor);
+        switch (parsed_frame) {
+            .padding, .ack, .connection_close => {},
+            else => ack_eliciting = true,
+        }
+        switch (parsed_frame) {
+            // §12.4 Table 3: these frames are application-space only. The
+            // machine has no other use for them, so the space check is all it
+            // owes before handing them to the caller.
+            .data_blocked,
+            .stream_data_blocked,
+            .new_connection_id,
+            .path_challenge,
+            .path_response,
+            => if (raw.id != .app) return error.WrongFrameSpace,
+            .streams_blocked => |blocked| try self.onStreamsBlocked(raw.id, blocked),
+            .retire_connection_id => |sequence| try self.onRetireConnectionId(raw.id, sequence),
+            .new_token => try self.onNewToken(raw.id),
+            else => {},
+        }
+        switch (parsed_frame) {
             .crypto => |crypto| try self.feedCrypto(raw.id, crypto.offset, crypto.data),
             .stream => |frame_stream| try self.onStreamFrame(
                 raw.id,
@@ -1365,6 +1402,7 @@ fn finish(
         .frames = frames[0..count],
         .streams = stream_events[0..stream_count],
         .payload = raw.payload,
+        .ack_eliciting = ack_eliciting,
     };
 }
 
@@ -1382,12 +1420,11 @@ fn onAck(
 ) Error!void {
     const space = try self.spaceFor(id);
 
-    // §19.3.1: an acknowledgment of a packet number this endpoint never used is
-    // not reordering, it is a peer that is broken or lying, and the caller's
-    // answer is to close the connection. `next_packet_number` is the first
-    // number not yet sent, so everything below it exists.
-    if (space.next_packet_number == 0) return error.InvalidAckRange;
-    if (ack.largest >= space.next_packet_number) return error.InvalidAckRange;
+    // §13.1: an acknowledgment of a packet this endpoint never sent is a
+    // PROTOCOL_VIOLATION, not malformed wire. `next_packet_number` is the
+    // first number not yet sent, so everything below it exists; zero means
+    // nothing has been sent in this space at all.
+    if (ack.largest >= space.next_packet_number) return error.ProtocolViolation;
 
     var scaled = ack;
     scaled.delay = self.ackDelay(ack.delay);
@@ -1632,7 +1669,7 @@ pub const Datagram = struct {
             // packet to skip: the peer's own bytes arrived intact and say
             // something invalid (§12.4).
             const opened = try conn.finish(raw, frames, stream_events, events, now);
-            try conn.commitPacket(raw.id, raw.packet_number);
+            try conn.commitPacket(raw.id, raw.packet_number, opened.ack_eliciting);
             return opened;
         }
         return null;
@@ -2476,6 +2513,43 @@ fn onMaxStreams(self: *Conn, space: SpaceId, value: frame.MaxStreams) Error!void
         .bidi => self.peer_max_streams.bidi = @max(self.peer_max_streams.bidi, value.maximum),
         .uni => self.peer_max_streams.uni = @max(self.peer_max_streams.uni, value.maximum),
     }
+}
+
+/// §19.14: a STREAMS_BLOCKED frame that names a stream this endpoint may
+/// open. The frame is a signal to the application, not a request the machine
+/// answers, so an in-range value goes to the caller and an out-of-range one
+/// closes the connection (§19.11 and §19.14 share the 2^60 bound).
+fn onStreamsBlocked(_: *Conn, space: SpaceId, value: frame.MaxStreams) Error!void {
+    // §12.4: STREAMS_BLOCKED belongs to the application space.
+    if (space != .app) return error.WrongFrameSpace;
+    if (value.maximum > max_streams) return error.StreamCountTooLarge;
+}
+
+/// §19.16: a RETIRE_CONNECTION_ID must name a sequence number this endpoint
+/// sent the peer. This build never sends NEW_CONNECTION_ID, so it has issued
+/// exactly one: sequence 0, the connection ID the handshake named. Retiring
+/// sequence 0 is valid and goes to the caller; anything above it was never
+/// issued and is PROTOCOL_VIOLATION.
+///
+/// An endpoint that provided a zero-length connection ID to its peer cannot
+/// have that ID retired at all, which the same section makes a connection
+/// error.
+fn onRetireConnectionId(self: *Conn, space: SpaceId, sequence: u64) Error!void {
+    // §12.4: RETIRE_CONNECTION_ID belongs to the application space.
+    if (space != .app) return error.WrongFrameSpace;
+    if (self.source_connection_id.len == 0) return error.ProtocolViolation;
+    if (sequence != 0) return error.ProtocolViolation;
+}
+
+/// §19.7: a client receives NEW_TOKEN to use on a later connection, so it is
+/// a caller frame. A client MUST NOT send one, and a server that receives one
+/// closes with PROTOCOL_VIOLATION. That is the rule the client role exercises:
+/// the server is the one that may put this frame on the wire.
+fn onNewToken(self: *Conn, space: SpaceId) Error!void {
+    if (self.role == .server) return error.ProtocolViolation;
+    // §12.4: NEW_TOKEN is a 1-RTT frame, so a client receiving one anywhere
+    // else has the wrong space rather than an expected frame.
+    if (space != .app) return error.WrongFrameSpace;
 }
 
 /// §19.11: the largest MAX_STREAMS count that can describe a stream id.
@@ -4222,6 +4296,84 @@ test "RFC 9000 §19.8, a packed packet reports its number and the frames it carr
     _ = try client.feed(datagram[0..ack], &plaintext, &parsed, &stream_events, &report, 0);
     try testing.expectEqual(@as(usize, 1), report.ackedPackets().len);
     try testing.expectEqual(flight.number, report.ackedPackets()[0].packet_number);
+}
+
+test "RFC 9000 §13.2.1, an ACK-only packet owes no acknowledgment" {
+    const dcid = [_]u8{0xd6};
+    var client_send: [64]u8 = undefined;
+    var client_ring: [64]u8 = undefined;
+    var client_slots: [1]StreamTable.Slot = undefined;
+    var client_streams: [1]Conn.Stream = .{
+        .{ .send_buffer = &client_send, .recv_buffer = &client_ring, .recv_limit_bytes = 64 },
+    };
+    var client_loss: LossTables = .{};
+    var client: Conn = .init(.{
+        .role = .client,
+        .loss = client_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &.{0xd6},
+        .source_connection_id = &dcid,
+        .stream_slots = &client_slots,
+        .streams = &client_streams,
+        .receive_limit = 1024,
+        .peer = .{
+            .max_data = 64,
+            .stream_data = .{ .bidi_remote = 64, .bidi_local = 64 },
+            .max_streams = .{ .bidi = 8, .uni = 8 },
+        },
+    });
+    var server_ring: [64]u8 = undefined;
+    var server_slots: [1]StreamTable.Slot = undefined;
+    var server_streams: [1]Conn.Stream = .{
+        .{ .recv_buffer = &server_ring, .recv_limit_bytes = 64 },
+    };
+    var server_loss: LossTables = .{};
+    var server: Conn = .init(.{
+        .role = .server,
+        .loss = server_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &.{0xd6},
+        .source_connection_id = &dcid,
+        .stream_slots = &server_slots,
+        .streams = &server_streams,
+        .receive_limit = 1024,
+    });
+    const client_secret: [protection.secret_length]u8 = @splat(0x61);
+    const server_secret: [protection.secret_length]u8 = @splat(0x62);
+    installApp(&client, &server, client_secret, server_secret);
+
+    // One ack-eliciting packet from the client: the server owes an ACK for it.
+    const first = try client.openStream(0);
+    try first.send.write("x");
+    var offers = [_]Offer{.{ .stream_id = 0, .length = 64 }};
+    var written: [1]Written = undefined;
+    var frame_bytes: [256]u8 = undefined;
+    var datagram: [512]u8 = undefined;
+    var plaintext: [1400]u8 = undefined;
+    var parsed: [8]frame.Frame = undefined;
+    var acked: [8]Recovery.SentPacket = undefined;
+    var lost: [8]Recovery.SentPacket = undefined;
+    var report: Recovery.Events = .init(&acked, &lost);
+    var stream_events: [16]StreamEvent = undefined;
+
+    const flight = (try client.writeStreams(.{
+        .offers = &offers,
+        .frames = &frame_bytes,
+        .out = &datagram,
+        .written = &written,
+        .max_payload = 512,
+        .now = 0,
+    })) orelse return error.TestUnexpectedResult;
+    _ = try server.feed(datagram[0..flight.length], &plaintext, &parsed, &stream_events, &report, 0);
+    try testing.expect(server.ackOwed(.app));
+
+    // The server's acknowledgment is ACK-only, so the client owes nothing back.
+    // Without that rule the two acknowledge each other forever and no idle
+    // timer ever expires.
+    const ack = try server.writeAck(.app, &datagram, 0);
+    const opened = try client.feed(datagram[0..ack], &plaintext, &parsed, &stream_events, &report, 0);
+    try testing.expect(!opened.ack_eliciting);
+    try testing.expect(!client.ackOwed(.app));
 }
 
 test "RFC 9000 §4.1, a packet that fits part of an offer says where to resume" {
@@ -8037,7 +8189,7 @@ test "a loss configuration with an empty table is refused" {
     try testing.expect(!lossTablesValid(no_records));
 }
 
-test "RFC 9000 §19.3.1, an acknowledgment of a packet never sent is a connection error" {
+test "RFC 9000 §13.1, an acknowledgment of a packet never sent is PROTOCOL_VIOLATION" {
     const dcid = [_]u8{ 0x81, 0x82 };
     var client_loss: LossTables = .{};
     var adopted_cid: [20]u8 = undefined;
@@ -8074,7 +8226,7 @@ test "RFC 9000 §19.3.1, an acknowledgment of a packet never sent is a connectio
     const ack_len = try server.writeAck(.initial, &datagram, 0);
 
     try testing.expectError(
-        error.InvalidAckRange,
+        error.ProtocolViolation,
         client.feed(datagram[0..ack_len], &plaintext, &frames, &stream_events, &report, 0),
     );
     // The acknowledgement was refused before the estimator moved.
@@ -8902,4 +9054,242 @@ test "RFC 9000 §13.3, a lost HANDSHAKE_DONE is sent once more, not twice" {
     var stream_events: [4]StreamEvent = undefined;
     _ = try client.feed(datagram[0..again], &plaintext, &frames, &stream_events, &report, 0);
     try testing.expect(client.handshakeConfirmed());
+}
+
+/// A client and a server with both Handshake and application keys, for the
+/// §12.4 and §19 frame rules that need no stream. One helper builds the pair;
+/// `feedFrame` seals a frame the sender would never really send, which is the
+/// point of a conformance case.
+const FrameFixture = struct {
+    client_loss: LossTables = .{},
+    server_loss: LossTables = .{},
+    client: Conn = undefined,
+    server: Conn = undefined,
+    acked: [8]Recovery.SentPacket = undefined,
+    lost: [8]Recovery.SentPacket = undefined,
+    report: Recovery.Events = undefined,
+    stream_events: [8]StreamEvent = undefined,
+    datagram: [1024]u8 = undefined,
+    plaintext: [1400]u8 = undefined,
+    frames: [8]frame.Frame = undefined,
+    payload: [64]u8 = undefined,
+
+    fn init(self: *FrameFixture) void {
+        const dcid = [_]u8{ 0xf1, 0xf2 };
+        self.report = .init(&self.acked, &self.lost);
+        self.client = .init(.{
+            .role = .client,
+            .loss = self.client_loss.value(),
+            .original_destination_connection_id = &dcid,
+            .destination_connection_id = &dcid,
+            .source_connection_id = &.{0xf3},
+        });
+        self.server = .init(.{
+            .role = .server,
+            .loss = self.server_loss.value(),
+            .original_destination_connection_id = &dcid,
+            .destination_connection_id = &.{0xf3},
+            .source_connection_id = &dcid,
+        });
+        installHandshake(&self.client, &self.server, @splat(0xf4), @splat(0xf5));
+        installApp(&self.client, &self.server, @splat(0xf6), @splat(0xf7));
+    }
+
+    fn feedFrame(
+        self: *FrameFixture,
+        sender: *Conn,
+        receiver: *Conn,
+        space: SpaceId,
+        value: frame.Frame,
+    ) !Opened {
+        var writer: Writer = .init(&self.payload);
+        try frame.write(&writer, value);
+        return self.feedBytes(sender, receiver, space, writer.written());
+    }
+
+    fn feedBytes(
+        self: *FrameFixture,
+        sender: *Conn,
+        receiver: *Conn,
+        space: SpaceId,
+        bytes: []const u8,
+    ) !Opened {
+        const sent = try sender.writeFrames(space, bytes, &self.datagram, .data(0));
+        return receiver.feed(
+            self.datagram[0..sent],
+            &self.plaintext,
+            &self.frames,
+            &self.stream_events,
+            &self.report,
+            0,
+        );
+    }
+};
+
+test "RFC 9000 §12.4, PATH_CHALLENGE and PATH_RESPONSE in Handshake are PROTOCOL_VIOLATION" {
+    var f: FrameFixture = .{};
+    f.init();
+
+    inline for (.{
+        frame.Frame{ .path_challenge = @splat(0x11) },
+        frame.Frame{ .path_response = @splat(0x22) },
+    }) |value| {
+        try testing.expectError(
+            error.WrongFrameSpace,
+            f.feedFrame(&f.server, &f.client, .handshake, value),
+        );
+        // The same frames are the application space's to hand up.
+        const opened = try f.feedFrame(&f.server, &f.client, .app, value);
+        try testing.expectEqual(@as(usize, 1), opened.frames.len);
+    }
+}
+
+test "RFC 9000 §12.4, DATA_BLOCKED and STREAM_DATA_BLOCKED in Handshake are PROTOCOL_VIOLATION" {
+    var f: FrameFixture = .{};
+    f.init();
+
+    inline for (.{
+        frame.Frame{ .data_blocked = 64 },
+        frame.Frame{ .stream_data_blocked = .{ .stream_id = 0, .maximum = 64 } },
+    }) |value| {
+        try testing.expectError(
+            error.WrongFrameSpace,
+            f.feedFrame(&f.server, &f.client, .handshake, value),
+        );
+        const opened = try f.feedFrame(&f.server, &f.client, .app, value);
+        try testing.expectEqual(@as(usize, 1), opened.frames.len);
+    }
+}
+
+test "RFC 9000 §19.7, a server refuses NEW_TOKEN from a client, and a client accepts one" {
+    var f: FrameFixture = .{};
+    f.init();
+
+    // §19.7: clients MUST NOT send NEW_TOKEN, so the server closes.
+    try testing.expectError(
+        error.ProtocolViolation,
+        f.feedFrame(&f.client, &f.server, .app, .{ .new_token = "token" }),
+    );
+
+    // A server may send one, and the client hands it to the caller for a
+    // later connection.
+    const opened = try f.feedFrame(&f.server, &f.client, .app, .{ .new_token = "token" });
+    try testing.expectEqual(@as(usize, 1), opened.frames.len);
+    switch (opened.frames[0]) {
+        .new_token => |token| try testing.expectEqualSlices(u8, "token", token),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "RFC 9000 §19.16, RETIRE_CONNECTION_ID for a sequence never issued is PROTOCOL_VIOLATION" {
+    var f: FrameFixture = .{};
+    f.init();
+
+    // This build never sends NEW_CONNECTION_ID, so sequence 0 is the only one
+    // it has issued. Sequence 1 was never sent to the peer.
+    try testing.expectError(
+        error.ProtocolViolation,
+        f.feedFrame(&f.client, &f.server, .app, .{ .retire_connection_id = 1 }),
+    );
+    // Retiring the connection ID the handshake named is valid.
+    const opened = try f.feedFrame(&f.client, &f.server, .app, .{ .retire_connection_id = 0 });
+    try testing.expectEqual(@as(usize, 1), opened.frames.len);
+    switch (opened.frames[0]) {
+        .retire_connection_id => |sequence| try testing.expectEqual(@as(u64, 0), sequence),
+        else => return error.TestUnexpectedResult,
+    }
+    // §12.4: and it belongs to the application space either way.
+    try testing.expectError(
+        error.WrongFrameSpace,
+        f.feedFrame(&f.client, &f.server, .handshake, .{ .retire_connection_id = 0 }),
+    );
+}
+
+test "RFC 9000 §19.14, STREAMS_BLOCKED above 2^60 is STREAM_LIMIT_ERROR or FRAME_ENCODING_ERROR" {
+    var f: FrameFixture = .{};
+    f.init();
+
+    try testing.expectError(
+        error.StreamCountTooLarge,
+        f.feedFrame(&f.client, &f.server, .app, .{ .streams_blocked = .{
+            .direction = .bidi,
+            .maximum = (1 << 60) + 1,
+        } }),
+    );
+    // 2^60 itself still names the last encodable stream ID.
+    const opened = try f.feedFrame(&f.client, &f.server, .app, .{ .streams_blocked = .{
+        .direction = .uni,
+        .maximum = 1 << 60,
+    } });
+    try testing.expectEqual(@as(usize, 1), opened.frames.len);
+    // §12.4: and the frame is application-space only.
+    try testing.expectError(
+        error.WrongFrameSpace,
+        f.feedFrame(&f.client, &f.server, .handshake, .{ .streams_blocked = .{
+            .direction = .bidi,
+            .maximum = 1,
+        } }),
+    );
+}
+
+test "RFC 9000 §12.4, a packet with no frames is PROTOCOL_VIOLATION and PADDING is still legal" {
+    var f: FrameFixture = .{};
+    f.init();
+
+    const empty = try f.client.writeFrames(.app, &[_]u8{}, &f.datagram, .data(0));
+    try testing.expectError(error.ProtocolViolation, f.server.feed(
+        f.datagram[0..empty],
+        &f.plaintext,
+        &f.frames,
+        &f.stream_events,
+        &f.report,
+        0,
+    ));
+
+    // A packet containing one PADDING frame contains a frame, so it is valid
+    // even though it is not ack-eliciting.
+    const padding = try f.client.writeFrames(.app, &[_]u8{0x00}, &f.datagram, .data(0));
+    const opened = try f.server.feed(
+        f.datagram[0..padding],
+        &f.plaintext,
+        &f.frames,
+        &f.stream_events,
+        &f.report,
+        0,
+    );
+    // PADDING has no meaning to hand anyone, so the packet opens with no
+    // caller frames and is simply not ack-eliciting.
+    try testing.expectEqual(@as(usize, 0), opened.frames.len);
+    try testing.expect(!opened.ack_eliciting);
+}
+
+test "RFC 9000 §12.4, a frame cut short is FRAME_ENCODING_ERROR, not INTERNAL_ERROR" {
+    var f: FrameFixture = .{};
+    f.init();
+
+    // STREAM type 0x0a (LEN present), stream 0, a length of 5, and one byte.
+    const truncated = [_]u8{ 0x0a, 0x00, 0x05, 'x' };
+    try testing.expectError(
+        error.Truncated,
+        f.feedBytes(&f.client, &f.server, .app, &truncated),
+    );
+}
+
+test "RFC 9000 §13.1, an ACK for a packet never sent is PROTOCOL_VIOLATION" {
+    var f: FrameFixture = .{};
+    f.init();
+
+    var writer: Writer = .init(&f.payload);
+    try frame.write(&writer, .{ .ack = .{
+        .largest = 5,
+        .delay = 0,
+        .first_range = 0,
+        .range_count = 0,
+        .bytes = "",
+        .ecn = null,
+    } });
+    try testing.expectError(
+        error.ProtocolViolation,
+        f.feedBytes(&f.client, &f.server, .app, writer.written()),
+    );
 }

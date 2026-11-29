@@ -77,6 +77,33 @@ pub fn forFrameError(err: frame.Error) Transport {
     };
 }
 
+/// The code a connection closes with for any error the machine can report.
+///
+/// The caller handles a failed handshake first, because only its driver knows
+/// the CRYPTO_ERROR code. Everything else is here so one table answers §20.1
+/// and a truncation cannot quietly become INTERNAL_ERROR. An error this table
+/// does not know is INTERNAL_ERROR, which is the honest answer for a bug.
+pub fn forConnectionError(err: anyerror) Transport {
+    return switch (err) {
+        error.FlowControl => .flow_control_error,
+        error.StreamLimit => .stream_limit_error,
+        error.StreamState => .stream_state_error,
+        error.FinalSize => .final_size_error,
+        error.TransportParameter => .transport_parameter_error,
+        error.ProtocolViolation, error.WrongFrameSpace, error.NonMinimalFrameType => .protocol_violation,
+        error.Truncated,
+        error.UnknownFrameType,
+        error.InvalidFrameType,
+        error.InvalidAckRange,
+        error.InvalidRetirePriorTo,
+        error.InvalidConnectionId,
+        error.EmptyToken,
+        error.StreamCountTooLarge,
+        => .frame_encoding_error,
+        else => .internal_error,
+    };
+}
+
 test "RFC 9000 §20.1, the codes and their values" {
     try testing.expectEqual(@as(u64, 0x00), Transport.no_error.toInt());
     try testing.expectEqual(@as(u64, 0x07), Transport.frame_encoding_error.toInt());
@@ -94,6 +121,37 @@ test "RFC 9000 §20.1, CRYPTO_ERROR carries a TLS alert" {
     try testing.expectEqual(@as(?u8, 0x2a), tlsAlert(code));
     try testing.expectEqual(@as(?u8, null), tlsAlert(.protocol_violation));
     try testing.expectEqual(@as(?u8, null), tlsAlert(Transport.fromInt(0x01ff + 1)));
+}
+
+test "RFC 9000 §20.1, a truncated frame is FRAME_ENCODING_ERROR, not INTERNAL_ERROR" {
+    try testing.expectEqual(
+        Transport.frame_encoding_error,
+        forConnectionError(error.Truncated),
+    );
+    try testing.expectEqual(
+        Transport.frame_encoding_error,
+        forConnectionError(error.InvalidAckRange),
+    );
+    try testing.expectEqual(
+        Transport.frame_encoding_error,
+        forConnectionError(error.InvalidConnectionId),
+    );
+    try testing.expectEqual(
+        Transport.frame_encoding_error,
+        forConnectionError(error.StreamCountTooLarge),
+    );
+    try testing.expectEqual(
+        Transport.protocol_violation,
+        forConnectionError(error.ProtocolViolation),
+    );
+    try testing.expectEqual(
+        Transport.protocol_violation,
+        forConnectionError(error.WrongFrameSpace),
+    );
+    try testing.expectEqual(
+        Transport.flow_control_error,
+        forConnectionError(error.FlowControl),
+    );
 }
 
 test "RFC 9000 §12.4, a frame error names the code that closes the connection" {
