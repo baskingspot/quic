@@ -362,6 +362,11 @@ pub fn Endpoint(comptime S: type) type {
         const Self = @This();
 
         sizing: S,
+        /// The machine this endpoint drives, built in place by `listen` or
+        /// `connect`. It is here rather than inside `Core` because the core
+        /// points at it: an endpoint that serves more than one connection
+        /// holds an array of these and a core per entry.
+        connection: Conn = undefined,
         core: Core,
         driver: quic.handshake.Driver,
         parameters: TransportParameters,
@@ -607,6 +612,7 @@ pub fn Endpoint(comptime S: type) type {
                 .io = io,
                 .socket = socket,
                 .peer = peer,
+                .conn = &self.connection,
                 .storage = self.sizing.coreStorage(),
                 .events = .init(&self.sizing.acked, &self.sizing.lost),
                 .loss = self.sizing.loss(),
