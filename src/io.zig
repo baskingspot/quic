@@ -68,16 +68,18 @@ pub const ConnectionError = Core.Failure;
 /// `SizingLimits.tls` (`error.NoSpace`), such as a certificate chain longer
 /// than `tls.chain` DER bytes, and an allocator that cannot supply the
 /// handshake's buffers, the stream table, and the pool (`error.OutOfMemory`).
-pub const ListenError = driver.LoadError || driver.Error || Allocator.Error;
+pub const ListenError = driver.LoadError || driver.Error || Allocator.Error || error{NotImplemented};
 pub const AcceptError = ConnectionError || Io.ConcurrentError || TransportParameters.Error;
 pub const ConnectError = ConnectionError || Io.ConcurrentError || TransportParameters.Error ||
-    driver.Error || Allocator.Error;
+    driver.Error || Allocator.Error || error{NotImplemented};
 
 /// The numbers a caller chooses. Every other length follows from them.
 pub const SizingLimits = struct {
     /// The most connections one endpoint serves at once. It multiplies each
     /// connection's machine, core, crypto, connection-ID, parameter, record,
     /// and stream-table storage. Socket buffers and the stream pool stay shared.
+    /// The storage for more than one exists. The runtime that drives them lands
+    /// with the connection table. Other values return `error.NotImplemented`.
     connections: u16 = 1,
     /// The most streams live at once, both directions and both initiators: the
     /// length of the machine's stream table, which `listen` and `connect`
@@ -514,6 +516,7 @@ pub fn Endpoint(comptime S: type) type {
         pub fn listen(self: *Self, allocator: Allocator, config: Listen) ListenError!void {
             const nowhere: IpAddress = .{ .ip4 = .{ .bytes = .{ 0, 0, 0, 0 }, .port = 0 } };
             self.prepare(allocator, config.io, config.socket, nowhere, config.parameters);
+            if (S.limits.connections != 1) return error.NotImplemented;
             const credentials = try self.loadCredentials(config.certificate, config.key);
             try self.allocateFlight(.server);
             self.driver = try self.startTls(config.io, .{ .server = .{
@@ -563,6 +566,7 @@ pub fn Endpoint(comptime S: type) type {
         pub fn connect(self: *Self, allocator: Allocator, config: Connect) ConnectError!Connection {
             const io = config.io;
             self.prepare(allocator, io, config.socket, config.peer, config.parameters);
+            if (S.limits.connections != 1) return error.NotImplemented;
             try self.allocateFlight(.client);
             self.driver = try self.startTls(io, .{ .client = .{
                 .policy = config.trust.policy(),
@@ -1227,6 +1231,35 @@ test "SizingLimits, every dependent length follows from its numbers" {
 /// The loopback fixtures, which tls ships and the build hands this module.
 const test_certificate = @embedFile("tls_server_crt");
 const test_key = @embedFile("tls_server_key");
+
+test "SizingLimits.connections reserves four connections" {
+    const one = Sizing(.{});
+    try testing.expectEqual(47808, @sizeOf(Endpoint(one)));
+    try testing.expectEqual(26032, one.listenBytes(411));
+    try testing.expectEqual(27016, one.connect_bytes);
+    try testing.expectEqual(33408, one.allocation_bytes);
+
+    const four = Sizing(.{ .connections = 4 });
+    try testing.expectEqual(110480, @sizeOf(Endpoint(four)));
+    try testing.expectEqual(34864, four.listenBytes(411));
+    try testing.expectEqual(35848, four.connect_bytes);
+    try testing.expectEqual(42240, four.allocation_bytes);
+}
+
+test "SizingLimits.connections above one is NotImplemented at listen" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const any: IpAddress = .{ .ip4 = .loopback(0) };
+    var endpoint: Endpoint(Sizing(.{ .connections = 4 })) = undefined;
+    try testing.expectError(error.NotImplemented, endpoint.listen(testing.allocator, .{
+        .io = io,
+        .socket = try any.bind(io, .{ .mode = .dgram }),
+        .certificate = test_certificate,
+        .key = test_key,
+    }));
+    endpoint.deinit(io);
+}
 
 /// File scope: an endpoint is tens of kilobytes and must not move.
 var test_endpoint: Endpoint(Sizing(.{})) = undefined;
