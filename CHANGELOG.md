@@ -17,6 +17,12 @@ All notable changes to quic are recorded here. The format follows
   parameter `0x2ab2`. It is sent empty, a non-empty value is
   `TRANSPORT_PARAMETER_ERROR`, and advertising it makes the machine accept
   packets whose QUIC bit is clear.
+- `Config.grease_outbound` clears the QUIC bit (0x40) on this endpoint's own
+  packets once the peer's parameters arrive and say it advertised
+  `grease_quic_bit` (RFC 9287 §3.1). `quic-io` draws the deciding coin per
+  connection from `io.random`, so a middlebox cannot learn that the bit is
+  always set. Packets sent before the peer's parameters, including a client's
+  first flight, keep the bit set.
 - `quic-io` routes each datagram by its destination connection ID, through
   `stdx.bounded_array_hash_map` keyed with a seeded rapidhash. `Socket.register`
   and `Socket.unregister` keep the table in step with live connections, and
