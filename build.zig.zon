@@ -14,6 +14,13 @@
         //
         // The driver needs the #179 surface: transport parameters in both
         // directions, a server's application secrets, and a public `KeyPairs`.
+        // Fixed-capacity containers: `quic-io`'s connection-ID table is
+        // `stdx.bounded_array_hash_map`. stdx is the org's extended std, not an
+        // optional package.
+        .stdx = .{
+            .url = "https://baskingspot.dev/stdx/v0.6.0.tar.gz",
+            .hash = "stdx-0.6.0-CcWegpsXEQBPvqhuSRRDiRjq08s5gXavvTuvoL-Bo3BE",
+        },
         .tls = .{
             .url = "git+https://github.com/baskingspot/tls#83f5630114cf624f12d26d3877720c7e4e02dda9",
             .hash = "tls-0.4.6-nf2MKCXDQgCZlpIX2Mi6h1kpohCSmRnFwO3FOScQ2C-T",

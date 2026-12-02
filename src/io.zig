@@ -131,7 +131,7 @@ const max_connection_id = 20;
 /// This endpoint's own connection IDs, and the one a client invents for the
 /// server: §7.2 asks for at least 8 bytes there, and §5.1 for unpredictable
 /// ones everywhere.
-const own_id_len = 8;
+const own_id_len = Core.id_len;
 
 /// Room for this endpoint's encoded transport parameters.
 const parameter_capacity = 256;
@@ -634,12 +634,16 @@ pub fn Endpoint(comptime S: type) type {
             self.chain = &.{};
             self.pool = .empty;
             self.pool_capacity = 0;
+            var seed: u64 = undefined;
+            io.random(mem.asBytes(&seed));
             self.socket.init(.{
                 .io = io,
                 .socket = socket,
                 .connection = &self.cores[0],
                 .storage = self.sizing.socketStorage(),
                 .events = .init(&self.sizing.acked, &self.sizing.lost),
+                .seed = seed,
+                .id_len = own_id_len,
             });
             for (0..S.limits.connections) |index| {
                 self.cores[index].init(.{
@@ -1234,13 +1238,13 @@ const test_key = @embedFile("tls_server_key");
 
 test "SizingLimits.connections reserves four connections" {
     const one = Sizing(.{});
-    try testing.expectEqual(47808, @sizeOf(Endpoint(one)));
+    try testing.expectEqual(50912, @sizeOf(Endpoint(one)));
     try testing.expectEqual(26032, one.listenBytes(411));
     try testing.expectEqual(27016, one.connect_bytes);
     try testing.expectEqual(33408, one.allocation_bytes);
 
     const four = Sizing(.{ .connections = 4 });
-    try testing.expectEqual(110480, @sizeOf(Endpoint(four)));
+    try testing.expectEqual(113632, @sizeOf(Endpoint(four)));
     try testing.expectEqual(34864, four.listenBytes(411));
     try testing.expectEqual(35848, four.connect_bytes);
     try testing.expectEqual(42240, four.allocation_bytes);
