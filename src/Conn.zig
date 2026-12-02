@@ -355,6 +355,9 @@ pub const PeerParameters = struct {
     disable_active_migration: bool = false,
     /// Only a server sends one (§18.2).
     stateless_reset_token: ?[16]u8 = null,
+    /// RFC 9287 §3.1: the peer will accept a cleared QUIC bit, so this endpoint
+    /// may clear its own once it has this.
+    grease_quic_bit: bool = false,
 
     /// Apply the defaults of §18.2 to what a peer sent.
     ///
@@ -381,6 +384,7 @@ pub const PeerParameters = struct {
             .active_connection_id_limit = decoded.activeConnectionIdLimit(),
             .disable_active_migration = decoded.disable_active_migration,
             .stateless_reset_token = decoded.stateless_reset_token,
+            .grease_quic_bit = decoded.grease_quic_bit,
         };
     }
 };
@@ -409,6 +413,21 @@ pub const Config = struct {
     /// agree with the encoded `transport_parameters` the caller passed; the
     /// only legal reason to set it is that they already did.
     grease_quic_bit: bool = false,
+    /// RFC 9287 §3.1: whether this endpoint is willing to clear the QUIC bit on
+    /// its own packets. The SHOULD is to do it unpredictably, and the machine
+    /// holds no entropy, so the caller draws it — one coin per connection is
+    /// enough, not one per packet.
+    ///
+    /// This is permission, not the decision. The bit is cleared only on packets
+    /// sent after the peer's parameters arrive *and* say it advertised
+    /// `grease_quic_bit`, which is the timing §3.1 requires: a server must not
+    /// clear before processing the client's parameters, and a client may not
+    /// clear its first flight at all without a NEW_TOKEN.
+    ///
+    /// It cannot be combined with a preseeded `peer`: those limits carry no
+    /// provenance, so the machine cannot know the peer advertised toward *this*
+    /// connection. `init` refuses the pair.
+    grease_outbound: bool = false,
     /// §6.2.1 of RFC 9002: a client that has not seen its peer validate its
     /// address keeps its PTO backoff across acknowledgments. The machine cannot
     /// observe validation, so the caller seeds this and flips the field of the
@@ -928,6 +947,9 @@ transport_parameters: []const u8,
 /// parameters in `transport_parameters`, which are encoded bytes and cannot be
 /// read here.
 grease_quic_bit: bool = false,
+/// RFC 9287 §3.1: this endpoint is willing to clear its own QUIC bit. Whether it
+/// does is `clearsQuicBit`, because the peer has to have offered it first.
+grease_outbound: bool = false,
 /// Whether the driver has them. Two states, and the transition happens once:
 /// they are handed over before the driver may produce a message (§8.2).
 parameters: Parameters = .pending,
@@ -981,6 +1003,8 @@ pub fn init(config: Config) Conn {
     // §7.4: with a driver the peer's parameters come from the handshake, and a
     // second source for the same limits is the bug this refuses.
     assert(config.tls == null or config.peer == null);
+    // RFC 9287 §3.1: greasing needs parameters the peer sent on this connection.
+    assert(greaseConfigValid(config.peer, config.grease_outbound));
 
     assert(streamsValid(config.stream_slots, config.streams));
     assert(lossTablesValid(config.loss));
@@ -1010,6 +1034,7 @@ pub fn init(config: Config) Conn {
             null,
         .packet_number_len = config.packet_number_len,
         .grease_quic_bit = config.grease_quic_bit,
+        .grease_outbound = config.grease_outbound,
         .destination_connection_id = config.destination_connection_id,
         .source_connection_id = config.source_connection_id,
         .loss = config.loss,
@@ -2087,6 +2112,19 @@ fn installSpace(
         .handshake => self.handshake = space,
         .app => self.app = space,
     }
+}
+
+/// RFC 9287 §3.1: whether this configuration can grease at all.
+///
+/// A preseeded `Config.peer` is a set of limits a caller handed over before the
+/// handshake — the driverless machine's way of describing a peer. It carries no
+/// provenance, so it cannot say that the peer advertised `grease_quic_bit` on
+/// *this* connection, and clearing the QUIC bit toward it would be a client
+/// greasing its first flight without the NEW_TOKEN §3.1 requires. Greasing is
+/// therefore refused outright for that configuration rather than made to guess;
+/// an embedder that wants it runs a driver and lets the handshake answer.
+fn greaseConfigValid(peer: ?PeerParameters, grease_outbound: bool) bool {
+    return peer == null or !grease_outbound;
 }
 
 /// Whether the stream configuration can honour the limits it advertises.
@@ -3329,6 +3367,24 @@ pub fn writeFrames(self: *Conn, id: SpaceId, frames: []const u8, out: []u8, writ
     return self.sealFrames(id, frames, out, write);
 }
 
+/// RFC 9287 §3.1: whether the next packet this endpoint writes clears the QUIC
+/// bit. Both halves are required: this endpoint has to be willing, and the peer
+/// has to have said it accepts one. Before the peer's parameters are adopted the
+/// second is false, which is what keeps a first flight's bit set.
+fn clearsQuicBit(self: *const Conn) bool {
+    if (!self.grease_outbound) return false;
+    // A driver is what makes the peer's parameters inbound. `init` refuses a
+    // driver together with a preseeded `peer`, so with a driver every peer limit
+    // here came off this connection's handshake. Without one they are the
+    // caller's numbers, which cannot say what the peer advertised, and §3.1
+    // makes that the difference between a licensed clear and an illegal one.
+    // Checked here as well as in `init` because `grease_outbound` is a public
+    // field a caller can still set after construction.
+    if (self.tls == null) return false;
+    const peer = self.peer orelse return false;
+    return peer.grease_quic_bit;
+}
+
 /// The body of `writeFrames`, without the closing check: the close itself has to
 /// go out while the connection is already closing (§10.2.1 lets a closing
 /// endpoint answer a late packet, and the answer is another CONNECTION_CLOSE).
@@ -3351,10 +3407,12 @@ fn sealFrames(self: *Conn, id: SpaceId, frames: []const u8, out: []u8, write: Wr
             // §17.2.2: only an Initial carries one, which `writeLong` enforces
             // too.
             .token = if (id == .initial) self.token else "",
+            .clear_quic_bit = self.clearsQuicBit(),
         })).packet_number,
         .app => (try packet.writeShort(&writer, .{
             .destination_connection_id = self.destination_connection_id,
             .packet_number_len = pn_len,
+            .clear_quic_bit = self.clearsQuicBit(),
         })).packet_number,
     };
     try packet_number.write(&writer, pn, pn_len);
@@ -4923,10 +4981,11 @@ test "RFC 9000 §7.2, a server is built from the datagram that called it" {
     try testing.expectEqual(@as(u64, 0), at_server.packet_number);
 
     // RFC 9287 §3: a peer may clear the QUIC bit only toward an endpoint that
-    // advertised `grease_quic_bit`. This library never greases its own packets,
-    // so the only way to produce one is to clear the bit on a sealed datagram.
-    // The tag cannot verify afterwards, which is why this asks `fromDatagram`:
-    // the judgment is on the header and happens before any AEAD.
+    // advertised `grease_quic_bit`. Hand-clearing the bit on a sealed datagram
+    // keeps this test on `fromDatagram` alone: the tag cannot verify afterwards,
+    // and the judgment is on the header, before any AEAD. A machine configured
+    // to grease would produce the same bytes through `writeFrames`, but the
+    // subject here is the reader.
     var cleared: [512]u8 = undefined;
     @memcpy(cleared[0..sent], datagram[0..sent]);
     cleared[0] &= ~@as(u8, 0x40);
@@ -6303,6 +6362,201 @@ test "RFC 9000 §19.20, only a server sends HANDSHAKE_DONE" {
         &report,
         0,
     ));
+}
+
+test "RFC 9287 §3.1, the QUIC bit is cleared only after the peer offers it" {
+    const dcid = [_]u8{ 0xc7, 0xc8 };
+    const client_cid = [_]u8{0xc9};
+    var stub: seam.Stub = .{};
+
+    // No driver: the only peer limits that can exist are preseeded ones, and
+    // §3.1 makes those worthless as a license. This is also what a caller gets
+    // if it flips `grease_outbound` after construction, which is why the check
+    // is not only the assertion in `init`.
+    var driverless_loss: LossTables = .{};
+    var driverless: Conn = .init(.{
+        .role = .client,
+        .loss = driverless_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &client_cid,
+    });
+    driverless.grease_outbound = true;
+    driverless.adopt(.{ .grease_quic_bit = true });
+    try testing.expect(!driverless.clearsQuicBit());
+
+    // A client may not clear its first flight without a NEW_TOKEN, so the window
+    // before the peer's parameters is closed on purpose.
+    var willing_loss: LossTables = .{};
+    var willing: Conn = .init(.{
+        .role = .client,
+        .loss = willing_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &client_cid,
+        .tls = stub.driver(),
+        .grease_outbound = true,
+    });
+    try testing.expect(!willing.clearsQuicBit());
+    willing.adopt(.{ .grease_quic_bit = true });
+    try testing.expect(willing.clearsQuicBit());
+
+    // The peer not offering it is the answer the extension exists to respect.
+    var quiet_loss: LossTables = .{};
+    var quiet: Conn = .init(.{
+        .role = .client,
+        .loss = quiet_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &client_cid,
+        .tls = stub.driver(),
+        .grease_outbound = true,
+    });
+    quiet.adopt(.{});
+    try testing.expect(!quiet.clearsQuicBit());
+
+    // And an endpoint that drew the other coin never clears, offer or not.
+    var plain_loss: LossTables = .{};
+    var plain: Conn = .init(.{
+        .role = .client,
+        .loss = plain_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &client_cid,
+        .tls = stub.driver(),
+    });
+    plain.adopt(.{ .grease_quic_bit = true });
+    try testing.expect(!plain.clearsQuicBit());
+}
+
+test "RFC 9287 §3.1, the gate holds on the wire in both spaces and both roles" {
+    const dcid = [_]u8{ 0xd1, 0xd2 };
+    const peer_cid = [_]u8{0xd3};
+    const secret: [protection.secret_length]u8 = @splat(0x17);
+    const keys = protection.deriveKeys(&secret, .aes_128_gcm) catch unreachable;
+    var stub: seam.Stub = .{};
+
+    var payload: [16]u8 = undefined;
+    var writer: Writer = .init(&payload);
+    try frame.write(&writer, .{ .ping = {} });
+
+    // Sends one Handshake packet and reports whether its QUIC bit is set. The
+    // Handshake space is the one a greasing endpoint can move first: it opens
+    // long headers, and a client's Initial is the flight §3.1 protects.
+    const BitProbe = struct {
+        fn send(conn: *Conn) !bool {
+            var datagram: [1400]u8 = undefined;
+            var payload_local: [16]u8 = undefined;
+            var w: Writer = .init(&payload_local);
+            try frame.write(&w, .{ .ping = {} });
+            const sent = try conn.writeFrames(.handshake, w.written(), &datagram, .data(0));
+            try testing.expect(sent > 0);
+            return datagram[0] & 0x40 != 0;
+        }
+    };
+
+    // Before any peer parameters: set, for both roles.
+    var client_loss: LossTables = .{};
+    var client: Conn = .init(.{
+        .role = .client,
+        .loss = client_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &peer_cid,
+        .tls = stub.driver(),
+        .grease_outbound = true,
+    });
+    plantSpace(&client, .handshake, keys, keys);
+    try testing.expect(try BitProbe.send(&client));
+
+    // The peer did not advertise it, so it is still set.
+    client.adopt(.{});
+    try testing.expect(try BitProbe.send(&client));
+
+    // The peer did advertise it: cleared.
+    var greasing_loss: LossTables = .{};
+    var greasing: Conn = .init(.{
+        .role = .client,
+        .loss = greasing_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &peer_cid,
+        .tls = stub.driver(),
+        .grease_outbound = true,
+    });
+    plantSpace(&greasing, .handshake, keys, keys);
+    greasing.adopt(.{ .grease_quic_bit = true });
+    try testing.expect(!try BitProbe.send(&greasing));
+
+    // A server is the timing rule that matters most: "A server MUST set the QUIC
+    // Bit to 0 only after processing transport parameters from a client."
+    var server_loss: LossTables = .{};
+    var server: Conn = .init(.{
+        .role = .server,
+        .loss = server_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &peer_cid,
+        .source_connection_id = &dcid,
+        .tls = stub.driver(),
+        .grease_outbound = true,
+    });
+    plantSpace(&server, .handshake, keys, keys);
+    try testing.expect(try BitProbe.send(&server));
+    server.adopt(.{ .grease_quic_bit = true });
+    try testing.expect(!try BitProbe.send(&server));
+}
+
+test "RFC 9287 §3.1, a greased packet is accepted by an endpoint that advertised the parameter" {
+    const dcid = [_]u8{ 0xca, 0xcb };
+    const client_cid = [_]u8{0xcc};
+    var stub: seam.Stub = .{};
+    var client_loss: LossTables = .{};
+    var client: Conn = .init(.{
+        .role = .client,
+        .loss = client_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &client_cid,
+        // A driver is what makes the peer's parameters inbound; without one this
+        // endpoint could not grease at all (§3.1's provenance rule).
+        .tls = stub.driver(),
+        .grease_outbound = true,
+    });
+    var server_loss: LossTables = .{};
+    var server: Conn = .init(.{
+        .role = .server,
+        .loss = server_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &client_cid,
+        .source_connection_id = &dcid,
+        // The server advertised, so it owes the peer this tolerance.
+        .grease_quic_bit = true,
+        .transport_parameters = identityParameters(.server, &dcid, &dcid),
+    });
+    installApp(&client, &server, @splat(0xcd), @splat(0xce));
+    // The handshake is what delivers the peer's parameters, and §3.1 makes them
+    // the license to grease. A preseeded `Config.peer` cannot stand in for this:
+    // it says nothing about what the peer advertised on this connection.
+    client.adopt(.{ .grease_quic_bit = true });
+    try testing.expect(client.clearsQuicBit());
+
+    var acked: [16]Recovery.SentPacket = undefined;
+    var lost: [16]Recovery.SentPacket = undefined;
+    var report: Recovery.Events = .init(&acked, &lost);
+    var stream_events: [16]StreamEvent = undefined;
+    var datagram: [512]u8 = undefined;
+    var plaintext: [1400]u8 = undefined;
+    var frames: [8]frame.Frame = undefined;
+    var payload: [16]u8 = undefined;
+    var writer: Writer = .init(&payload);
+    try frame.write(&writer, .{ .ping = {} });
+
+    const sent = try client.writeFrames(.app, writer.written(), &datagram, .data(0));
+    // The bit is clear in the wire bytes, and the receiver's parser would have
+    // refused it if the advertisement were not there.
+    try testing.expectEqual(@as(u8, 0), datagram[0] & 0x40);
+    const opened = try server.feed(datagram[0..sent], &plaintext, &frames, &stream_events, &report, 0);
+    try testing.expectEqual(@as(usize, 1), opened.frames.len);
 }
 
 test "RFC 9221 §3, a DATAGRAM the parameter never allowed is PROTOCOL_VIOLATION" {

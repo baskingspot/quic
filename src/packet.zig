@@ -363,6 +363,10 @@ pub const LongToWrite = struct {
     packet_number_len: u3 = 4,
     /// The bytes after the Length field: the packet number and the payload.
     body_len: u32,
+    /// RFC 9287 §3.1: clear the QUIC bit (0x40) in the first byte. A peer may
+    /// only see this after it advertised `grease_quic_bit`, and only once this
+    /// endpoint has the offer to do it; the decision belongs to the machine.
+    clear_quic_bit: bool = false,
 };
 
 /// Where the caller writes next, after `writeLong`.
@@ -403,8 +407,11 @@ pub fn writeLong(writer: *Writer, header: LongToWrite) Error!LongOffsets {
     try checkConnectionId(header.destination_connection_id, header.version);
     try checkConnectionId(header.source_connection_id, header.version);
 
-    // Form, fixed bit, and the packet type.
-    const first: u8 = 0x80 | 0x40 | (@as(u8, @backingInt(header.kind)) << 4);
+    // Form, the QUIC bit, and the packet type. RFC 9287 §3.1 lets the bit be
+    // cleared toward a peer that advertised `grease_quic_bit`, and it sits above
+    // the header protection mask, so it is written plainly here.
+    const quic_bit: u8 = if (header.clear_quic_bit) 0x00 else 0x40;
+    const first: u8 = 0x80 | quic_bit | (@as(u8, @backingInt(header.kind)) << 4);
     // §17.2: the reserved bits are zero before header protection, and the low
     // two bits are one less than the packet number length.
     try writer.putByte(first | @as(u8, header.packet_number_len - 1));
@@ -485,6 +492,9 @@ pub const ShortToWrite = struct {
     spin: bool = false,
     key_phase: bool = false,
     packet_number_len: u3 = 4,
+    /// RFC 9287 §3.1: clear the QUIC bit (0x40) in the first byte. See
+    /// `LongToWrite.clear_quic_bit`.
+    clear_quic_bit: bool = false,
 };
 
 pub const ShortOffsets = struct {
@@ -500,9 +510,9 @@ pub fn writeShort(writer: *Writer, header: ShortToWrite) Error!ShortOffsets {
     }
     try checkConnectionId(header.destination_connection_id, .v1);
 
-    // Form clear, fixed bit set, then the spin bit, zeroed reserved bits, the
+    // Form clear, the QUIC bit, then the spin bit, zeroed reserved bits, the
     // key phase, and the packet number length.
-    var first: u8 = 0x40;
+    var first: u8 = if (header.clear_quic_bit) 0x00 else 0x40;
     if (header.spin) first |= 0x20;
     if (header.key_phase) first |= 0x04;
     try writer.putByte(first | @as(u8, header.packet_number_len - 1));
@@ -768,6 +778,53 @@ test "RFC 9000 §17.3.1 and §17.4, a short header round trips" {
     const wrong = try parseShort(writer.written(), 2);
     try testing.expectEqualSlices(u8, &.{ 7, 7 }, wrong.destination_connection_id);
     try expectEqual(@as(usize, 5), wrong.body.len);
+}
+
+test "RFC 9287 §3.1, both header writers can clear the QUIC bit" {
+    // The bit is above the header protection mask (0x0f and 0x1f of byte 0), so
+    // the writers set it plainly and the parser reports it plainly. What a peer
+    // is allowed to see is the machine's decision, not the codec's.
+    var buf: [128]u8 = undefined;
+    var writer: Writer = .init(&buf);
+    _ = try writeShort(&writer, .{
+        .destination_connection_id = &.{ 7, 7 },
+        .clear_quic_bit = true,
+    });
+    try expectEqual(@as(u8, 0), writer.written()[0] & 0x40);
+    const short = try parseShort(writer.written(), 2);
+    try expectEqual(@as(u8, 0), short.first & 0x40);
+
+    writer = .init(&buf);
+    _ = try writeLong(&writer, .{
+        .kind = .handshake,
+        .destination_connection_id = &.{ 7, 7 },
+        .source_connection_id = &.{ 8, 8 },
+        .packet_number_len = 1,
+        .body_len = 17,
+        .clear_quic_bit = true,
+    });
+    try expectEqual(@as(u8, 0), writer.written()[0] & 0x40);
+    const invariant = try parseInvariant(writer.written());
+    try expectEqual(@as(u8, 0), invariant.first & 0x40);
+    try expectEqual(Version.v1, invariant.version);
+
+    // And the default still sets it, so nothing but an explicit request moves it,
+    // on both writers.
+    writer = .init(&buf);
+    _ = try writeShort(&writer, .{
+        .destination_connection_id = &.{ 7, 7 },
+    });
+    try expectEqual(@as(u8, 0x40), writer.written()[0] & 0x40);
+
+    writer = .init(&buf);
+    _ = try writeLong(&writer, .{
+        .kind = .handshake,
+        .destination_connection_id = &.{ 7, 7 },
+        .source_connection_id = &.{ 8, 8 },
+        .packet_number_len = 1,
+        .body_len = 17,
+    });
+    try expectEqual(@as(u8, 0x40), writer.written()[0] & 0x40);
 }
 
 test "§17, a short header needs the connection's length and a long one carries it" {

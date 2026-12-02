@@ -141,6 +141,23 @@ const parameter_capacity = 256;
 /// on the socket.
 /// The streams' buffers are `StreamSlot`s in a shared pool. The handshake's
 /// flights and a server's certificate chain come from `listen` or `connect`.
+/// RFC 9287 §3.1 asks for an unpredictable QUIC bit, and the machine holds no
+/// entropy. One coin per connection is enough: the point is that a middlebox
+/// never learns the bit is always set, not that it changes packet to packet.
+/// The machine applies it only once the peer's parameters say it accepts one.
+fn greaseCoin(io: Io) bool {
+    var byte: [1]u8 = undefined;
+    io.random(&byte);
+    return coinFrom(byte[0]);
+}
+
+/// The bit a coin byte yields, split out so the mapping is testable without an
+/// `Io`. The call sites themselves are two lines each and nothing but a stubbed
+/// `Io` would catch them being deleted.
+fn coinFrom(byte: u8) bool {
+    return byte & 0x01 != 0;
+}
+
 pub fn Sizing(comptime limits_given: SizingLimits) type {
     comptime {
         assert(limits_given.connections > 0);
@@ -606,6 +623,7 @@ pub fn Endpoint(comptime S: type) type {
             // RFC 9287 §3: the obligation to accept a clear QUIC bit follows the
             // parameter we just advertised, so the two are set from one value.
             config_conn.grease_quic_bit = parameters.grease_quic_bit;
+            config_conn.grease_outbound = greaseCoin(io);
 
             core.begin(config_conn, null);
             const generation = core.generation;
@@ -895,6 +913,7 @@ pub fn Endpoint(comptime S: type) type {
             var config = self.machine(index, opening.serverConfig(storage.own_id, sizing.loss(index)));
             config.transport_parameters = try self.encode(index, parameters, .server);
             config.grease_quic_bit = parameters.grease_quic_bit;
+            config.grease_outbound = greaseCoin(io);
             core.peer = from;
             core.begin(config, first);
         }
@@ -1381,6 +1400,13 @@ test "SizingLimits, every dependent length follows from its numbers" {
 /// The loopback fixtures, which tls ships and the build hands this module.
 const test_certificate = @embedFile("tls_server_crt");
 const test_key = @embedFile("tls_server_key");
+
+test "RFC 9287 §3.1, the greasing coin uses the low bit" {
+    try testing.expect(!coinFrom(0x00));
+    try testing.expect(coinFrom(0x01));
+    try testing.expect(!coinFrom(0xfe));
+    try testing.expect(coinFrom(0xff));
+}
 
 test "SizingLimits.connections reserves four connections" {
     const one = Sizing(.{});
