@@ -10,8 +10,8 @@
 //! either returns or parks on its stream's `Io.Condition`, cancelable like any
 //! other `Io` wait.
 //!
-//! `Endpoint(Sizing(limits))` holds the buffers one connection needs whatever
-//! it does, and is built in place because the machine inside refuses to move.
+//! `Endpoint(Sizing(limits))` holds the socket buffers and each connection's
+//! storage. It is built in place because the machines inside refuse to move.
 //! Streams are what a connection may or may not use, so their buffers come from
 //! a pool over the allocator `listen` or `connect` is handed, and only while a
 //! stream is live or the peer may open one. A `FixedBufferAllocator` and a
@@ -68,13 +68,19 @@ pub const ConnectionError = Core.Failure;
 /// `SizingLimits.tls` (`error.NoSpace`), such as a certificate chain longer
 /// than `tls.chain` DER bytes, and an allocator that cannot supply the
 /// handshake's buffers, the stream table, and the pool (`error.OutOfMemory`).
-pub const ListenError = driver.LoadError || driver.Error || Allocator.Error;
+pub const ListenError = driver.LoadError || driver.Error || Allocator.Error || error{NotImplemented};
 pub const AcceptError = ConnectionError || Io.ConcurrentError || TransportParameters.Error;
 pub const ConnectError = ConnectionError || Io.ConcurrentError || TransportParameters.Error ||
-    driver.Error || Allocator.Error;
+    driver.Error || Allocator.Error || error{NotImplemented};
 
 /// The numbers a caller chooses. Every other length follows from them.
 pub const SizingLimits = struct {
+    /// The most connections one endpoint serves at once. It multiplies each
+    /// connection's machine, core, crypto, connection-ID, parameter, record,
+    /// and stream-table storage. Socket buffers and the stream pool stay shared.
+    /// The storage for more than one exists. The runtime that drives them lands
+    /// with the connection table. Other values return `error.NotImplemented`.
+    connections: u16 = 1,
     /// The most streams live at once, both directions and both initiators: the
     /// length of the machine's stream table, which `listen` and `connect`
     /// allocate whole. A stream's buffers are allocated only while it lives.
@@ -130,14 +136,14 @@ const own_id_len = 8;
 /// Room for this endpoint's encoded transport parameters.
 const parameter_capacity = 256;
 
-/// Every buffer one connection needs whatever it does, sized from `limits`:
-/// the loss tables and the STREAM records beside them, the CRYPTO buffers, the
-/// shell's own sent-frame records, the frame lists, the datagram scratch, and
-/// the TLS driver with what its limits fix. The streams' buffers are
-/// `StreamSlot`s, pooled, and the handshake's flights and a server's
-/// certificate chain are allocated too, by `listen` or `connect`.
+/// Every buffer an endpoint needs, sized from `limits`. Crypto, connection
+/// IDs, parameter bytes, sent-frame records, and stream tables have a
+/// per-connection dimension. Datagram and frame scratch stays on the socket.
+/// The streams' buffers are `StreamSlot`s in a shared pool. The handshake's
+/// flights and a server's certificate chain come from `listen` or `connect`.
 pub fn Sizing(comptime limits_given: SizingLimits) type {
     comptime {
+        assert(limits_given.connections > 0);
         assert(limits_given.streams > 0);
         assert(limits_given.stream_ring > 0);
         assert(limits_given.peer_initial <= limits_given.streams);
@@ -147,6 +153,7 @@ pub fn Sizing(comptime limits_given: SizingLimits) type {
         // padded Initial this shell writes (`Core.initial_payload_floor`).
         assert(limits_given.datagram >= 1232);
     }
+    const connections = limits_given.connections;
     const streams = limits_given.streams;
     const ring = limits_given.stream_ring;
     const sent = limits_given.sent_packets;
@@ -205,10 +212,9 @@ pub fn Sizing(comptime limits_given: SizingLimits) type {
         pub const allocation_bytes: usize = @max(listenBytes(limits_given.tls.chain), connect_bytes);
 
         /// Where a `FixedBufferAllocator` that has handed out `handshake` bytes
-        /// of `u8` ends once `listen` or `connect` has taken the stream table,
-        /// three arrays each aligned on its own, and the pool with `preheat`
-        /// slots, or `peer_initial` if that is more, since each of those is
-        /// armed at once.
+        /// of `u8` ends once `listen` or `connect` has taken three stream-table
+        /// arrays per connection, each aligned on its own, and the shared pool
+        /// with `preheat` slots, or `peer_initial` if that is more.
         ///
         /// The pool keeps its slots in a `std.heap.ArenaAllocator`, followed
         /// here step by step as Zig 0.17.1 runs it: the first slot takes a
@@ -218,9 +224,12 @@ pub fn Sizing(comptime limits_given: SizingLimits) type {
         /// failed attempt left unused. So past the first, a slot costs two.
         fn reserve(handshake: usize) usize {
             var end = handshake;
-            end = mem.alignForward(usize, end, @alignOf(StreamTable.Slot)) + streams * @sizeOf(StreamTable.Slot);
-            end = mem.alignForward(usize, end, @alignOf(Conn.Stream)) + streams * @sizeOf(Conn.Stream);
-            end = mem.alignForward(usize, end, @alignOf(Core.Slot)) + streams * @sizeOf(Core.Slot);
+            // Match `allocateStreams` per core, so every alignment is exact.
+            for (0..connections) |_| {
+                end = mem.alignForward(usize, end, @alignOf(StreamTable.Slot)) + streams * @sizeOf(StreamTable.Slot);
+                end = mem.alignForward(usize, end, @alignOf(Conn.Stream)) + streams * @sizeOf(Conn.Stream);
+                end = mem.alignForward(usize, end, @alignOf(Core.Slot)) + streams * @sizeOf(Core.Slot);
+            }
             if (pooled == 0) return end;
 
             const size = Pool.item_size;
@@ -255,21 +264,21 @@ pub fn Sizing(comptime limits_given: SizingLimits) type {
         acked: [sent]Recovery.SentPacket = undefined,
         lost: [sent]Recovery.SentPacket = undefined,
         /// CRYPTO reassembly at the Initial and Handshake levels.
-        crypto_in: [2][limits_given.crypto]u8 = undefined,
+        crypto_in: [connections][2][limits_given.crypto]u8 = undefined,
         /// CRYPTO reassembly at the application level, where only
         /// post-handshake messages arrive.
-        crypto_in_app: [limits_given.tls.post_handshake]u8 = undefined,
+        crypto_in_app: [connections][limits_given.tls.post_handshake]u8 = undefined,
         /// What this endpoint sent at the Initial and Handshake levels, for
         /// §13.3. The application level has none (`cryptoSent`).
-        crypto_sent: [2][limits_given.crypto]u8 = undefined,
-        connection_ids: [2 * max_connection_id]u8 = undefined,
-        adopted_id: [max_connection_id]u8 = undefined,
-        original_id: [own_id_len]u8 = undefined,
-        own_id: [own_id_len]u8 = undefined,
-        parameter_bytes: [parameter_capacity]u8 = undefined,
+        crypto_sent: [connections][2][limits_given.crypto]u8 = undefined,
+        connection_ids: [connections][2 * max_connection_id]u8 = undefined,
+        adopted_id: [connections][max_connection_id]u8 = undefined,
+        original_id: [connections][own_id_len]u8 = undefined,
+        own_id: [connections][own_id_len]u8 = undefined,
+        parameter_bytes: [connections][parameter_capacity]u8 = undefined,
         /// One record per tracked 1-RTT packet, for the RESET_STREAM or
         /// STOP_SENDING this shell composes itself.
-        records: [sent]Core.Record = undefined,
+        records: [connections][sent]Core.Record = undefined,
         datagram_in: [datagram]u8 = undefined,
         datagram_out: [datagram]u8 = undefined,
         plaintext: [datagram]u8 = undefined,
@@ -301,11 +310,11 @@ pub fn Sizing(comptime limits_given: SizingLimits) type {
         }
 
         /// `Conn.Config.crypto`: where each level's CRYPTO data is reassembled.
-        fn cryptoReceived(self: *Self) Conn.CryptoStorage {
+        fn cryptoReceived(self: *Self, index: usize) Conn.CryptoStorage {
             return .{
-                .initial = &self.crypto_in[0],
-                .handshake = &self.crypto_in[1],
-                .app = &self.crypto_in_app,
+                .initial = &self.crypto_in[index][0],
+                .handshake = &self.crypto_in[index][1],
+                .app = &self.crypto_in_app[index],
             };
         }
 
@@ -315,8 +324,8 @@ pub fn Sizing(comptime limits_given: SizingLimits) type {
         /// message the driver queues there anyway, such as the answer the core
         /// composes to a KeyUpdate, is `error.NoSpace` from
         /// `Conn.writeHandshake` before any of it is framed.
-        fn cryptoSent(self: *Self) Conn.CryptoStorage {
-            return .{ .initial = &self.crypto_sent[0], .handshake = &self.crypto_sent[1] };
+        fn cryptoSent(self: *Self, index: usize) Conn.CryptoStorage {
+            return .{ .initial = &self.crypto_sent[index][0], .handshake = &self.crypto_sent[index][1] };
         }
 
         fn socketStorage(self: *Self) Socket.Storage {
@@ -333,16 +342,16 @@ pub fn Sizing(comptime limits_given: SizingLimits) type {
             };
         }
 
-        fn coreStorage(self: *Self) Core.Storage {
+        fn coreStorage(self: *Self, index: usize) Core.Storage {
             return .{
-                .crypto = self.cryptoReceived(),
-                .crypto_sent = self.cryptoSent(),
-                .connection_ids = &self.connection_ids,
-                .adopted_id = &self.adopted_id,
-                .original_id = &self.original_id,
-                .own_id = &self.own_id,
-                .parameter_bytes = &self.parameter_bytes,
-                .records = &self.records,
+                .crypto = self.cryptoReceived(index),
+                .crypto_sent = self.cryptoSent(index),
+                .connection_ids = &self.connection_ids[index],
+                .adopted_id = &self.adopted_id[index],
+                .original_id = &self.original_id[index],
+                .own_id = &self.own_id[index],
+                .parameter_bytes = &self.parameter_bytes[index],
+                .records = &self.records[index],
             };
         }
 
@@ -365,8 +374,9 @@ pub fn Sizing(comptime limits_given: SizingLimits) type {
     };
 }
 
-/// One QUIC endpoint over one UDP socket, holding one connection's storage:
-/// `Server` in `std.Io.net`, plus `connect` for the client side.
+/// One QUIC endpoint over one UDP socket, with storage for
+/// `S.limits.connections` connections: `Server` in `std.Io.net`, plus
+/// `connect` for the client side. Entry 0 is active until the CID table lands.
 ///
 /// Built in place and never moved: `listen` or `connect` fills it, and the
 /// machine and both tasks point into it until `deinit`.
@@ -376,7 +386,10 @@ pub fn Endpoint(comptime S: type) type {
 
         sizing: S,
         socket: Socket,
-        core: Core,
+        /// The machines, each pinned beside its core before `begin`.
+        connections: [S.limits.connections]Conn = undefined,
+        /// The per-connection state. Entry 0 is the socket's only route.
+        cores: [S.limits.connections]Core = undefined,
         driver: quic.handshake.Driver,
         parameters: TransportParameters,
         /// What the handshake's buffers, the stream table, and the pool come
@@ -446,7 +459,8 @@ pub fn Endpoint(comptime S: type) type {
         ///    this endpoint composes (a server's flight follows from its
         ///    chain), and where the peer's Initial and Handshake messages are
         ///    reassembled (they follow from `tls`).
-        /// 3. The stream table, `S.table_entry_bytes` for each of `streams`.
+        /// 3. The stream tables, `S.table_entry_bytes` for each entry in
+        ///    `connections * streams`.
         /// 4. The pool, which takes `preheat` slots at once and hands the
         ///    peer's credit (`peer_initial`, or the parameters' stream counts)
         ///    a slot each.
@@ -476,7 +490,7 @@ pub fn Endpoint(comptime S: type) type {
         /// holds:
         ///
         ///     chain + Flight.lengths(tls, role, chain).total()
-        ///         + streams * S.table_entry_bytes
+        ///         + connections * streams * S.table_entry_bytes
         ///         + 24 + (2 * slots - 1) * @sizeOf(S.StreamSlot)
         ///
         /// where `slots` is `max(preheat, peer_initial)`, at least two, and 24
@@ -486,9 +500,10 @@ pub fn Endpoint(comptime S: type) type {
         /// arena's first block instead, half again `24 + 8 + slot + 16`
         /// (12,360 bytes with the default ring), and none takes nothing.
         ///
-        /// For one concurrent peer stream, a server answering one stream at a
-        /// time with the default limits needs two slots (`preheat = 2`, which
-        /// `peer_initial = 1` makes `1 + 1`). With tls's fixture certificate
+        /// For one connection and one concurrent peer stream, a server
+        /// answering one stream at a time with the default limits needs two
+        /// slots (`preheat = 2`, which `peer_initial = 1` makes `1 + 1`).
+        /// With tls's fixture certificate
         /// (411 DER bytes) `listen` takes 411 + 10,317 of handshake (out 1,622,
         /// peer Initial 3,201, peer Handshake 5,307, ServerHello 187), then
         /// 4 * 736 = 2,944 of table, then 24 + 3 * 8,192 = 24,600 of pool:
@@ -501,6 +516,7 @@ pub fn Endpoint(comptime S: type) type {
         pub fn listen(self: *Self, allocator: Allocator, config: Listen) ListenError!void {
             const nowhere: IpAddress = .{ .ip4 = .{ .bytes = .{ 0, 0, 0, 0 }, .port = 0 } };
             self.prepare(allocator, config.io, config.socket, nowhere, config.parameters);
+            if (S.limits.connections != 1) return error.NotImplemented;
             const credentials = try self.loadCredentials(config.certificate, config.key);
             try self.allocateFlight(.server);
             self.driver = try self.startTls(config.io, .{ .server = .{
@@ -521,25 +537,25 @@ pub fn Endpoint(comptime S: type) type {
         /// returns its error, and the endpoint is spent: its driver was that
         /// handshake's. `deinit` it either way.
         pub fn accept(self: *Self, io: Io) AcceptError!Connection {
-            assert(self.core.phase == .listening);
-            while (self.core.phase == .listening) try self.receiveFirst(io);
-            errdefer self.core.stop(io);
-            try self.core.awaitEstablished(io);
-            return .{ .core = &self.core };
+            assert(self.cores[0].phase == .listening);
+            while (self.cores[0].phase == .listening) try self.receiveFirst(io);
+            errdefer self.cores[0].stop(io);
+            try self.cores[0].awaitEstablished(io);
+            return .{ .core = &self.cores[0] };
         }
 
         /// Take one datagram off the socket. Only one whose first packet opens
         /// under the Initial keys begins the connection (§8.1); any other
         /// returns with the endpoint untouched: `phase` is still `listening`,
-        /// `core.peer` is not set, and nothing was handed to the machine or the
-        /// driver. `core.storage.connection_ids` and the datagram buffers are scratch
-        /// until `begin`, so a refused datagram leaves them written and
-        /// meaningless.
+        /// `cores[0].peer` is not set, and nothing was handed to the machine
+        /// or the driver. `cores[0].storage.connection_ids` and the datagram
+        /// buffers are scratch until `begin`, so a refused datagram leaves them
+        /// written and meaningless.
         fn receiveFirst(self: *Self, io: Io) AcceptError!void {
-            assert(self.core.phase == .listening);
+            assert(self.cores[0].phase == .listening);
             const message = try self.socket.socket.receive(io, self.socket.storage.datagram_in);
             if (message.data.len < Conn.min_initial_datagram) return;
-            const opening = Conn.Opening.fromDatagram(message.data, self.core.storage.connection_ids) catch return;
+            const opening = Conn.Opening.fromDatagram(message.data, self.cores[0].storage.connection_ids) catch return;
             opening.authenticate(message.data, self.socket.storage.scratch, self.socket.storage.plaintext) catch return;
             try self.begin(io, opening, message.data, message.from);
         }
@@ -550,6 +566,7 @@ pub fn Endpoint(comptime S: type) type {
         pub fn connect(self: *Self, allocator: Allocator, config: Connect) ConnectError!Connection {
             const io = config.io;
             self.prepare(allocator, io, config.socket, config.peer, config.parameters);
+            if (S.limits.connections != 1) return error.NotImplemented;
             try self.allocateFlight(.client);
             self.driver = try self.startTls(io, .{ .client = .{
                 .policy = config.trust.policy(),
@@ -558,7 +575,7 @@ pub fn Endpoint(comptime S: type) type {
             } });
             try self.allocateStreams();
             const sizing = &self.sizing;
-            const storage = &self.core.storage;
+            const storage = &self.cores[0].storage;
             io.random(storage.original_id);
             io.random(storage.own_id);
 
@@ -568,23 +585,25 @@ pub fn Endpoint(comptime S: type) type {
             config_conn.connection_id_storage = storage.adopted_id;
             config_conn.transport_parameters = try self.encode(parameters, .client);
 
-            try self.core.begin(config_conn, null);
-            errdefer self.core.stop(io);
-            try self.core.awaitEstablished(io);
-            return .{ .core = &self.core };
+            try self.cores[0].begin(config_conn, null);
+            errdefer self.cores[0].stop(io);
+            try self.cores[0].awaitEstablished(io);
+            return .{ .core = &self.cores[0] };
         }
 
         /// Cancel the connection's tasks, return only once neither runs, close
         /// the socket, and give back everything the allocator supplied. No
         /// CONNECTION_CLOSE: that is `Connection.close`.
         pub fn deinit(self: *Self, io: Io) void {
-            self.core.stop(io);
+            self.cores[0].stop(io);
             self.sizing.tls.deinit();
             self.socket.close(io);
             self.pool.deinit(self.allocator);
-            self.allocator.free(self.core.storage.slots);
-            self.allocator.free(self.core.storage.streams);
-            self.allocator.free(self.core.storage.stream_slots);
+            for (&self.cores) |*core| {
+                self.allocator.free(core.storage.slots);
+                self.allocator.free(core.storage.streams);
+                self.allocator.free(core.storage.stream_slots);
+            }
             self.allocator.free(self.flight.server_hello);
             self.allocator.free(self.flight.peer_handshake);
             self.allocator.free(self.flight.peer_initial);
@@ -618,19 +637,22 @@ pub fn Endpoint(comptime S: type) type {
             self.socket.init(.{
                 .io = io,
                 .socket = socket,
-                .connection = &self.core,
+                .connection = &self.cores[0],
                 .storage = self.sizing.socketStorage(),
                 .events = .init(&self.sizing.acked, &self.sizing.lost),
             });
-            self.core.init(.{
-                .socket = &self.socket,
-                .peer = peer,
-                .storage = self.sizing.coreStorage(),
-                .loss = self.sizing.loss(),
-                .idle_timeout_ms = self.parameters.max_idle_timeout orelse 0,
-                .pool = .{ .context = self, .create = createSlot, .destroy = destroySlot },
-                .peer_streams = .{ .bidi = bidi, .uni = uni },
-            });
+            for (0..S.limits.connections) |index| {
+                self.cores[index].init(.{
+                    .socket = &self.socket,
+                    .peer = peer,
+                    .conn = &self.connections[index],
+                    .storage = self.sizing.coreStorage(index),
+                    .loss = self.sizing.loss(),
+                    .idle_timeout_ms = self.parameters.max_idle_timeout orelse 0,
+                    .pool = .{ .context = self, .create = createSlot, .destroy = destroySlot },
+                    .peer_streams = .{ .bidi = bidi, .uni = uni },
+                });
+            }
         }
 
         /// Decode the certificate chain into exactly the bytes it takes, and
@@ -673,18 +695,20 @@ pub fn Endpoint(comptime S: type) type {
         /// before the first datagram can open it (§4.6).
         fn allocateStreams(self: *Self) Allocator.Error!void {
             const count = S.limits.streams;
-            self.core.storage.stream_slots = try self.allocator.alloc(StreamTable.Slot, count);
-            const streams = try self.allocator.alloc(Conn.Stream, count);
-            const slots = self.allocator.alloc(Core.Slot, count) catch |err| {
-                self.allocator.free(streams);
-                return err;
-            };
-            self.core.attach(streams, slots);
+            for (&self.cores) |*core| {
+                core.storage.stream_slots = try self.allocator.alloc(StreamTable.Slot, count);
+                const streams = try self.allocator.alloc(Conn.Stream, count);
+                const slots = self.allocator.alloc(Core.Slot, count) catch |err| {
+                    self.allocator.free(streams);
+                    return err;
+                };
+                core.attach(streams, slots);
+            }
             self.pool = try .initCapacity(self.allocator, S.limits.preheat);
             self.pool_capacity = S.limits.preheat;
             const bidi = self.parameters.initial_max_streams_bidi orelse 0;
             const uni = self.parameters.initial_max_streams_uni orelse 0;
-            try self.core.arm(@intCast(bidi + uni));
+            try self.cores[0].arm(@intCast(bidi + uni));
         }
 
         /// `Core.Pool.create`: a slot off the free list, or a new one.
@@ -730,25 +754,25 @@ pub fn Endpoint(comptime S: type) type {
             from: IpAddress,
         ) AcceptError!void {
             const sizing = &self.sizing;
-            const storage = &self.core.storage;
+            const storage = &self.cores[0].storage;
             io.random(storage.own_id);
             var parameters = self.parameters;
             parameters.original_destination_connection_id = opening.destination_connection_id;
             parameters.initial_source_connection_id = storage.own_id;
             var config = self.machine(opening.serverConfig(storage.own_id, sizing.loss()));
             config.transport_parameters = try self.encode(parameters, .server);
-            self.core.peer = from;
-            try self.core.begin(config, first);
+            self.cores[0].peer = from;
+            try self.cores[0].begin(config, first);
         }
 
         /// Fill in what every machine this endpoint builds shares.
         fn machine(self: *Self, base: Conn.Config) Conn.Config {
             var config = base;
             config.tls = self.driver;
-            config.crypto = self.core.storage.crypto;
-            config.crypto_sent = self.core.storage.crypto_sent;
-            config.stream_slots = self.core.storage.stream_slots;
-            config.streams = self.core.storage.streams;
+            config.crypto = self.cores[0].storage.crypto;
+            config.crypto_sent = self.cores[0].storage.crypto_sent;
+            config.stream_slots = self.cores[0].storage.stream_slots;
+            config.streams = self.cores[0].storage.streams;
             config.receive_limit = S.receive_limit;
             config.max_streams_bidi = self.parameters.initial_max_streams_bidi orelse 0;
             config.max_streams_uni = self.parameters.initial_max_streams_uni orelse 0;
@@ -760,7 +784,7 @@ pub fn Endpoint(comptime S: type) type {
             parameters: TransportParameters,
             role: TransportParameters.Role,
         ) TransportParameters.Error![]const u8 {
-            var writer: quic.Writer = .init(self.core.storage.parameter_bytes);
+            var writer: quic.Writer = .init(self.cores[0].storage.parameter_bytes);
             try TransportParameters.encode(&writer, parameters, role);
             return writer.written();
         }
@@ -1174,14 +1198,14 @@ test "SizingLimits, every dependent length follows from its numbers" {
     try testing.expectEqual(100, slot.send.len);
     try testing.expectEqual(5, sizing.sent[2].len);
     try testing.expectEqual(5, sizing.lost.len);
-    try testing.expectEqual(5, sizing.records.len);
+    try testing.expectEqual(5, sizing.records[0].len);
     try testing.expectEqual(5, sizing.sent_streams.len);
-    try testing.expectEqual(7, sizing.cryptoReceived().handshake.len);
-    try testing.expectEqual(7, sizing.cryptoSent().handshake.len);
+    try testing.expectEqual(7, sizing.cryptoReceived(0).handshake.len);
+    try testing.expectEqual(7, sizing.cryptoSent(0).handshake.len);
     // The application level receives one post-handshake message and sends
     // nothing (`SizingLimits.crypto`).
-    try testing.expectEqual(9, sizing.cryptoReceived().app.len);
-    try testing.expectEqual(0, sizing.cryptoSent().app.len);
+    try testing.expectEqual(9, sizing.cryptoReceived(0).app.len);
+    try testing.expectEqual(0, sizing.cryptoSent(0).app.len);
     try testing.expectEqual(1300, sizing.datagram_out.len);
     try testing.expectEqual(6, sizing.control.len);
 
@@ -1207,6 +1231,35 @@ test "SizingLimits, every dependent length follows from its numbers" {
 /// The loopback fixtures, which tls ships and the build hands this module.
 const test_certificate = @embedFile("tls_server_crt");
 const test_key = @embedFile("tls_server_key");
+
+test "SizingLimits.connections reserves four connections" {
+    const one = Sizing(.{});
+    try testing.expectEqual(47808, @sizeOf(Endpoint(one)));
+    try testing.expectEqual(26032, one.listenBytes(411));
+    try testing.expectEqual(27016, one.connect_bytes);
+    try testing.expectEqual(33408, one.allocation_bytes);
+
+    const four = Sizing(.{ .connections = 4 });
+    try testing.expectEqual(110480, @sizeOf(Endpoint(four)));
+    try testing.expectEqual(34864, four.listenBytes(411));
+    try testing.expectEqual(35848, four.connect_bytes);
+    try testing.expectEqual(42240, four.allocation_bytes);
+}
+
+test "SizingLimits.connections above one is NotImplemented at listen" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const any: IpAddress = .{ .ip4 = .loopback(0) };
+    var endpoint: Endpoint(Sizing(.{ .connections = 4 })) = undefined;
+    try testing.expectError(error.NotImplemented, endpoint.listen(testing.allocator, .{
+        .io = io,
+        .socket = try any.bind(io, .{ .mode = .dgram }),
+        .certificate = test_certificate,
+        .key = test_key,
+    }));
+    endpoint.deinit(io);
+}
 
 /// File scope: an endpoint is tens of kilobytes and must not move.
 var test_endpoint: Endpoint(Sizing(.{})) = undefined;
@@ -1243,7 +1296,7 @@ test "RFC 9000 §14.1, accept drops what cannot start a connection, and is cance
     try sender.send(io, &address, junk[0..20]);
     try sender.send(io, &address, &junk);
     try testing.expectError(error.Canceled, accepting.cancel(io));
-    try testing.expectEqual(Core.Phase.listening, test_endpoint.core.phase);
+    try testing.expectEqual(Core.Phase.listening, test_endpoint.cores[0].phase);
 }
 
 /// A version 1 Initial from a client that named the server `dcid`, sealed under
@@ -1316,15 +1369,15 @@ test "RFC 9000 §8.1, a first datagram that does not open leaves the endpoint as
     for ([_]*const [Conn.min_initial_datagram]u8{ &bad_tag, &too_long, &noise }) |datagram| {
         try sender.send(io, &address, datagram);
         try test_endpoint.receiveFirst(io);
-        try testing.expectEqual(Core.Phase.listening, test_endpoint.core.phase);
-        try testing.expect(test_endpoint.core.peer.eql(&nowhere));
+        try testing.expectEqual(Core.Phase.listening, test_endpoint.cores[0].phase);
+        try testing.expect(test_endpoint.cores[0].peer.eql(&nowhere));
     }
 
     // The next datagram, from anyone, is a first attempt: this one is.
     try sender.send(io, &address, &genuine);
     try test_endpoint.receiveFirst(io);
-    try testing.expectEqual(Core.Phase.handshaking, test_endpoint.core.phase);
-    try testing.expect(test_endpoint.core.peer.eql(&sender.address));
+    try testing.expectEqual(Core.Phase.handshaking, test_endpoint.cores[0].phase);
+    try testing.expect(test_endpoint.cores[0].peer.eql(&sender.address));
 }
 
 // -- The handshake's buffers -------------------------------------------------
@@ -1446,28 +1499,28 @@ fn testHandshake() !void {
     const client_role: driver.Config = .{ .client = .{ .policy = trust.policy(), .alpn = alpn } };
     const client_tls = try test_client_tls.start(client_role, @splat(0x11));
 
-    client.original_id = @splat(0xc0);
-    client.own_id = @splat(0xc1);
-    var client_config = Conn.clientConfig(&client.original_id, &client.own_id, client.loss());
-    client_config.connection_id_storage = &client.adopted_id;
+    client.original_id[0] = @splat(0xc0);
+    client.own_id[0] = @splat(0xc1);
+    var client_config = Conn.clientConfig(&client.original_id[0], &client.own_id[0], client.loss());
+    client_config.connection_id_storage = &client.adopted_id[0];
     client_config.tls = client_tls;
-    client_config.crypto = client.cryptoReceived();
-    client_config.crypto_sent = client.cryptoSent();
+    client_config.crypto = client.cryptoReceived(0);
+    client_config.crypto_sent = client.cryptoSent(0);
     client_config.transport_parameters = try testParameters(client, .{
-        .initial_source_connection_id = &client.own_id,
+        .initial_source_connection_id = &client.own_id[0],
     }, .client);
     test_client = .init(client_config);
     const first = (try test_client.writeHandshake(&client.scratch, &client.datagram_out, 0)).?;
 
-    server.own_id = @splat(0x5e);
-    const opening = try Conn.Opening.fromDatagram(client.datagram_out[0..first], &server.connection_ids);
-    var server_config = opening.serverConfig(&server.own_id, server.loss());
+    server.own_id[0] = @splat(0x5e);
+    const opening = try Conn.Opening.fromDatagram(client.datagram_out[0..first], &server.connection_ids[0]);
+    var server_config = opening.serverConfig(&server.own_id[0], server.loss());
     server_config.tls = server_tls;
-    server_config.crypto = server.cryptoReceived();
-    server_config.crypto_sent = server.cryptoSent();
+    server_config.crypto = server.cryptoReceived(0);
+    server_config.crypto_sent = server.cryptoSent(0);
     server_config.transport_parameters = try testParameters(server, .{
         .original_destination_connection_id = opening.destination_connection_id,
-        .initial_source_connection_id = &server.own_id,
+        .initial_source_connection_id = &server.own_id[0],
     }, .server);
     test_server = .init(server_config);
     try testFeed(&test_server, server, client.datagram_out[0..first]);
@@ -1487,7 +1540,7 @@ fn testParameters(
     parameters: TransportParameters,
     role: TransportParameters.Role,
 ) TransportParameters.Error![]const u8 {
-    var writer: quic.Writer = .init(&sizing.parameter_bytes);
+    var writer: quic.Writer = .init(&sizing.parameter_bytes[0]);
     try TransportParameters.encode(&writer, parameters, role);
     return writer.written();
 }

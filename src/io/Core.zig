@@ -146,8 +146,9 @@ storage: Storage,
 phase: Phase = .listening,
 /// Meaningful once `phase` is `closed`.
 failure: Failure = error.ConnectionClosed,
-/// Built in place by `begin`, because a `Conn` refuses to move once used.
-conn: Conn = undefined,
+/// The machine, built in place by `begin`. The endpoint owns it beside this
+/// core, and neither moves after `begin`.
+conn: *Conn = undefined,
 recovery_spaces: [3]*Recovery.Space,
 recovery: RecoveryDriver = undefined,
 /// §10.1: when a packet last opened, which restarts the idle timer.
@@ -166,6 +167,7 @@ peer_backlog: Conn.StreamLimits,
 pub const Options = struct {
     socket: *Socket,
     peer: Io.net.IpAddress,
+    conn: *Conn,
     storage: Storage,
     loss: Conn.Loss,
     idle_timeout_ms: u64,
@@ -186,6 +188,7 @@ pub fn init(self: *Core, options: Options) void {
     self.* = .{
         .socket = options.socket,
         .peer = options.peer,
+        .conn = options.conn,
         .storage = storage,
         .pool = options.pool,
         .peer_backlog = options.peer_streams,
@@ -213,7 +216,7 @@ pub fn attach(self: *Core, streams: []Conn.Stream, slots: []Slot) void {
 pub fn begin(self: *Core, config: Conn.Config, first: ?[]u8) Io.ConcurrentError!void {
     assert(self.phase == .listening);
     // In place: the machine is first used, and so pinned, after this.
-    self.conn = .init(config);
+    self.conn.* = .init(config);
     self.phase = .handshaking;
     self.received_at = self.clock();
     // No task runs yet, so nothing else can hold the mutex.
@@ -410,7 +413,7 @@ pub fn onDatagram(self: *Core, data: []u8) void {
     var walk: Conn.Datagram = .init(data);
     while (true) {
         const opened = walk.next(
-            &self.conn,
+            self.conn,
             self.socket.storage.plaintext,
             self.socket.storage.frames,
             self.socket.storage.stream_events,
@@ -1090,6 +1093,7 @@ const LossFixture = struct {
     observer: Io.net.Socket = undefined,
     socket: Socket = undefined,
     core: Core = undefined,
+    core_conn: Conn = undefined,
     server: Conn = undefined,
     client_stub: quic.handshake.Stub = undefined,
     server_stub: quic.handshake.Stub = undefined,
@@ -1238,6 +1242,7 @@ const LossFixture = struct {
         self.core.init(.{
             .socket = &self.socket,
             .peer = self.observer.address,
+            .conn = &self.core_conn,
             .storage = self.storage(),
             .loss = self.loss(0, &self.client_loss),
             .idle_timeout_ms = 0,
@@ -1249,7 +1254,7 @@ const LossFixture = struct {
         config.transport_parameters = client_parameters;
         config.stream_slots = &self.stream_slots;
         config.streams = &self.streams;
-        self.core.conn = .init(config);
+        self.core.conn.* = .init(config);
         try self.core.conn.installSpaces();
         self.core.phase = .established;
 

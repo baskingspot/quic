@@ -7,6 +7,10 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- `SizingLimits.connections` reserves machine, core, crypto, connection-ID,
+  parameter, record, and stream-table storage for that many connections. The
+  default of 1 preserves the existing reservations. Other values return
+  `error.NotImplemented` from `listen` and `connect` until CID routing lands.
 - `quic_io.Stream.reset(code)` and `Stream.stopSending(code)` put an
   application error code on RESET_STREAM (§19.4) and STOP_SENDING (§19.5), so
   a protocol above QUIC can send its own code, such as HTTP/3's
