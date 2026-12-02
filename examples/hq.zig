@@ -1256,3 +1256,116 @@ test "RFC 9000 §10.1, two endpoints with nothing to say reach the idle timeout"
     try testing.expectError(error.IdleTimeout, client.acceptStream(io));
     try testing.expectError(error.IdleTimeout, server.acceptStream(io));
 }
+
+// -- The connection pool ------------------------------------------------------
+
+const PoolSizing = quic_io.Sizing(.{ .connections = 4, .preheat = 4 });
+const PoolEndpoint = quic_io.Endpoint(PoolSizing);
+var test_pool_server: PoolEndpoint = undefined;
+var test_client_b: Endpoint = undefined;
+var test_client_c: Endpoint = undefined;
+
+/// Accept one pooled connection and answer its request with the same bytes.
+fn servePool(io: Io) !quic_io.Connection {
+    const connection = try test_pool_server.accept(io);
+    const stream = try connection.acceptStream(io);
+    defer stream.close(io);
+    var request: [64]u8 = undefined;
+    const bytes = try readAll(stream, io, &request);
+    try writeAll(stream, io, bytes);
+    try stream.shutdown(io, .send);
+    try testing.expectError(error.ConnectionClosed, connection.acceptStream(io));
+    return connection;
+}
+
+fn connectPool(endpoint: *Endpoint, io: Io, peer: Io.net.IpAddress) !quic_io.Connection {
+    const local: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    return endpoint.connect(testing.allocator, .{
+        .io = io,
+        .socket = try local.bind(io, .{ .mode = .dgram }),
+        .peer = peer,
+        .alpn = &.{alpn},
+        .trust = .insecure,
+        .parameters = parameters,
+    });
+}
+
+fn awaitPoolClosed(io: Io, index: usize) !void {
+    try test_pool_server.socket.mutex.lock(io);
+    defer test_pool_server.socket.mutex.unlock(io);
+    while (test_pool_server.cores[index].phase != .closed) {
+        try test_pool_server.socket.changed.wait(io, &test_pool_server.socket.mutex);
+    }
+}
+
+test "two connections share a socket, one closes, and a third reuses its core" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const any: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    const socket = try any.bind(io, .{ .mode = .dgram });
+    const address = socket.address;
+    try test_pool_server.listen(testing.allocator, .{
+        .io = io,
+        .socket = socket,
+        .certificate = @embedFile("tls_server_crt"),
+        .key = @embedFile("tls_server_key"),
+        .alpn = &.{alpn},
+        .parameters = parameters,
+    });
+    defer test_pool_server.deinit(io);
+
+    var first = try io.concurrent(servePool, .{io});
+    defer _ = first.cancel(io) catch {};
+    var second = try io.concurrent(servePool, .{io});
+    defer _ = second.cancel(io) catch {};
+    var third = try io.concurrent(servePool, .{io});
+    defer _ = third.cancel(io) catch {};
+
+    const one = try connectPool(&test_client, io, address);
+    defer test_client.deinit(io);
+    const two = try connectPool(&test_client_b, io, address);
+    defer test_client_b.deinit(io);
+
+    const one_stream = try one.openStream(io, .bidi);
+    try writeAll(one_stream, io, "one");
+    try one_stream.shutdown(io, .send);
+    var response: [64]u8 = undefined;
+    try testing.expectEqualStrings("one", try readAll(one_stream, io, &response));
+    one_stream.close(io);
+    one.close(io);
+    try awaitPoolClosed(io, 0);
+
+    // The other live connection still answers after the first one closes.
+    const two_stream = try two.openStream(io, .bidi);
+    try writeAll(two_stream, io, "two");
+    try two_stream.shutdown(io, .send);
+    try testing.expectEqualStrings("two", try readAll(two_stream, io, &response));
+    two_stream.close(io);
+
+    // Core 0 is free now. A later connection reuses it, and the old handle
+    // cannot open on or close that later connection.
+    const three = try connectPool(&test_client_c, io, address);
+    defer test_client_c.deinit(io);
+    try testing.expectError(error.ConnectionClosed, one.openStream(io, .bidi));
+    one.close(io);
+    const three_stream = try three.openStream(io, .bidi);
+    try writeAll(three_stream, io, "three");
+    try three_stream.shutdown(io, .send);
+    try testing.expectEqualStrings("three", try readAll(three_stream, io, &response));
+    three_stream.close(io);
+
+    two.close(io);
+    three.close(io);
+    const server_connections = [_]quic_io.Connection{ try first.await(io), try second.await(io), try third.await(io) };
+    var server_one = server_connections[0];
+    for (server_connections) |candidate| {
+        if (candidate.core == &test_pool_server.cores[0] and candidate.generation == 0) {
+            server_one = candidate;
+        }
+    }
+    try testing.expect(server_one.core == &test_pool_server.cores[0]);
+    try testing.expectEqual(@as(u64, 0), server_one.generation);
+    try testing.expectError(error.ConnectionClosed, server_one.openStream(io, .bidi));
+    server_one.close(io);
+}
