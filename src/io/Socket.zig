@@ -30,6 +30,13 @@ const Core = @import("Core.zig");
 
 const Socket = @This();
 
+/// What the receive task does with one datagram.
+pub const Routed = union(enum) {
+    deliver: *Core,
+    drop,
+    stop,
+};
+
 /// The caller-owned buffers that the socket's tasks share.
 pub const Storage = struct {
     /// The receiver's datagram, filled without the mutex held.
@@ -120,21 +127,24 @@ fn receiveTask(self: *Socket) Io.Cancelable!void {
         };
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
-        const connection = self.route(&message.from, message.data) orelse continue;
-        connection.onDatagram(message.data);
+        switch (self.route(&message.from, message.data)) {
+            .deliver => |connection| connection.onDatagram(message.data),
+            .drop => continue,
+            .stop => return,
+        }
     }
 }
 
 /// Find the connection for a datagram. One connection needs only its peer
 /// check. A connection-ID table replaces this body when the pool grows.
-fn route(self: *Socket, from: *const Io.net.IpAddress, data: []const u8) ?*Core {
+fn route(self: *Socket, from: *const Io.net.IpAddress, data: []const u8) Routed {
     _ = data;
     const connection = self.connection;
-    if (connection.phase == .closed) return null;
+    if (connection.phase == .closed) return .stop;
     // §9: a datagram from another address starts a migration this layer cannot
     // validate, so it is dropped rather than followed.
-    if (!from.eql(&connection.peer)) return null;
-    return connection;
+    if (!from.eql(&connection.peer)) return .drop;
+    return .{ .deliver = connection };
 }
 
 /// Fire the timers, send what is owed, and park until work or a timer wakes it.
