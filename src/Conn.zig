@@ -3376,6 +3376,14 @@ pub fn writeFrames(self: *Conn, id: SpaceId, frames: []const u8, out: []u8, writ
 /// second is false, which is what keeps a first flight's bit set.
 fn clearsQuicBit(self: *const Conn) bool {
     if (!self.grease_outbound) return false;
+    // A driver is what makes the peer's parameters inbound. `init` refuses a
+    // driver together with a preseeded `peer`, so with a driver every peer limit
+    // here came off this connection's handshake. Without one they are the
+    // caller's numbers, which cannot say what the peer advertised, and §3.1
+    // makes that the difference between a licensed clear and an illegal one.
+    // Checked here as well as in `init` because `grease_outbound` is a public
+    // field a caller can still set after construction.
+    if (self.tls == null) return false;
     const peer = self.peer orelse return false;
     return peer.grease_quic_bit;
 }
@@ -6358,7 +6366,26 @@ test "RFC 9000 §19.20, only a server sends HANDSHAKE_DONE" {
 test "RFC 9287 §3.1, the QUIC bit is cleared only after the peer offers it" {
     const dcid = [_]u8{ 0xc7, 0xc8 };
     const client_cid = [_]u8{0xc9};
+    var stub: seam.Stub = .{};
 
+    // No driver: the only peer limits that can exist are preseeded ones, and
+    // §3.1 makes those worthless as a license. This is also what a caller gets
+    // if it flips `grease_outbound` after construction, which is why the check
+    // is not only the assertion in `init`.
+    var driverless_loss: LossTables = .{};
+    var driverless: Conn = .init(.{
+        .role = .client,
+        .loss = driverless_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &client_cid,
+    });
+    driverless.grease_outbound = true;
+    driverless.adopt(.{ .grease_quic_bit = true });
+    try testing.expect(!driverless.clearsQuicBit());
+
+    // A client may not clear its first flight without a NEW_TOKEN, so the window
+    // before the peer's parameters is closed on purpose.
     var willing_loss: LossTables = .{};
     var willing: Conn = .init(.{
         .role = .client,
@@ -6366,10 +6393,9 @@ test "RFC 9287 §3.1, the QUIC bit is cleared only after the peer offers it" {
         .original_destination_connection_id = &dcid,
         .destination_connection_id = &dcid,
         .source_connection_id = &client_cid,
+        .tls = stub.driver(),
         .grease_outbound = true,
     });
-    // §3.1: a client may not clear its first flight without a NEW_TOKEN, so the
-    // window before the peer's parameters is closed on purpose.
     try testing.expect(!willing.clearsQuicBit());
     willing.adopt(.{ .grease_quic_bit = true });
     try testing.expect(willing.clearsQuicBit());
@@ -6382,6 +6408,7 @@ test "RFC 9287 §3.1, the QUIC bit is cleared only after the peer offers it" {
         .original_destination_connection_id = &dcid,
         .destination_connection_id = &dcid,
         .source_connection_id = &client_cid,
+        .tls = stub.driver(),
         .grease_outbound = true,
     });
     quiet.adopt(.{});
@@ -6395,6 +6422,7 @@ test "RFC 9287 §3.1, the QUIC bit is cleared only after the peer offers it" {
         .original_destination_connection_id = &dcid,
         .destination_connection_id = &dcid,
         .source_connection_id = &client_cid,
+        .tls = stub.driver(),
     });
     plain.adopt(.{ .grease_quic_bit = true });
     try testing.expect(!plain.clearsQuicBit());
@@ -6438,6 +6466,7 @@ test "RFC 9287 §3.1, greasing requires parameters the peer sent on this connect
 test "RFC 9287 §3.1, a greased packet is accepted by an endpoint that advertised the parameter" {
     const dcid = [_]u8{ 0xca, 0xcb };
     const client_cid = [_]u8{0xcc};
+    var stub: seam.Stub = .{};
     var client_loss: LossTables = .{};
     var client: Conn = .init(.{
         .role = .client,
@@ -6445,6 +6474,9 @@ test "RFC 9287 §3.1, a greased packet is accepted by an endpoint that advertise
         .original_destination_connection_id = &dcid,
         .destination_connection_id = &dcid,
         .source_connection_id = &client_cid,
+        // A driver is what makes the peer's parameters inbound; without one this
+        // endpoint could not grease at all (§3.1's provenance rule).
+        .tls = stub.driver(),
         .grease_outbound = true,
     });
     var server_loss: LossTables = .{};
