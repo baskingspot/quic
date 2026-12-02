@@ -606,6 +606,13 @@ pub fn Endpoint(comptime S: type) type {
             // RFC 9287 §3: the obligation to accept a clear QUIC bit follows the
             // parameter we just advertised, so the two are set from one value.
             config_conn.grease_quic_bit = parameters.grease_quic_bit;
+            // RFC 9287 §3.1 asks for an unpredictable QUIC bit, and one coin per
+            // connection is enough: the point is that a middlebox never learns
+            // the bit is always set. The machine applies it only once the peer's
+            // parameters say it accepts one.
+            var coin: [1]u8 = undefined;
+            io.random(&coin);
+            config_conn.grease_outbound = coin[0] & 0x01 != 0;
 
             core.begin(config_conn, null);
             const generation = core.generation;
@@ -895,6 +902,9 @@ pub fn Endpoint(comptime S: type) type {
             var config = self.machine(index, opening.serverConfig(storage.own_id, sizing.loss(index)));
             config.transport_parameters = try self.encode(index, parameters, .server);
             config.grease_quic_bit = parameters.grease_quic_bit;
+            var coin: [1]u8 = undefined;
+            io.random(&coin);
+            config.grease_outbound = coin[0] & 0x01 != 0;
             core.peer = from;
             core.begin(config, first);
         }
