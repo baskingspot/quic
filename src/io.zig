@@ -1238,13 +1238,13 @@ const test_key = @embedFile("tls_server_key");
 
 test "SizingLimits.connections reserves four connections" {
     const one = Sizing(.{});
-    try testing.expectEqual(50912, @sizeOf(Endpoint(one)));
+    try testing.expectEqual(50928, @sizeOf(Endpoint(one)));
     try testing.expectEqual(26032, one.listenBytes(411));
     try testing.expectEqual(27016, one.connect_bytes);
     try testing.expectEqual(33408, one.allocation_bytes);
 
     const four = Sizing(.{ .connections = 4 });
-    try testing.expectEqual(113632, @sizeOf(Endpoint(four)));
+    try testing.expectEqual(113648, @sizeOf(Endpoint(four)));
     try testing.expectEqual(34864, four.listenBytes(411));
     try testing.expectEqual(35848, four.connect_bytes);
     try testing.expectEqual(42240, four.allocation_bytes);
