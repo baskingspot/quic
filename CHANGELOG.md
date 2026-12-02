@@ -14,15 +14,16 @@ All notable changes to quic are recorded here. The format follows
 - `quic-io` routes each datagram by its destination connection ID, through
   `stdx.bounded_array_hash_map` keyed with a seeded rapidhash. `Socket.register`
   and `Socket.unregister` keep the table in step with live connections, and
-  `Socket.route` answers deliver, drop, or stop, which is the seam the pool
-  grows into. The seed is per endpoint so a client cannot be steered into a
-  probe cluster by a peer that chooses its connection IDs. `quic-io` now
-  depends on `baskingspot/stdx`.
+  `Socket.route` answers deliver, accept, drop, or stop. The seed is per
+  endpoint so a client cannot be steered into a probe cluster by a peer that
+  chooses its connection IDs. `quic-io` now depends on `baskingspot/stdx`.
 
-- `SizingLimits.connections` reserves machine, core, crypto, connection-ID,
-  parameter, record, and stream-table storage for that many connections. The
-  default of 1 preserves the existing reservations. Other values return
-  `error.NotImplemented` from `listen` and `connect` until CID routing lands.
+- `SizingLimits.connections` runs that many connections on one endpoint. Loss
+  recovery, TLS drivers, handshake flights, crypto, connection IDs, parameters,
+  records, and stream tables are per connection. `listen` starts the socket
+  loop immediately, and `accept` returns established connections oldest first.
+  Closed cores are reusable, and old handles cannot act on a later connection.
+  Values above `Socket.max_connections` return `error.TooManyConnections`.
 - `quic_io.Stream.reset(code)` and `Stream.stopSending(code)` put an
   application error code on RESET_STREAM (§19.4) and STOP_SENDING (§19.5), so
   a protocol above QUIC can send its own code, such as HTTP/3's
