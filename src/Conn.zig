@@ -127,6 +127,10 @@ pub const Error = protection.Error ||
         /// The bytes name a version this package does not implement, so the
         /// caller's answer is Version Negotiation, not a connection (§6).
         UnsupportedVersion,
+        /// §17.2: the QUIC bit is clear and this endpoint never advertised
+        /// `grease_quic_bit`, so RFC 9287 §3 did not license the peer to clear
+        /// it. The packet is discarded, not closed on.
+        FixedBitZero,
         /// §7.2: the packet that would start a connection is not an Initial.
         NotInitial,
         /// §7.2: a first Initial with no Destination Connection ID names no
@@ -398,6 +402,13 @@ pub const Config = struct {
     /// `PeerParameters.ack_delay_exponent`. The default is the RFC's, and `init`
     /// asserts the bound §18.2 gives it.
     ack_delay_exponent: u8 = 3,
+    /// RFC 9287 §3: whether this endpoint advertised `grease_quic_bit` in
+    /// `transport_parameters`. Advertising it is the obligation to accept
+    /// packets whose QUIC bit is clear (0x40 of byte 0), so this is the
+    /// predicate `locate` applies and not a separate policy switch. It must
+    /// agree with the encoded `transport_parameters` the caller passed; the
+    /// only legal reason to set it is that they already did.
+    grease_quic_bit: bool = false,
     /// §6.2.1 of RFC 9002: a client that has not seen its peer validate its
     /// address keeps its PTO backoff across acknowledgments. The machine cannot
     /// observe validation, so the caller seeds this and flips the field of the
@@ -895,6 +906,11 @@ app: ?Space = null,
 tls: ?seam.Driver,
 /// Encoded transport parameters for the driver, set before its first message.
 transport_parameters: []const u8,
+/// RFC 9287 §3: this endpoint advertised `grease_quic_bit`, so the peer may
+/// clear the QUIC bit and `locate` must accept it. Mirrors one field of the
+/// parameters in `transport_parameters`, which are encoded bytes and cannot be
+/// read here.
+grease_quic_bit: bool = false,
 /// Whether the driver has them. Two states, and the transition happens once:
 /// they are handed over before the driver may produce a message (§8.2).
 parameters: Parameters = .pending,
@@ -976,6 +992,7 @@ pub fn init(config: Config) Conn {
         else
             null,
         .packet_number_len = config.packet_number_len,
+        .grease_quic_bit = config.grease_quic_bit,
         .destination_connection_id = config.destination_connection_id,
         .source_connection_id = config.source_connection_id,
         .loss = config.loss,
@@ -1175,6 +1192,13 @@ const Located = struct {
 
 fn locate(self: *const Conn, bytes: []u8) Error!Located {
     if (bytes.len == 0) return error.Truncated;
+
+    // RFC 9287 §3: a peer may clear the QUIC bit (0x40) only if this endpoint
+    // advertised `grease_quic_bit`, so the obligation lives on what we sent and
+    // the codec cannot know it. The bit sits above both header protection masks
+    // (0x0f for long headers, 0x1f for short), so it reads the same before and
+    // after unprotection.
+    if (!self.grease_quic_bit and bytes[0] & 0x40 == 0) return error.FixedBitZero;
 
     if (bytes[0] & 0x80 == 0) {
         // §17.3.1: a short header omits the destination connection ID length,
@@ -4209,6 +4233,69 @@ test "fuzz the datagram walk" {
             }
         }
     }.run, .{});
+}
+
+test "RFC 9287 §3, a clear QUIC bit is refused unless we advertised the parameter" {
+    // §17.2 says a packet with the QUIC bit clear is invalid in version 1, and
+    // §3 of RFC 9287 makes the exception exact: a peer may clear it only toward
+    // an endpoint that sent `grease_quic_bit`. The codec reports the bit, so the
+    // refusal is the machine's and follows what this endpoint advertised.
+    //
+    // `Datagram.next` swallows a `locate` failure into `dropped`, which is the
+    // right answer on the wire and no answer in a test, so this asks `locate`.
+    const dcid = [_]u8{ 0x4f, 0x50 };
+    var bytes: [64]u8 = @splat(0xaa);
+    bytes[0] = 0x00;
+
+    var quiet_loss: LossTables = .{};
+    const quiet: Conn = .init(.{
+        .role = .server,
+        .loss = quiet_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &dcid,
+    });
+    try testing.expectError(error.FixedBitZero, quiet.locate(&bytes));
+
+    // The same bytes, from an endpoint that did advertise: the first byte is no
+    // longer the reason to refuse, and the packet is located in the 1-RTT space.
+    var greasing_loss: LossTables = .{};
+    const greasing: Conn = .init(.{
+        .role = .server,
+        .loss = greasing_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &dcid,
+        .grease_quic_bit = true,
+    });
+    const located = try greasing.locate(&bytes);
+    try testing.expectEqual(SpaceId.app, located.id);
+
+    // A long header is the same question on the other path, and the bit is above
+    // the header protection mask there too. 0x83 is a version 1 Initial with the
+    // QUIC bit clear: form 0x80, type 0b00, three-byte packet number.
+    var initial: [17]u8 = .{
+        0x83,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        0x02,
+        0x4f,
+        0x50,
+        0x02,
+        0x4f,
+        0x50,
+        0x00,
+        0x04,
+        0xaa,
+        0xaa,
+        0xaa,
+        0xaa,
+    };
+    try testing.expectError(error.FixedBitZero, quiet.locate(&initial));
+    const long_located = try greasing.locate(&initial);
+    try testing.expectEqual(SpaceId.initial, long_located.id);
 }
 
 test "RFC 9000 §19.8, a packed packet reports its number and the frames it carried" {

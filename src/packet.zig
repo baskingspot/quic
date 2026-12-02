@@ -57,9 +57,6 @@ pub const Error = error{
     NotLongHeader,
     /// The first byte of a short header has 0x80 set.
     NotShortHeader,
-    /// §17.2 and §17.3.1: a packet with the fixed bit clear is not valid in
-    /// version 1 and must be discarded.
-    FixedBitZero,
     /// A version 1 long header names a connection ID longer than 20 bytes.
     ConnectionIdTooLong,
     /// The Length field runs past the end of the datagram.
@@ -244,10 +241,12 @@ pub fn parseInvariant(bytes: []const u8) Error!Invariant {
     const version_bytes = cursor.take(4) orelse return error.Truncated;
     const version: Version = @fromBackingInt(@intCast(mem.readInt(u32, version_bytes[0..4], .big)));
 
-    // §17.2: the fixed bit is set unless this is a Version Negotiation packet,
-    // whose unused bits are arbitrary. A packet with the bit clear is not valid
-    // in this version and must be discarded.
-    if (version != .negotiation and first[0] & 0x40 == 0) return error.FixedBitZero;
+    // The fixed bit (0x40) is read and reported, not judged. §17.2 says a packet
+    // with it clear is invalid in version 1, and RFC 9287 §3 says a peer that
+    // we advertised `grease_quic_bit` to may clear it. Whether this peer may is
+    // connection state, so the machine decides: see `Conn.locate`. The bit sits
+    // above both header protection masks (0x0f and 0x1f), so this reading is
+    // valid before unprotection.
 
     const destination_connection_id = try takeConnectionId(&cursor, version);
     const source_connection_id = try takeConnectionId(&cursor, version);
@@ -341,7 +340,6 @@ pub fn parseRetry(invariant: Invariant) Error!Retry {
 pub fn parseShort(bytes: []const u8, destination_connection_id_len: u32) Error!Short {
     if (bytes.len == 0) return error.Truncated;
     if (bytes[0] & 0x80 != 0) return error.NotShortHeader;
-    if (bytes[0] & 0x40 == 0) return error.FixedBitZero;
     if (destination_connection_id_len > connection_id_max) return error.ConnectionIdTooLong;
 
     const header_len = 1 + destination_connection_id_len;
@@ -600,9 +598,13 @@ test "RFC 9000 §17.2.1, version negotiation ignores the fixed bit and long conn
     try expectEqual(@as(Version, @fromBackingInt(@intCast(0x0a0a0a0a))), negotiation.at(1));
 }
 
-test "RFC 9000 §17.2, the fixed bit and the version 1 connection ID limit" {
+test "RFC 9000 §17.2, the version 1 connection ID limit" {
+    // The fixed bit is reported, not judged: RFC 9287 lets a peer we advertised
+    // `grease_quic_bit` to clear it, which the machine decides.
     const no_fixed = [_]u8{ 0x80, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00 };
-    try testing.expectError(error.FixedBitZero, parseInvariant(&no_fixed));
+    const tolerated = try parseInvariant(&no_fixed);
+    try expectEqual(@as(u8, 0x80), tolerated.first);
+    try expectEqual(Version.v1, tolerated.version);
 
     // 21 bytes in version 1 is over the limit, and the packet is dropped.
     var too_long: [1 + 4 + 1 + 21 + 1]u8 = undefined;

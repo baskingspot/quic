@@ -584,6 +584,9 @@ pub fn Endpoint(comptime S: type) type {
             var config_conn = self.machine(Conn.clientConfig(storage.original_id, storage.own_id, sizing.loss()));
             config_conn.connection_id_storage = storage.adopted_id;
             config_conn.transport_parameters = try self.encode(parameters, .client);
+            // RFC 9287 §3: the obligation to accept a clear QUIC bit follows the
+            // parameter we just advertised, so the two are set from one value.
+            config_conn.grease_quic_bit = parameters.grease_quic_bit;
 
             try self.cores[0].begin(config_conn, null);
             errdefer self.cores[0].stop(io);
@@ -765,6 +768,7 @@ pub fn Endpoint(comptime S: type) type {
             parameters.initial_source_connection_id = storage.own_id;
             var config = self.machine(opening.serverConfig(storage.own_id, sizing.loss()));
             config.transport_parameters = try self.encode(parameters, .server);
+            config.grease_quic_bit = parameters.grease_quic_bit;
             self.cores[0].peer = from;
             try self.cores[0].begin(config, first);
         }
