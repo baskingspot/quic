@@ -7,7 +7,12 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
-- `frame.Frame.datagram` carries RFC 9221 DATAGRAM frames (types 0x30 and 0x31), and `TransportParameters.max_datagram_frame_size` (0x20) advertises the largest one this endpoint will receive.
+- `frame.Frame.datagram` carries RFC 9221 DATAGRAM frames (types 0x30 and
+  0x31), and `TransportParameters.max_datagram_frame_size` (0x20) advertises the
+  largest one this endpoint will receive. A DATAGRAM arriving in any space but
+  the application space, or larger than the value this endpoint sent, now closes
+  the connection with `error.ProtocolViolation` from `Conn.feed`, and an
+  endpoint that never sent `0x20` refuses every one of them.
 - `quic-io` routes each datagram by its destination connection ID, through
   `stdx.bounded_array_hash_map` keyed with a seeded rapidhash. `Socket.register`
   and `Socket.unregister` keep the table in step with live connections, and

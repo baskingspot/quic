@@ -3262,6 +3262,15 @@ pub const Write = struct {
 /// caller's to send again if the packet is lost. What the machine writes itself
 /// — `writeStreams`, `writeConfirmation`, `writeFlowControl`, `writeHandshake` —
 /// it resends itself.
+///
+/// A DATAGRAM frame (§4 of RFC 9221) is the exception to that first sentence,
+/// and the caller owes three rules the machine cannot check without parsing
+/// every outgoing frame. It goes in the application space only (§5 assigns it
+/// 0-RTT or 1-RTT keys). It is sent only after the peer's
+/// `max_datagram_frame_size` arrived non-zero, and the frame — type byte,
+/// Length field, and payload — is no larger than that value (§3). And it is
+/// never sent again after loss (§5.2): a datagram is unreliable by definition,
+/// which is the whole reason to use one over a stream.
 pub fn writeFrames(self: *Conn, id: SpaceId, frames: []const u8, out: []u8, write: Write) Error!u32 {
     self.pin();
     // §10.2.1: a closing endpoint sends nothing but CONNECTION_CLOSE, and this
@@ -6170,7 +6179,7 @@ test "RFC 9221 §3, a DATAGRAM larger than the value sent is PROTOCOL_VIOLATION"
     var frames: [8]frame.Frame = undefined;
     var payload: [32]u8 = undefined;
 
-    // §3: the limit includes the frame type and the Length field, so type 0x30
+    // §3: the limit includes the frame type and the Length field, so type 0x31
     // plus a one-byte Length plus eight bytes of data is exactly ten and is
     // delivered to the caller like any other frame with no home in the machine.
     var writer: Writer = .init(&payload);
@@ -6188,6 +6197,11 @@ test "RFC 9221 §3, a DATAGRAM larger than the value sent is PROTOCOL_VIOLATION"
     try testing.expectEqual(@as(usize, 1), opened.frames.len);
     try testing.expect(std.meta.activeTag(opened.frames[0]) == .datagram);
     try testing.expectEqualStrings("12345678", opened.frames[0].datagram.data);
+    // §5.2: a DATAGRAM is ack-eliciting even though it is never retransmitted.
+    try testing.expect(opened.ack_eliciting);
+    // §5.3: it contributes nothing to flow control. A change that routed the
+    // datagram through the data-limit accounting would move this number.
+    try testing.expectEqual(@as(u64, 0), server.receive_window.used);
 
     // One more byte of data is eleven bytes of frame, and the same size rule
     // refuses it: this endpoint said ten.
@@ -6203,7 +6217,7 @@ test "RFC 9221 §3, a DATAGRAM larger than the value sent is PROTOCOL_VIOLATION"
         0,
     ));
 
-    // The 0x31 form counts its type byte too: ten bytes of data are eleven
+    // The 0x30 form counts its type byte too: ten bytes of data are eleven
     // bytes of frame, so the advertised ten refuses it as well.
     var no_length: Writer = .init(&payload);
     try frame.write(&no_length, .{ .datagram = .{ .data = "0123456789", .length_present = false } });
