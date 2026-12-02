@@ -1,9 +1,10 @@
-//! QUIC transport parameters, RFC 9000 §18.
+//! QUIC transport parameters, RFC 9000 §18, RFC 9221 §3's
+//! `max_datagram_frame_size`, and RFC 9287 §3's `grease_quic_bit`.
 //!
 //! These are the contents of the `quic_transport_parameters` TLS extension
 //! (0x0039, §18). The extension carries a sequence of id, length, and value
-//! triples; every id this version defines is listed in §18.2, and an id it does
-//! not define must be ignored rather than refused.
+//! triples; every id this build defines is listed in `Id`, and an id it does not
+//! define must be ignored rather than refused.
 //!
 //! Reading fills a caller-owned struct and borrows the byte strings it finds.
 //! Writing takes that struct. Both directions take the role of the endpoint
@@ -64,6 +65,9 @@ pub const min_active_connection_id_limit: u64 = 2;
 pub const max_stream_count: u64 = 1 << 60;
 /// §18.2: the default when active_connection_id_limit is absent.
 pub const default_active_connection_id_limit: u64 = 2;
+/// §3 of RFC 9221: the default when max_datagram_frame_size is absent. Zero
+/// means the endpoint does not accept DATAGRAM frames.
+pub const default_max_datagram_frame_size: u64 = 0;
 
 /// The identities of the two endpoints. A parameter is server-only or it is
 /// not, and the check runs on the side that reads or writes it.
@@ -84,7 +88,8 @@ pub const PreferredAddress = struct {
     reset_token: [16]u8,
 };
 
-/// The parameter identifiers of §18.2, in registry order.
+/// The parameter identifiers of §18.2, §3 of RFC 9221, and §3 of RFC 9287, in
+/// registry order.
 pub const Id = enum(u64) {
     original_destination_connection_id = 0x00,
     max_idle_timeout = 0x01,
@@ -103,6 +108,8 @@ pub const Id = enum(u64) {
     active_connection_id_limit = 0x0e,
     initial_source_connection_id = 0x0f,
     retry_source_connection_id = 0x10,
+    /// §3 of RFC 9221. Not server-only: either endpoint may advertise it.
+    max_datagram_frame_size = 0x20,
     /// RFC 9287 §3. Ignored by §18.2's rule for unknown ids only if this build
     /// did not know it; now that it does, a non-empty value is an error.
     grease_quic_bit = 0x2ab2,
@@ -141,6 +148,8 @@ preferred_address: ?PreferredAddress = null,
 active_connection_id_limit: ?u64 = null,
 initial_source_connection_id: ?[]const u8 = null,
 retry_source_connection_id: ?[]const u8 = null,
+/// §3 of RFC 9221. Null means absent; zero means present without support.
+max_datagram_frame_size: ?u64 = null,
 /// RFC 9287 §3: sent empty, and its presence is the whole signal. Both roles
 /// may send it. Advertising it obliges this endpoint to accept packets whose
 /// QUIC bit is clear, which is `Conn.grease_quic_bit`.
@@ -162,6 +171,11 @@ pub fn activeConnectionIdLimit(self: *const TransportParameters) u64 {
     return self.active_connection_id_limit orelse default_active_connection_id_limit;
 }
 
+/// §3 of RFC 9221: absent means zero, which is "no DATAGRAM support".
+pub fn maxDatagramFrameSize(self: *const TransportParameters) u64 {
+    return self.max_datagram_frame_size orelse default_max_datagram_frame_size;
+}
+
 /// Read the value of the `quic_transport_parameters` extension into `out`.
 ///
 /// `role` is the endpoint doing the decoding, so a server reading a client's
@@ -169,8 +183,8 @@ pub fn activeConnectionIdLimit(self: *const TransportParameters) u64 {
 /// are skipped as §18.2 requires. On error `out` is left part-written.
 pub fn decode(bytes: []const u8, role: Role, out: *TransportParameters) Error!void {
     // Duplicate detection needs every id seen so far. The cap is far past any
-    // version 1 extension: this version defines 17 parameters, and the RFCs
-    // since add a handful. A peer past it is sending extensions in bulk, and
+    // version 1 extension: RFC 9000 defines 17 parameters and RFCs 9221 and 9287
+    // add two more, so a peer past it is sending extensions in bulk, and
     // one connection error is cheaper than an unbounded scan per parameter.
     var seen: [64]u64 = undefined;
     var seen_len: usize = 0;
@@ -243,6 +257,7 @@ fn apply(id: Id, value: []const u8, role: Role, out: *TransportParameters) Error
         .retry_source_connection_id => {
             out.retry_source_connection_id = try readOpaque(value);
         },
+        .max_datagram_frame_size => out.max_datagram_frame_size = try readInt(value),
         // RFC 9287 §3: "an endpoint that understands this transport parameter
         // MUST treat receipt of a non-empty value of the transport parameter as
         // a connection error of type TRANSPORT_PARAMETER_ERROR".
@@ -315,6 +330,9 @@ pub fn encode(writer: *Writer, parameters: TransportParameters, role: Role) Erro
     if (parameters.retry_source_connection_id) |id| {
         try requireServer(role);
         try writeConnectionId(writer, .retry_source_connection_id, id);
+    }
+    if (parameters.max_datagram_frame_size) |value| {
+        try writeInt(writer, .max_datagram_frame_size, value);
     }
     if (parameters.grease_quic_bit) {
         try writeParam(writer, .grease_quic_bit, &.{});
@@ -712,19 +730,49 @@ test "RFC 9000 §4.6, a stream count above 2^60 is refused in both directions" {
 test "RFC 9000 §18.2, a parameter this version does not define is ignored" {
     var buf: [64]u8 = undefined;
     var writer: Writer = .init(&buf);
-    try putParam(&writer, 0x20, &.{ 1, 2, 3 }); // RFC 9221 max_datagram_frame_size
+    try putParam(&writer, 0x4000, &.{ 1, 2, 3 }); // an unassigned identifier
     try putIntParam(&writer, 0x01, 7);
 
     var params: TransportParameters = .{};
     try decode(writer.written(), .client, &params);
     try expectEqual(@as(?u64, 7), params.max_idle_timeout);
+    try expectEqual(@as(?u64, null), params.max_datagram_frame_size);
 
     // A duplicated unknown parameter is still a duplicate.
     var dup_buf: [64]u8 = undefined;
     var dup_writer: Writer = .init(&dup_buf);
-    try putParam(&dup_writer, 0x20, &.{1});
-    try putParam(&dup_writer, 0x20, &.{2});
+    try putParam(&dup_writer, 0x4000, &.{1});
+    try putParam(&dup_writer, 0x4000, &.{2});
     try testing.expectError(error.DuplicateParameter, decode(dup_writer.written(), .client, &params));
+}
+
+test "RFC 9221 §3, max_datagram_frame_size round trips and defaults to zero" {
+    var params: TransportParameters = .{};
+    try decode(&.{}, .client, &params);
+    try expectEqual(@as(?u64, null), params.max_datagram_frame_size);
+    try expectEqual(default_max_datagram_frame_size, params.maxDatagramFrameSize());
+
+    // Either endpoint may send it, so the server reads a client's value and the
+    // client reads a server's with no role check in the way.
+    const source: TransportParameters = .{ .max_datagram_frame_size = 65535 };
+    var buf: [32]u8 = undefined;
+    var writer: Writer = .init(&buf);
+    try encode(&writer, source, .client);
+    var decoded: TransportParameters = .{};
+    try decode(writer.written(), .server, &decoded);
+    try expectEqual(@as(?u64, 65535), decoded.max_datagram_frame_size);
+    try expectEqual(@as(u64, 65535), decoded.maxDatagramFrameSize());
+
+    // Zero is a present value, not an absence: the endpoint answered, and the
+    // answer is that it accepts no datagram. Re-encoding keeps that.
+    const zero: TransportParameters = .{ .max_datagram_frame_size = 0 };
+    var zero_buf: [16]u8 = undefined;
+    var zero_writer: Writer = .init(&zero_buf);
+    try encode(&zero_writer, zero, .server);
+    var zero_decoded: TransportParameters = .{};
+    try decode(zero_writer.written(), .client, &zero_decoded);
+    try expectEqual(@as(?u64, 0), zero_decoded.max_datagram_frame_size);
+    try expectEqual(@as(u64, 0), zero_decoded.maxDatagramFrameSize());
 }
 
 // §18 gives each parameter an (identifier, length, value) tuple, and §7.4
@@ -832,7 +880,8 @@ test "fuzz the transport parameter decoder" {
             var again: TransportParameters = .{};
             try decode(writer.written(), role, &again);
             try expectEqual(params.max_idle_timeout, again.max_idle_timeout);
+            try expectEqual(params.max_datagram_frame_size, again.max_datagram_frame_size);
             try expectEqual(params.disable_active_migration, again.disable_active_migration);
         }
-    }.run, .{ .corpus = &.{ "", "\x01\x01\x05", "\x00\x01\x00" } });
+    }.run, .{ .corpus = &.{ "", "\x01\x01\x05", "\x00\x01\x00", "\x20\x01\x00" } });
 }
