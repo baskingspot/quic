@@ -52,7 +52,8 @@ io: Io,
 socket: Io.net.Socket,
 mutex: Io.Mutex = .init,
 /// The handshake finished, a peer stream arrived, credit grew, or a connection
-/// ended.
+/// ended. This condition is per socket. It will move per connection when the
+/// table lands, so a datagram does not wake waiters on every connection.
 changed: Io.Condition = .init,
 /// The sender has something to send.
 wake: Io.Condition = .init,
@@ -61,8 +62,8 @@ group: Io.Group = .init,
 origin: Io.Timestamp,
 storage: Storage,
 events: Recovery.Events,
-/// The only connection. `route` isolates datagram dispatch so a table can
-/// replace it without a change to the receive loop.
+/// The only connection. A connection-ID table replaces `route`'s body when the
+/// pool grows.
 connection: *Core,
 
 pub const Options = struct {
@@ -119,16 +120,17 @@ fn receiveTask(self: *Socket) Io.Cancelable!void {
         };
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.connection.phase == .closed) return;
-        const connection = self.route(&message.from) orelse continue;
+        const connection = self.route(&message.from, message.data) orelse continue;
         connection.onDatagram(message.data);
     }
 }
 
 /// Find the connection for a datagram. One connection needs only its peer
 /// check. A connection-ID table replaces this body when the pool grows.
-fn route(self: *Socket, from: *const Io.net.IpAddress) ?*Core {
+fn route(self: *Socket, from: *const Io.net.IpAddress, data: []const u8) ?*Core {
+    _ = data;
     const connection = self.connection;
+    if (connection.phase == .closed) return null;
     // §9: a datagram from another address starts a migration this layer cannot
     // validate, so it is dropped rather than followed.
     if (!from.eql(&connection.peer)) return null;
