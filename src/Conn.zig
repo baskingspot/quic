@@ -355,6 +355,9 @@ pub const PeerParameters = struct {
     disable_active_migration: bool = false,
     /// Only a server sends one (§18.2).
     stateless_reset_token: ?[16]u8 = null,
+    /// RFC 9287 §3.1: the peer will accept a cleared QUIC bit, so this endpoint
+    /// may clear its own once it has this.
+    grease_quic_bit: bool = false,
 
     /// Apply the defaults of §18.2 to what a peer sent.
     ///
@@ -381,6 +384,7 @@ pub const PeerParameters = struct {
             .active_connection_id_limit = decoded.activeConnectionIdLimit(),
             .disable_active_migration = decoded.disable_active_migration,
             .stateless_reset_token = decoded.stateless_reset_token,
+            .grease_quic_bit = decoded.grease_quic_bit,
         };
     }
 };
@@ -409,6 +413,17 @@ pub const Config = struct {
     /// agree with the encoded `transport_parameters` the caller passed; the
     /// only legal reason to set it is that they already did.
     grease_quic_bit: bool = false,
+    /// RFC 9287 §3.1: whether this endpoint is willing to clear the QUIC bit on
+    /// its own packets. The SHOULD is to do it unpredictably, and the machine
+    /// holds no entropy, so the caller draws it — one coin per connection is
+    /// enough, not one per packet.
+    ///
+    /// This is permission, not the decision. The bit is cleared only on packets
+    /// sent after the peer's parameters arrive *and* say it advertised
+    /// `grease_quic_bit`, which is the timing §3.1 requires: a server must not
+    /// clear before processing the client's parameters, and a client may not
+    /// clear its first flight at all without a NEW_TOKEN.
+    grease_outbound: bool = false,
     /// §6.2.1 of RFC 9002: a client that has not seen its peer validate its
     /// address keeps its PTO backoff across acknowledgments. The machine cannot
     /// observe validation, so the caller seeds this and flips the field of the
@@ -928,6 +943,9 @@ transport_parameters: []const u8,
 /// parameters in `transport_parameters`, which are encoded bytes and cannot be
 /// read here.
 grease_quic_bit: bool = false,
+/// RFC 9287 §3.1: this endpoint is willing to clear its own QUIC bit. Whether it
+/// does is `clearsQuicBit`, because the peer has to have offered it first.
+grease_outbound: bool = false,
 /// Whether the driver has them. Two states, and the transition happens once:
 /// they are handed over before the driver may produce a message (§8.2).
 parameters: Parameters = .pending,
@@ -1010,6 +1028,7 @@ pub fn init(config: Config) Conn {
             null,
         .packet_number_len = config.packet_number_len,
         .grease_quic_bit = config.grease_quic_bit,
+        .grease_outbound = config.grease_outbound,
         .destination_connection_id = config.destination_connection_id,
         .source_connection_id = config.source_connection_id,
         .loss = config.loss,
@@ -3332,6 +3351,16 @@ pub fn writeFrames(self: *Conn, id: SpaceId, frames: []const u8, out: []u8, writ
 /// The body of `writeFrames`, without the closing check: the close itself has to
 /// go out while the connection is already closing (§10.2.1 lets a closing
 /// endpoint answer a late packet, and the answer is another CONNECTION_CLOSE).
+/// RFC 9287 §3.1: whether the next packet this endpoint writes clears the QUIC
+/// bit. Both halves are required: this endpoint has to be willing, and the peer
+/// has to have said it accepts one. Before the peer's parameters are adopted the
+/// second is false, which is what keeps a first flight's bit set.
+fn clearsQuicBit(self: *const Conn) bool {
+    if (!self.grease_outbound) return false;
+    const peer = self.peer orelse return false;
+    return peer.grease_quic_bit;
+}
+
 fn sealFrames(self: *Conn, id: SpaceId, frames: []const u8, out: []u8, write: Write) Error!u32 {
     const space = try self.spaceFor(id);
     const pn = space.next_packet_number;
@@ -3351,10 +3380,12 @@ fn sealFrames(self: *Conn, id: SpaceId, frames: []const u8, out: []u8, write: Wr
             // §17.2.2: only an Initial carries one, which `writeLong` enforces
             // too.
             .token = if (id == .initial) self.token else "",
+            .clear_quic_bit = self.clearsQuicBit(),
         })).packet_number,
         .app => (try packet.writeShort(&writer, .{
             .destination_connection_id = self.destination_connection_id,
             .packet_number_len = pn_len,
+            .clear_quic_bit = self.clearsQuicBit(),
         })).packet_number,
     };
     try packet_number.write(&writer, pn, pn_len);
@@ -6303,6 +6334,96 @@ test "RFC 9000 §19.20, only a server sends HANDSHAKE_DONE" {
         &report,
         0,
     ));
+}
+
+test "RFC 9287 §3.1, the QUIC bit is cleared only after the peer offers it" {
+    const dcid = [_]u8{ 0xc7, 0xc8 };
+    const client_cid = [_]u8{0xc9};
+
+    var willing_loss: LossTables = .{};
+    var willing: Conn = .init(.{
+        .role = .client,
+        .loss = willing_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &client_cid,
+        .grease_outbound = true,
+    });
+    // §3.1: a client may not clear its first flight without a NEW_TOKEN, so the
+    // window before the peer's parameters is closed on purpose.
+    try testing.expect(!willing.clearsQuicBit());
+    willing.adopt(.{ .grease_quic_bit = true });
+    try testing.expect(willing.clearsQuicBit());
+
+    // The peer not offering it is the answer the extension exists to respect.
+    var quiet_loss: LossTables = .{};
+    var quiet: Conn = .init(.{
+        .role = .client,
+        .loss = quiet_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &client_cid,
+        .grease_outbound = true,
+    });
+    quiet.adopt(.{});
+    try testing.expect(!quiet.clearsQuicBit());
+
+    // And an endpoint that drew the other coin never clears, offer or not.
+    var plain_loss: LossTables = .{};
+    var plain: Conn = .init(.{
+        .role = .client,
+        .loss = plain_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &client_cid,
+    });
+    plain.adopt(.{ .grease_quic_bit = true });
+    try testing.expect(!plain.clearsQuicBit());
+}
+
+test "RFC 9287 §3.1, a greased packet is accepted by an endpoint that advertised the parameter" {
+    const dcid = [_]u8{ 0xca, 0xcb };
+    const client_cid = [_]u8{0xcc};
+    var client_loss: LossTables = .{};
+    var client: Conn = .init(.{
+        .role = .client,
+        .loss = client_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &client_cid,
+        .grease_outbound = true,
+        .peer = .{ .grease_quic_bit = true },
+    });
+    var server_loss: LossTables = .{};
+    var server: Conn = .init(.{
+        .role = .server,
+        .loss = server_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &client_cid,
+        .source_connection_id = &dcid,
+        // The server advertised, so it owes the peer this tolerance.
+        .grease_quic_bit = true,
+        .transport_parameters = identityParameters(.server, &dcid, &dcid),
+    });
+    installApp(&client, &server, @splat(0xcd), @splat(0xce));
+
+    var acked: [16]Recovery.SentPacket = undefined;
+    var lost: [16]Recovery.SentPacket = undefined;
+    var report: Recovery.Events = .init(&acked, &lost);
+    var stream_events: [16]StreamEvent = undefined;
+    var datagram: [512]u8 = undefined;
+    var plaintext: [1400]u8 = undefined;
+    var frames: [8]frame.Frame = undefined;
+    var payload: [16]u8 = undefined;
+    var writer: Writer = .init(&payload);
+    try frame.write(&writer, .{ .ping = {} });
+
+    const sent = try client.writeFrames(.app, writer.written(), &datagram, .data(0));
+    // The bit is clear in the wire bytes, and the receiver's parser would have
+    // refused it if the advertisement were not there.
+    try testing.expectEqual(@as(u8, 0), datagram[0] & 0x40);
+    const opened = try server.feed(datagram[0..sent], &plaintext, &frames, &stream_events, &report, 0);
+    try testing.expectEqual(@as(usize, 1), opened.frames.len);
 }
 
 test "RFC 9221 §3, a DATAGRAM the parameter never allowed is PROTOCOL_VIOLATION" {
