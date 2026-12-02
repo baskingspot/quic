@@ -385,9 +385,17 @@ All notable changes to quic are recorded here. The format follows
 - The fixed bit (0x40) is no longer checked by `packet.parse`,
   `parseInvariant`, `parseLong`, or `parseShort`. Whether a peer may clear it
   depends on whether this endpoint advertised `grease_quic_bit` (RFC 9287 §3),
-  which is connection state, so the refusal moved to `Conn` and is now
-  `Conn.Error.FixedBitZero`. It is unchanged for a connection that did not
-  advertise the parameter.
+  which is connection state, so the refusal moved to the machine and is now
+  `Conn.Error.FixedBitZero`. It is enforced on all three receive paths that can
+  carry a cleared bit: `Conn.feed` through `locate`, `Opening.fromDatagram` for
+  a server's first Initial, which now takes the advertisement as an argument,
+  and `Conn.onRetry`, which answers `Outcome.ignored`. A connection that did not
+  advertise still discards every one of them.
+- `Storage.opening` takes the `grease_quic_bit` advertisement, and
+  `Storage.config` sets the machine's flag from the same `TransportParameters`
+  it encodes. `Conn.ownParametersAgree` now asserts the two agree, so a caller
+  that advertises without accepting panics at `installSpaces` instead of closing
+  a peer that greased correctly.
 - `-Dcrypto` is forwarded to `baskingspot/tls` only when set. Unset follows
   tls's own default, so quic and a consumer that also depends on tls resolve
   one shared tls package. Setting `auto`, `native`, `openssl`, `aws-lc`, or
