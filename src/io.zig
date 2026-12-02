@@ -555,7 +555,11 @@ pub fn Endpoint(comptime S: type) type {
             assert(self.cores[0].phase == .listening);
             const message = try self.socket.socket.receive(io, self.socket.storage.datagram_in);
             if (message.data.len < Conn.min_initial_datagram) return;
-            const opening = Conn.Opening.fromDatagram(message.data, self.cores[0].storage.connection_ids) catch return;
+            const opening = Conn.Opening.fromDatagram(
+                message.data,
+                self.cores[0].storage.connection_ids,
+                self.parameters.grease_quic_bit,
+            ) catch return;
             opening.authenticate(message.data, self.socket.storage.scratch, self.socket.storage.plaintext) catch return;
             try self.begin(io, opening, message.data, message.from);
         }
@@ -1521,7 +1525,9 @@ fn testHandshake() !void {
     const first = (try test_client.writeHandshake(&client.scratch, &client.datagram_out, 0)).?;
 
     server.own_id[0] = @splat(0x5e);
-    const opening = try Conn.Opening.fromDatagram(client.datagram_out[0..first], &server.connection_ids[0]);
+    const opening = try Conn.Opening.fromDatagram(client.datagram_out[0..first], &server.connection_ids[0], false);
+    // The endpoint under test advertises nothing it does not also accept, so the
+    // flag above and `server_config.grease_quic_bit` below are the same value.
     var server_config = opening.serverConfig(&server.own_id[0], server.loss());
     server_config.tls = server_tls;
     server_config.crypto = server.cryptoReceived(0);

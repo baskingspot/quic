@@ -80,7 +80,7 @@ pub fn main() !void {
         .peer_parameters = client.transport_parameters,
     };
     server = .init(try server_storage.config(.{
-        .role = .{ .server = try server_storage.opening(first) },
+        .role = .{ .server = try server_storage.opening(first, false) },
         .connection_id = &.{ 0x71, 0x72, 0x73, 0x74 },
         .tls = server_stub.driver(),
         .parameters = .{ .initial_max_streams_bidi = 1 },
