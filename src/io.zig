@@ -69,7 +69,7 @@ pub const ConnectionError = Core.Failure;
 /// handshake's buffers, the stream table, and the pool (`error.OutOfMemory`).
 pub const ListenError = driver.LoadError || driver.Error || Allocator.Error || Io.ConcurrentError ||
     error{TooManyConnections};
-pub const AcceptError = ConnectionError || Io.ConcurrentError || TransportParameters.Error || driver.Error;
+pub const AcceptError = ConnectionError || Io.ConcurrentError;
 pub const ConnectError = ConnectionError || Io.ConcurrentError || TransportParameters.Error ||
     driver.Error || Allocator.Error || error{TooManyConnections};
 
@@ -423,6 +423,9 @@ pub fn Endpoint(comptime S: type) type {
         accepted: [S.limits.connections]*Core = undefined,
         accept_head: u16 = 0,
         accept_len: u16 = 0,
+        /// First datagrams consumed by the direct `receiveFirst` compatibility
+        /// path. The socket's `received` count includes every processed drop.
+        first_received: u64 = 0,
 
         pub const Listen = struct {
             io: Io,
@@ -546,7 +549,6 @@ pub fn Endpoint(comptime S: type) type {
         /// The socket loop authenticates first Initials and claims free cores.
         /// A full accept queue ends the newest connection and reuses its core.
         pub fn accept(self: *Self, io: Io) AcceptError!Connection {
-            if (self.socket.failure) |err| return err;
             try self.socket.start();
             try self.socket.mutex.lock(io);
             defer self.socket.mutex.unlock(io);
@@ -555,7 +557,6 @@ pub fn Endpoint(comptime S: type) type {
                 try self.socket.changed.wait(io, &self.socket.mutex);
             }
             const core = self.takeAccepted();
-            if (core.phase == .closed) return core.failure;
             return .{ .core = core, .generation = core.generation };
         }
 
@@ -566,11 +567,11 @@ pub fn Endpoint(comptime S: type) type {
             assert(self.cores[0].phase == .listening);
             try self.socket.mutex.lock(io);
             defer self.socket.mutex.unlock(io);
-            const received = self.socket.received;
-            while (self.cores[0].phase == .listening and self.socket.received == received) {
+            while (self.cores[0].phase == .listening and self.first_received == self.socket.received) {
                 if (self.socket.failure) |err| return err;
                 try self.socket.changed.wait(io, &self.socket.mutex);
             }
+            if (self.first_received < self.socket.received) self.first_received += 1;
         }
 
         /// Connect to `config.peer` and return once the handshake is done. The
@@ -662,6 +663,7 @@ pub fn Endpoint(comptime S: type) type {
             self.pool_capacity = 0;
             self.accept_head = 0;
             self.accept_len = 0;
+            self.first_received = 0;
             var seed: u64 = undefined;
             io.random(mem.asBytes(&seed));
             self.socket.init(.{
@@ -810,44 +812,55 @@ pub fn Endpoint(comptime S: type) type {
         /// core and run the same server begin path as the single-connection shell.
         fn acceptDatagram(context: *anyopaque, from: *const IpAddress, data: []u8) void {
             const self: *Self = @ptrCast(@alignCast(context));
-            const opening = Conn.Opening.fromDatagram(data, self.socket.storage.opening_ids, self.parameters.grease_quic_bit) catch return;
+            const opening = Conn.Opening.fromDatagram(
+                data,
+                self.socket.storage.opening_ids,
+                self.parameters.grease_quic_bit,
+            ) catch return;
             opening.authenticate(data, self.socket.storage.scratch, self.socket.storage.plaintext) catch return;
             const index = self.claim() orelse return;
             // The machine borrows its IDs from its own core, not the shared
             // opening scratch that the next first Initial overwrites.
-            const owned = Conn.Opening.fromDatagram(data, self.cores[index].storage.connection_ids, self.parameters.grease_quic_bit) catch unreachable;
+            const owned = Conn.Opening.fromDatagram(
+                data,
+                self.cores[index].storage.connection_ids,
+                self.parameters.grease_quic_bit,
+            ) catch unreachable;
             self.begin(self.socket.io, index, owned, data, from.*) catch return;
         }
 
-        /// `Socket.Handler.established`: queue oldest first. A full queue ends
-        /// the new connection and returns its core to the pool.
+        /// `Socket.Handler.established`: queue oldest first.
         fn establishedConnection(context: *anyopaque, connection: *Core) void {
             const self: *Self = @ptrCast(@alignCast(context));
+            if (!self.socket.allow_accept) return;
             assert(connection.accept_state == .none);
-            if (self.accept_len == self.accepted.len) {
-                connection.accept_state = .dropped;
-                connection.fail(error.ConnectionClosed);
-                return;
-            }
+            assert(self.accept_len < self.accepted.len);
             const tail = (self.accept_head + self.accept_len) % self.accepted.len;
             self.accepted[tail] = connection;
             connection.accept_state = .queued;
             self.accept_len += 1;
         }
 
-        /// `Socket.Handler.closed`: preserve a queued failure for `accept`,
-        /// and queue a handshake that dies before it was established.
+        /// `Socket.Handler.closed`: retire a queued close so its core can be
+        /// reused immediately. `accept` returns established connections only.
         fn closedConnection(context: *anyopaque, connection: *Core) void {
             const self: *Self = @ptrCast(@alignCast(context));
-            if (connection.accept_state != .none) return;
-            if (self.accept_len == self.accepted.len) {
-                connection.accept_state = .dropped;
+            if (!self.socket.allow_accept) return;
+            if (connection.accept_state != .queued) return;
+            var index: u16 = 0;
+            while (index < self.accept_len) : (index += 1) {
+                const at = (self.accept_head + index) % self.accepted.len;
+                if (self.accepted[at] != connection) continue;
+                while (index + 1 < self.accept_len) : (index += 1) {
+                    const target = (self.accept_head + index) % self.accepted.len;
+                    const from = (self.accept_head + index + 1) % self.accepted.len;
+                    self.accepted[target] = self.accepted[from];
+                }
+                self.accept_len -= 1;
+                connection.accept_state = .none;
                 return;
             }
-            const tail = (self.accept_head + self.accept_len) % self.accepted.len;
-            self.accepted[tail] = connection;
-            connection.accept_state = .queued;
-            self.accept_len += 1;
+            unreachable;
         }
 
         fn takeAccepted(self: *Self) *Core {
@@ -867,7 +880,7 @@ pub fn Endpoint(comptime S: type) type {
             opening: Conn.Opening,
             first: []u8,
             from: IpAddress,
-        ) AcceptError!void {
+        ) (driver.Error || TransportParameters.Error)!void {
             self.drivers[index] = try self.startTls(io, index, .{ .server = .{
                 .credentials = self.credentials[index],
                 .alpn = self.alpn,
@@ -967,6 +980,7 @@ pub const Connection = struct {
             .core = self.core,
             .index = held.index,
             .generation = held.generation,
+            .connection_generation = self.generation,
             .id = held.id,
         };
     }
@@ -979,6 +993,9 @@ pub const Stream = struct {
     core: *Core,
     index: u16,
     generation: u32,
+    /// The connection generation this stream belongs to, distinct from the
+    /// stream slot's generation.
+    connection_generation: u64,
     /// §2.1: the wire stream id. A protocol above QUIC keys its streams by this
     /// number, so it is part of the handle rather than hidden in the machine.
     id: u64,
@@ -1007,6 +1024,7 @@ pub const Stream = struct {
         try core.socket.mutex.lock(io);
         defer core.socket.mutex.unlock(io);
         while (true) {
+            if (core.generation != self.connection_generation) return error.ConnectionClosed;
             const entry = try core.held(self.index, self.generation);
             if (!entry.canRecv()) return error.WrongDirection;
             if (try readAvailable(&entry.recv, data)) |count| {
@@ -1062,6 +1080,7 @@ pub const Stream = struct {
 
     /// One nonblocking write with the connection's mutex held.
     fn writeAvailable(self: Stream, io: Io, bytes: []const u8) WriteError!usize {
+        if (self.core.generation != self.connection_generation) return error.ConnectionClosed;
         if (bytes.len == 0) return 0;
         const room = try self.sendRoom();
         if (room == 0) return error.NoSpace;
@@ -1075,6 +1094,7 @@ pub const Stream = struct {
     /// Free send-ring bytes, or zero when peer progress is required.
     fn sendRoom(self: Stream) WriteError!usize {
         const core = self.core;
+        if (core.generation != self.connection_generation) return error.ConnectionClosed;
         const entry = try core.held(self.index, self.generation);
         try core.alive();
         if (!entry.canSend()) return error.WrongDirection;
@@ -1100,6 +1120,7 @@ pub const Stream = struct {
         const core = self.core;
         try core.socket.mutex.lock(io);
         defer core.socket.mutex.unlock(io);
+        if (core.generation != self.connection_generation) return error.ConnectionClosed;
         _ = try core.held(self.index, self.generation);
         try core.alive();
         switch (how) {
@@ -1121,6 +1142,7 @@ pub const Stream = struct {
         const core = self.core;
         try core.socket.mutex.lock(io);
         defer core.socket.mutex.unlock(io);
+        if (core.generation != self.connection_generation) return error.ConnectionClosed;
         _ = try core.held(self.index, self.generation);
         try core.alive();
         core.resetSending(self.index, code);
@@ -1136,6 +1158,7 @@ pub const Stream = struct {
         const core = self.core;
         try core.socket.mutex.lock(io);
         defer core.socket.mutex.unlock(io);
+        if (core.generation != self.connection_generation) return error.ConnectionClosed;
         _ = try core.held(self.index, self.generation);
         try core.alive();
         core.stopReceiving(self.index, code);
@@ -1151,6 +1174,7 @@ pub const Stream = struct {
         const core = self.core;
         core.socket.mutex.lockUncancelable(io);
         defer core.socket.mutex.unlock(io);
+        if (core.generation != self.connection_generation) return;
         _ = core.held(self.index, self.generation) catch return;
         if (core.phase != .closed) {
             core.finishSending(self.index);
@@ -1444,7 +1468,7 @@ test "accept returns the socket's receive failure" {
     try testing.expectError(error.NetworkDown, test_endpoint.accept(io));
 }
 
-test "accept collects a handshake failure before its core can be reused" {
+test "a queued close retires before its core is reused" {
     var threaded: Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
@@ -1463,10 +1487,11 @@ test "accept collects a handshake failure before its core can be reused" {
     endpoint.cores[0].accept_state = .queued;
     endpoint.accepted[0] = &endpoint.cores[0];
     endpoint.accept_len = 1;
+    Endpoint(Sizing(.{ .connections = 4 })).closedConnection(&endpoint, &endpoint.cores[0]);
+    try testing.expectEqual(@as(u16, 0), endpoint.accept_len);
+    try testing.expectEqual(Core.AcceptState.none, endpoint.cores[0].accept_state);
     var junk: [Conn.min_initial_datagram]u8 = @splat(0x40);
     Endpoint(Sizing(.{ .connections = 4 })).acceptDatagram(&endpoint, &any, &junk);
-    try testing.expectEqual(@as(usize, 1), endpoint.claim().?);
-    try testing.expectError(error.HandshakeFailed, endpoint.accept(io));
     try testing.expectEqual(@as(usize, 0), endpoint.claim().?);
     try testing.expectEqual(Core.Phase.listening, endpoint.cores[0].phase);
 }

@@ -43,7 +43,7 @@ pub const id_len = 8;
 pub const Phase = enum { listening, handshaking, established, closed };
 
 /// Where a server connection is in the endpoint's accept queue.
-pub const AcceptState = enum { none, queued, handed, dropped };
+pub const AcceptState = enum { none, queued, handed };
 
 /// Why a connection ended, which every waiter on it is told.
 pub const Failure = error{
@@ -298,7 +298,7 @@ pub fn close(self: *Core, io: Io, code: u64, generation: u64) void {
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
     self.socket.mutex.lockUncancelable(io);
-    const current = self.generation == generation;
+    const current = self.generation == generation and self.phase != .listening and self.phase != .closed;
     self.socket.mutex.unlock(io);
     if (!current) return;
     // A single-connection endpoint keeps its old stop-before-close behavior.
@@ -1492,7 +1492,13 @@ fn parkWriter(real: Io, f: *LossFixture) !Suspended {
     const index = f.core.indexOf(entry);
     const handle = f.core.hold(index);
     const slot = &f.core.storage.slots[index];
-    const stream: Stream = .{ .core = &f.core, .index = index, .generation = handle.generation, .id = handle.id };
+    const stream: Stream = .{
+        .core = &f.core,
+        .index = index,
+        .generation = handle.generation,
+        .connection_generation = f.core.generation,
+        .id = handle.id,
+    };
 
     // The core's broadcasts go through the same `Io` as the waiter's park, so
     // the wake the test holds is the production one.

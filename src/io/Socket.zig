@@ -165,23 +165,34 @@ pub fn init(self: *Socket, options: Options) void {
 
 /// Spawn the socket's receive and send tasks.
 pub fn start(self: *Socket) Io.ConcurrentError!void {
-    if (self.started) return;
+    self.mutex.lockUncancelable(self.io);
+    if (self.started) {
+        self.mutex.unlock(self.io);
+        return;
+    }
     self.started = true;
     self.group.concurrent(self.io, receiveTask, .{self}) catch |err| {
         self.started = false;
+        self.mutex.unlock(self.io);
         return err;
     };
     self.group.concurrent(self.io, sendTask, .{self}) catch |err| {
+        self.mutex.unlock(self.io);
         self.group.cancel(self.io);
+        self.mutex.lockUncancelable(self.io);
         self.started = false;
+        self.mutex.unlock(self.io);
         return err;
     };
+    self.mutex.unlock(self.io);
 }
 
 /// Cancel both tasks and return once neither runs. Idempotent.
 pub fn stop(self: *Socket, io: Io) void {
-    self.group.cancel(io);
+    self.mutex.lockUncancelable(io);
     self.started = false;
+    self.mutex.unlock(io);
+    self.group.cancel(io);
 }
 
 /// Close the underlying socket.
