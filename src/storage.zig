@@ -142,8 +142,12 @@ pub fn Storage(comptime limits_given: Limits) type {
 
         /// Read a client's first Initial into a server's identity, with both
         /// connection IDs copied here (`Conn.Opening.fromDatagram`).
-        pub fn opening(self: *Self, first: []const u8) Conn.Error!Conn.Opening {
-            return Conn.Opening.fromDatagram(first, &self.connection_ids);
+        ///
+        /// `grease_quic_bit` is whether this endpoint advertised RFC 9287 §3's
+        /// parameter, which is the only thing that decides whether a clear QUIC
+        /// bit is allowed.
+        pub fn opening(self: *Self, first: []const u8, grease_quic_bit: bool) Conn.Error!Conn.Opening {
+            return Conn.Opening.fromDatagram(first, &self.connection_ids, grease_quic_bit);
         }
 
         /// The configuration for `Conn.init`, over this storage, with every
@@ -167,6 +171,10 @@ pub fn Storage(comptime limits_given: Limits) type {
             base.peer = setup.peer;
             base.transport_parameters = try self.encode(parameters, setup.role);
             base.ack_delay_exponent = @intCast(parameters.ackDelayExponent());
+            // RFC 9287 §3: advertising the parameter is the obligation to accept
+            // a clear QUIC bit, so the machine's flag comes from the same value
+            // the bytes were encoded from. `ownParametersAgree` asserts it.
+            base.grease_quic_bit = parameters.grease_quic_bit;
             base.crypto = levels(&self.crypto_in);
             base.crypto_sent = levels(&self.crypto_sent);
             base.stream_slots = &self.slots;
@@ -297,7 +305,7 @@ test "RFC 9000 §13.3, a Conn over Storage handshakes, resends a lost packet, an
         .peer_parameters = client.transport_parameters,
     };
     var server: Conn = .init(try test_server.config(.{
-        .role = .{ .server = try test_server.opening(first) },
+        .role = .{ .server = try test_server.opening(first, false) },
         .connection_id = &server_id,
         .tls = server_stub.driver(),
         .parameters = .{ .initial_max_streams_bidi = 1 },

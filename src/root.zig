@@ -6,8 +6,8 @@
 //! own. Nothing here opens a socket, keeps a clock, or allocates: an
 //! allocator never enters the API, so a caller sees every byte it pays for.
 //!
-//! This is RFC 9000, the transport, plus the Initial half of RFC 9001. The
-//! codecs read and write plaintext and know nothing about keys; `protection`
+//! This is RFC 9000, the transport, and RFC 9001's packet protection over it.
+//! The codecs read and write plaintext and know nothing about keys; `protection`
 //! is the layer that seals a packet, masks its header, and opens the other
 //! side's, and it is in this package rather than in `baskingspot/tls` because
 //! Initial keys come from the connection ID and need no handshake. The traffic

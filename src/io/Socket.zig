@@ -56,9 +56,18 @@ const CidContext = struct {
 /// socket. Capacity is twice the maximum, so probing stays under half full.
 pub const Routes = stdx.bounded_array_hash_map.Custom(u64, *Core, CidContext, 2 * max_connections);
 
+/// The endpoint's connection lifecycle callbacks, invoked with `mutex` held.
+pub const Handler = struct {
+    context: *anyopaque,
+    accept: *const fn (context: *anyopaque, from: *const Io.net.IpAddress, data: []u8) void,
+    established: *const fn (context: *anyopaque, connection: *Core) void,
+    closed: *const fn (context: *anyopaque, connection: *Core) void,
+};
+
 /// What the receive task does with one datagram.
 pub const Routed = union(enum) {
     deliver: *Core,
+    accept,
     drop,
     stop,
 };
@@ -67,6 +76,8 @@ pub const Routed = union(enum) {
 pub const Storage = struct {
     /// The receiver's datagram, filled without the mutex held.
     datagram_in: []u8,
+    /// Two connection IDs from the first Initial, before a core is claimed.
+    opening_ids: []u8,
     /// Every packet sealed by the task that holds the mutex.
     datagram_out: []u8,
     plaintext: []u8,
@@ -85,8 +96,8 @@ io: Io,
 socket: Io.net.Socket,
 mutex: Io.Mutex = .init,
 /// The handshake finished, a peer stream arrived, credit grew, or a connection
-/// ended. This condition is per socket. It will move per connection when the
-/// table lands, so a datagram does not wake waiters on every connection.
+/// ended. Every settle wakes every waiter on the socket. This must become per
+/// connection before a busy pool is efficient.
 changed: Io.Condition = .init,
 /// The sender has something to send.
 wake: Io.Condition = .init,
@@ -95,9 +106,19 @@ group: Io.Group = .init,
 origin: Io.Timestamp,
 storage: Storage,
 events: Recovery.Events,
-/// The only connection. A connection-ID table replaces `route`'s body when the
-/// pool grows.
-connection: *Core,
+/// Every core this socket drives, active or free.
+connections: []Core,
+/// How many connections the endpoint allows, capped by `max_connections`.
+capacity: u16,
+/// Whether an unknown Initial can claim a server core. Client endpoints leave
+/// this false.
+allow_accept: bool = false,
+/// The endpoint's accept and slot-lifecycle callbacks.
+handler: ?Handler = null,
+/// Datagrams processed, including drops. `receiveFirst` waits on this.
+received: u64 = 0,
+/// Whether the task group is running.
+started: bool = false,
 /// The destination connection IDs this socket answers for, mutated only with
 /// `mutex` held.
 routes: Routes = undefined,
@@ -106,11 +127,16 @@ routes: Routes = undefined,
 id_len: u8 = 0,
 /// How many connections are in `routes`.
 live: u16 = 0,
+/// The socket failure that ended the receive task, if one occurred.
+failure: ?Core.Failure = null,
 
 pub const Options = struct {
     io: Io,
     socket: Io.net.Socket,
-    connection: *Core,
+    connections: []Core,
+    capacity: u16,
+    allow_accept: bool = false,
+    handler: ?Handler = null,
     storage: Storage,
     events: Recovery.Events,
     /// Seeds the table's hash; one per endpoint, from the platform's random.
@@ -125,7 +151,10 @@ pub fn init(self: *Socket, options: Options) void {
     self.* = .{
         .io = options.io,
         .socket = options.socket,
-        .connection = options.connection,
+        .connections = options.connections,
+        .capacity = options.capacity,
+        .allow_accept = options.allow_accept,
+        .handler = options.handler,
         .storage = options.storage,
         .events = options.events,
         .origin = Io.Timestamp.now(options.io, .awake),
@@ -136,15 +165,33 @@ pub fn init(self: *Socket, options: Options) void {
 
 /// Spawn the socket's receive and send tasks.
 pub fn start(self: *Socket) Io.ConcurrentError!void {
-    try self.group.concurrent(self.io, receiveTask, .{self});
-    self.group.concurrent(self.io, sendTask, .{self}) catch |err| {
-        self.group.cancel(self.io);
+    self.mutex.lockUncancelable(self.io);
+    if (self.started) {
+        self.mutex.unlock(self.io);
+        return;
+    }
+    self.started = true;
+    self.group.concurrent(self.io, receiveTask, .{self}) catch |err| {
+        self.started = false;
+        self.mutex.unlock(self.io);
         return err;
     };
+    self.group.concurrent(self.io, sendTask, .{self}) catch |err| {
+        self.mutex.unlock(self.io);
+        self.group.cancel(self.io);
+        self.mutex.lockUncancelable(self.io);
+        self.started = false;
+        self.mutex.unlock(self.io);
+        return err;
+    };
+    self.mutex.unlock(self.io);
 }
 
 /// Cancel both tasks and return once neither runs. Idempotent.
 pub fn stop(self: *Socket, io: Io) void {
+    self.mutex.lockUncancelable(io);
+    self.started = false;
+    self.mutex.unlock(io);
     self.group.cancel(io);
 }
 
@@ -162,17 +209,43 @@ fn receiveTask(self: *Socket) Io.Cancelable!void {
             else => |e| {
                 try self.mutex.lock(self.io);
                 defer self.mutex.unlock(self.io);
-                return self.connection.fail(e);
+                return self.failAll(e);
             },
         };
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         switch (self.route(&message.from, message.data)) {
             .deliver => |connection| connection.onDatagram(message.data),
-            .drop => continue,
+            .accept => if (self.handler) |handler| handler.accept(handler.context, &message.from, message.data),
+            .drop => {},
             .stop => return,
         }
+        self.received += 1;
+        self.changed.broadcast(self.io);
     }
+}
+
+/// Tell every live connection about a socket failure.
+fn failAll(self: *Socket, err: Core.Failure) void {
+    self.failure = err;
+    for (self.connections) |*connection| {
+        switch (connection.phase) {
+            .handshaking, .established => connection.fail(err),
+            .listening, .closed => {},
+        }
+    }
+    self.started = false;
+    self.changed.broadcast(self.io);
+}
+
+/// Queue a newly established connection with the endpoint.
+pub fn established(self: *Socket, connection: *Core) void {
+    if (self.handler) |handler| handler.established(handler.context, connection);
+}
+
+/// Let the endpoint retire a closed connection from its accept queue.
+pub fn closed(self: *Socket, connection: *Core) void {
+    if (self.handler) |handler| handler.closed(handler.context, connection);
 }
 
 /// Add a connection's source connection ID to the table, so datagrams that
@@ -209,14 +282,44 @@ pub fn unregister(self: *Socket, connection: *Core) void {
 /// keys: eight bytes after the first byte of a short header, or after the
 /// version and its length byte in a long one.
 fn route(self: *Socket, from: *const Io.net.IpAddress, data: []const u8) Routed {
-    if (self.live == 0) return .stop;
-    const id = self.destinationId(data) orelse return .drop;
-    const connection = self.routes.get(keyOf(id)) orelse return .drop;
-    if (connection.phase == .closed) return .drop;
-    // §9: a datagram from another address starts a migration this layer cannot
-    // validate, so it is dropped rather than followed.
-    if (!from.eql(&connection.peer)) return .drop;
-    return .{ .deliver = connection };
+    if (self.destinationId(data)) |id| {
+        if (self.routes.get(keyOf(id))) |connection| {
+            if (connection.phase == .closed) return .drop;
+            // §9: a datagram from another address starts a migration this layer
+            // cannot validate, so it is dropped rather than followed.
+            if (!from.eql(&connection.peer)) return .drop;
+            return .{ .deliver = connection };
+        }
+    }
+    if (isInitial(data)) {
+        const id = initialDestinationId(data) orelse return .drop;
+        for (self.connections) |*connection| {
+            switch (connection.phase) {
+                .handshaking, .established => {},
+                .listening, .closed => continue,
+            }
+            if (!std.mem.eql(u8, connection.initial_id, id)) continue;
+            if (!from.eql(&connection.peer)) continue;
+            return .{ .deliver = connection };
+        }
+        if (self.allow_accept and self.live < self.capacity) return .accept;
+    }
+    return .drop;
+}
+
+/// A long-header Initial candidate. `Opening` performs the full validation
+/// before the endpoint claims a core.
+fn isInitial(data: []const u8) bool {
+    return data.len >= Conn.min_initial_datagram and data[0] & 0xf0 == 0xc0;
+}
+
+/// A long header's destination ID at its actual width, for duplicate-Initial
+/// matching before a new core can be claimed.
+fn initialDestinationId(data: []const u8) ?[]const u8 {
+    if (data.len < 6) return null;
+    const width = data[5];
+    if (width > 20 or data.len < 6 + width) return null;
+    return data[6..][0..width];
 }
 
 /// The destination connection ID a datagram names, when it is the width this
@@ -234,16 +337,46 @@ fn destinationId(self: *Socket, data: []const u8) ?[]const u8 {
     return data[1..][0..width];
 }
 
-/// Fire the timers, send what is owed, and park until work or a timer wakes it.
+/// Fire every live connection's timers, send everything owed, and take the
+/// earliest next deadline. With no live connections, park for the first accept.
 fn sendTask(self: *Socket) Io.Cancelable!void {
     try self.mutex.lock(self.io);
     defer self.mutex.unlock(self.io);
-    while (try self.connection.turn()) |due| {
+    while (true) {
+        const due = try self.turn();
         self.wake.waitTimeout(self.io, &self.mutex, due) catch |err| switch (err) {
             error.Timeout => {},
             error.Canceled => return error.Canceled,
         };
     }
+}
+
+fn turn(self: *Socket) Io.Cancelable!Io.Timeout {
+    var next: ?Io.Timeout = null;
+    for (self.connections) |*connection| {
+        switch (connection.phase) {
+            .handshaking, .established => {},
+            .listening, .closed => continue,
+        }
+        const due = try connection.turn() orelse continue;
+        next = earliest(next, due);
+    }
+    return next orelse .none;
+}
+
+fn earliest(current: ?Io.Timeout, candidate: Io.Timeout) Io.Timeout {
+    const existing = current orelse return candidate;
+    const right = switch (candidate) {
+        .none => return existing,
+        .deadline => |deadline| deadline,
+        .duration => unreachable,
+    };
+    const left = switch (existing) {
+        .none => return candidate,
+        .deadline => |deadline| deadline,
+        .duration => unreachable,
+    };
+    return if (left.raw.nanoseconds <= right.raw.nanoseconds) existing else candidate;
 }
 
 test "a datagram's destination connection ID is read from either header form" {
@@ -273,4 +406,49 @@ test "a connection ID is keyed by its bytes, low first, zero-padded" {
     try testing.expectEqual(@as(u64, 0x0102), keyOf(&.{ 0x02, 0x01 }));
     try testing.expectEqual(@as(u64, 0x0807060504030201), keyOf(&.{ 1, 2, 3, 4, 5, 6, 7, 8 }));
     try testing.expectEqual(@as(u64, 0), keyOf(&.{}));
+}
+
+test "a client refuses an unknown Initial, and a duplicate reaches its first core" {
+    const testing = std.testing;
+    const from: Io.net.IpAddress = .{ .ip4 = .loopback(12345) };
+    var data: [Conn.min_initial_datagram]u8 = @splat(0);
+    data[0] = 0xc3;
+    data[1] = 1;
+    data[5] = 8;
+    for (data[6..14], 0..) |*byte, index| byte.* = @intCast(index + 1);
+
+    var socket: Socket = undefined;
+    socket.id_len = 8;
+    socket.connections = &.{};
+    socket.capacity = 4;
+    socket.allow_accept = false;
+    socket.live = 0;
+    socket.routes = Routes.initContext(.{ .seed = 0 });
+    switch (socket.route(&from, &data)) {
+        .drop => {},
+        else => return error.TestUnexpectedResult,
+    }
+
+    socket.allow_accept = true;
+    switch (socket.route(&from, &data)) {
+        .accept => {},
+        else => return error.TestUnexpectedResult,
+    }
+
+    var core: Core = undefined;
+    core.phase = .handshaking;
+    core.peer = from;
+    core.initial_id = data[6..14];
+    var cores: [1]Core = .{core};
+    socket.connections = &cores;
+    socket.live = 1;
+    switch (socket.route(&from, &data)) {
+        .deliver => |connection| try testing.expect(connection == &cores[0]),
+        else => return error.TestUnexpectedResult,
+    }
+    cores[0].phase = .established;
+    switch (socket.route(&from, &data)) {
+        .deliver => |connection| try testing.expect(connection == &cores[0]),
+        else => return error.TestUnexpectedResult,
+    }
 }

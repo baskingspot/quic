@@ -110,6 +110,9 @@ pub const Id = enum(u64) {
     retry_source_connection_id = 0x10,
     /// §3 of RFC 9221. Not server-only: either endpoint may advertise it.
     max_datagram_frame_size = 0x20,
+    /// RFC 9287 §3. Ignored by §18.2's rule for unknown ids only if this build
+    /// did not know it; now that it does, a non-empty value is an error.
+    grease_quic_bit = 0x2ab2,
     _,
 
     /// §18.2: a client must not send these, and a server that receives one
@@ -147,6 +150,10 @@ initial_source_connection_id: ?[]const u8 = null,
 retry_source_connection_id: ?[]const u8 = null,
 /// §3 of RFC 9221. Null means absent; zero means present without support.
 max_datagram_frame_size: ?u64 = null,
+/// RFC 9287 §3: sent empty, and its presence is the whole signal. Both roles
+/// may send it. Advertising it obliges this endpoint to accept packets whose
+/// QUIC bit is clear, which is `Conn.grease_quic_bit`.
+grease_quic_bit: bool = false,
 
 pub fn maxUdpPayloadSize(self: *const TransportParameters) u64 {
     return self.max_udp_payload_size orelse default_max_udp_payload_size;
@@ -251,6 +258,13 @@ fn apply(id: Id, value: []const u8, role: Role, out: *TransportParameters) Error
             out.retry_source_connection_id = try readOpaque(value);
         },
         .max_datagram_frame_size => out.max_datagram_frame_size = try readInt(value),
+        // RFC 9287 §3: "an endpoint that understands this transport parameter
+        // MUST treat receipt of a non-empty value of the transport parameter as
+        // a connection error of type TRANSPORT_PARAMETER_ERROR".
+        .grease_quic_bit => {
+            if (value.len != 0) return error.InvalidValue;
+            out.grease_quic_bit = true;
+        },
         // §18.2: a parameter this version does not define is ignored.
         else => {},
     }
@@ -319,6 +333,9 @@ pub fn encode(writer: *Writer, parameters: TransportParameters, role: Role) Erro
     }
     if (parameters.max_datagram_frame_size) |value| {
         try writeInt(writer, .max_datagram_frame_size, value);
+    }
+    if (parameters.grease_quic_bit) {
+        try writeParam(writer, .grease_quic_bit, &.{});
     }
 }
 
@@ -499,6 +516,7 @@ test "RFC 9000 §18.2, the whole list round trips" {
         .active_connection_id_limit = 4,
         .initial_source_connection_id = &.{ 9, 10 },
         .retry_source_connection_id = &.{ 11, 12, 13 },
+        .grease_quic_bit = true,
     };
 
     var buf: [512]u8 = undefined;
@@ -528,6 +546,25 @@ test "RFC 9000 §18.2, the whole list round trips" {
     try expectEqual(@as(?u64, 4), decoded.active_connection_id_limit);
     try testing.expectEqualSlices(u8, &.{ 9, 10 }, decoded.initial_source_connection_id.?);
     try testing.expectEqualSlices(u8, &.{ 11, 12, 13 }, decoded.retry_source_connection_id.?);
+    try expect(decoded.grease_quic_bit);
+}
+
+test "RFC 9287 §3, grease_quic_bit is empty and a value is refused" {
+    // The parameter's presence is the signal, so the encoding is a zero-length
+    // value and nothing else is legal.
+    const source: TransportParameters = .{ .grease_quic_bit = true };
+    var buf: [64]u8 = undefined;
+    var writer: Writer = .init(&buf);
+    try encode(&writer, source, .client);
+    try testing.expectEqualSlices(u8, &.{ 0x6a, 0xb2, 0x00 }, writer.written());
+
+    var decoded: TransportParameters = .{};
+    try decode(writer.written(), .server, &decoded);
+    try expect(decoded.grease_quic_bit);
+
+    // 0x2ab2 is a two-byte varint, then a one-byte length of 1 and its value.
+    const with_value = [_]u8{ 0x6a, 0xb2, 0x01, 0x00 };
+    try testing.expectError(error.InvalidValue, decode(&with_value, .server, &decoded));
 }
 
 test "RFC 9000 §18.2, preferred_address round trips" {
