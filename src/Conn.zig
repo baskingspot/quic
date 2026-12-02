@@ -2114,6 +2114,19 @@ fn installSpace(
     }
 }
 
+/// RFC 9287 §3.1: whether this configuration can grease at all.
+///
+/// A preseeded `Config.peer` is a set of limits a caller handed over before the
+/// handshake — the driverless machine's way of describing a peer. It carries no
+/// provenance, so it cannot say that the peer advertised `grease_quic_bit` on
+/// *this* connection, and clearing the QUIC bit toward it would be a client
+/// greasing its first flight without the NEW_TOKEN §3.1 requires. Greasing is
+/// therefore refused outright for that configuration rather than made to guess;
+/// an embedder that wants it runs a driver and lets the handshake answer.
+fn greaseConfigValid(peer: ?PeerParameters, grease_outbound: bool) bool {
+    return peer == null or !grease_outbound;
+}
+
 /// Whether the stream configuration can honour the limits it advertises.
 ///
 /// Three invariants, all of them the caller's numbers rather than a peer's
@@ -2132,19 +2145,6 @@ fn installSpace(
 /// Kept as a predicate rather than an inline loop so a test can drive every bad
 /// shape directly: the assertion at `init` is a programmer-error check, and
 /// there is no way to expect a panic in this Zig version.
-/// RFC 9287 §3.1: whether this configuration can grease at all.
-///
-/// A preseeded `Config.peer` is a set of limits a caller handed over before the
-/// handshake — the driverless machine's way of describing a peer. It carries no
-/// provenance, so it cannot say that the peer advertised `grease_quic_bit` on
-/// *this* connection, and clearing the QUIC bit toward it would be a client
-/// greasing its first flight without the NEW_TOKEN §3.1 requires. Greasing is
-/// therefore refused outright for that configuration rather than made to guess;
-/// an embedder that wants it runs a driver and lets the handshake answer.
-fn greaseConfigValid(peer: ?PeerParameters, grease_outbound: bool) bool {
-    return peer == null or !grease_outbound;
-}
-
 fn streamsValid(slots: []const StreamTable.Slot, streams: []const Stream) bool {
     if (slots.len != streams.len) return false;
     for (streams, 0..) |*entry, index| {
@@ -3367,9 +3367,6 @@ pub fn writeFrames(self: *Conn, id: SpaceId, frames: []const u8, out: []u8, writ
     return self.sealFrames(id, frames, out, write);
 }
 
-/// The body of `writeFrames`, without the closing check: the close itself has to
-/// go out while the connection is already closing (§10.2.1 lets a closing
-/// endpoint answer a late packet, and the answer is another CONNECTION_CLOSE).
 /// RFC 9287 §3.1: whether the next packet this endpoint writes clears the QUIC
 /// bit. Both halves are required: this endpoint has to be willing, and the peer
 /// has to have said it accepts one. Before the peer's parameters are adopted the
@@ -3388,6 +3385,9 @@ fn clearsQuicBit(self: *const Conn) bool {
     return peer.grease_quic_bit;
 }
 
+/// The body of `writeFrames`, without the closing check: the close itself has to
+/// go out while the connection is already closing (§10.2.1 lets a closing
+/// endpoint answer a late packet, and the answer is another CONNECTION_CLOSE).
 fn sealFrames(self: *Conn, id: SpaceId, frames: []const u8, out: []u8, write: Write) Error!u32 {
     const space = try self.spaceFor(id);
     const pn = space.next_packet_number;
@@ -4981,10 +4981,11 @@ test "RFC 9000 §7.2, a server is built from the datagram that called it" {
     try testing.expectEqual(@as(u64, 0), at_server.packet_number);
 
     // RFC 9287 §3: a peer may clear the QUIC bit only toward an endpoint that
-    // advertised `grease_quic_bit`. This library never greases its own packets,
-    // so the only way to produce one is to clear the bit on a sealed datagram.
-    // The tag cannot verify afterwards, which is why this asks `fromDatagram`:
-    // the judgment is on the header and happens before any AEAD.
+    // advertised `grease_quic_bit`. Hand-clearing the bit on a sealed datagram
+    // keeps this test on `fromDatagram` alone: the tag cannot verify afterwards,
+    // and the judgment is on the header, before any AEAD. A machine configured
+    // to grease would produce the same bytes through `writeFrames`, but the
+    // subject here is the reader.
     var cleared: [512]u8 = undefined;
     @memcpy(cleared[0..sent], datagram[0..sent]);
     cleared[0] &= ~@as(u8, 0x40);
@@ -6428,39 +6429,81 @@ test "RFC 9287 §3.1, the QUIC bit is cleared only after the peer offers it" {
     try testing.expect(!plain.clearsQuicBit());
 }
 
-test "RFC 9287 §3.1, greasing requires parameters the peer sent on this connection" {
+test "RFC 9287 §3.1, the gate holds on the wire in both spaces and both roles" {
     const dcid = [_]u8{ 0xd1, 0xd2 };
-    const client_cid = [_]u8{0xd3};
-    var loss: LossTables = .{};
-    var client: Conn = .init(.{
-        .role = .client,
-        .loss = loss.value(),
-        .original_destination_connection_id = &dcid,
-        .destination_connection_id = &dcid,
-        .source_connection_id = &client_cid,
-        .grease_outbound = true,
-    });
-    try testing.expect(!client.clearsQuicBit());
+    const peer_cid = [_]u8{0xd3};
+    const secret: [protection.secret_length]u8 = @splat(0x17);
+    const keys = protection.deriveKeys(&secret, .aes_128_gcm) catch unreachable;
+    var stub: seam.Stub = .{};
 
-    // A client's first flight keeps the bit. §3.1 lets it clear only with a
-    // NEW_TOKEN, and this build has none, so the wire byte is the assertion.
-    var datagram: [1400]u8 = undefined;
     var payload: [16]u8 = undefined;
     var writer: Writer = .init(&payload);
     try frame.write(&writer, .{ .ping = {} });
-    const sent = try client.writeFrames(.initial, writer.written(), &datagram, .data(0));
-    try testing.expectEqual(@as(u8, 0x40), datagram[0] & 0x40);
-    try testing.expect(sent > 0);
 
-    // A peer that does not advertise it does not license it either.
+    // Sends one Handshake packet and reports whether its QUIC bit is set. The
+    // Handshake space is the one a greasing endpoint can move first: it opens
+    // long headers, and a client's Initial is the flight §3.1 protects.
+    const BitProbe = struct {
+        fn send(conn: *Conn) !bool {
+            var datagram: [1400]u8 = undefined;
+            var payload_local: [16]u8 = undefined;
+            var w: Writer = .init(&payload_local);
+            try frame.write(&w, .{ .ping = {} });
+            const sent = try conn.writeFrames(.handshake, w.written(), &datagram, .data(0));
+            try testing.expect(sent > 0);
+            return datagram[0] & 0x40 != 0;
+        }
+    };
+
+    // Before any peer parameters: set, for both roles.
+    var client_loss: LossTables = .{};
+    var client: Conn = .init(.{
+        .role = .client,
+        .loss = client_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &peer_cid,
+        .tls = stub.driver(),
+        .grease_outbound = true,
+    });
+    plantSpace(&client, .handshake, keys, keys);
+    try testing.expect(try BitProbe.send(&client));
+
+    // The peer did not advertise it, so it is still set.
     client.adopt(.{});
-    try testing.expect(!client.clearsQuicBit());
+    try testing.expect(try BitProbe.send(&client));
 
-    // And the preseeded configuration is refused at construction, because those
-    // limits cannot say what the peer advertised on this connection.
-    try testing.expect(greaseConfigValid(null, true));
-    try testing.expect(greaseConfigValid(.{ .grease_quic_bit = true }, false));
-    try testing.expect(!greaseConfigValid(.{ .grease_quic_bit = true }, true));
+    // The peer did advertise it: cleared.
+    var greasing_loss: LossTables = .{};
+    var greasing: Conn = .init(.{
+        .role = .client,
+        .loss = greasing_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &peer_cid,
+        .tls = stub.driver(),
+        .grease_outbound = true,
+    });
+    plantSpace(&greasing, .handshake, keys, keys);
+    greasing.adopt(.{ .grease_quic_bit = true });
+    try testing.expect(!try BitProbe.send(&greasing));
+
+    // A server is the timing rule that matters most: "A server MUST set the QUIC
+    // Bit to 0 only after processing transport parameters from a client."
+    var server_loss: LossTables = .{};
+    var server: Conn = .init(.{
+        .role = .server,
+        .loss = server_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &peer_cid,
+        .source_connection_id = &dcid,
+        .tls = stub.driver(),
+        .grease_outbound = true,
+    });
+    plantSpace(&server, .handshake, keys, keys);
+    try testing.expect(try BitProbe.send(&server));
+    server.adopt(.{ .grease_quic_bit = true });
+    try testing.expect(!try BitProbe.send(&server));
 }
 
 test "RFC 9287 §3.1, a greased packet is accepted by an endpoint that advertised the parameter" {

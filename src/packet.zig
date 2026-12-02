@@ -808,7 +808,14 @@ test "RFC 9287 §3.1, both header writers can clear the QUIC bit" {
     try expectEqual(@as(u8, 0), invariant.first & 0x40);
     try expectEqual(Version.v1, invariant.version);
 
-    // And the default still sets it, so nothing but an explicit request moves it.
+    // And the default still sets it, so nothing but an explicit request moves it,
+    // on both writers.
+    writer = .init(&buf);
+    _ = try writeShort(&writer, .{
+        .destination_connection_id = &.{ 7, 7 },
+    });
+    try expectEqual(@as(u8, 0x40), writer.written()[0] & 0x40);
+
     writer = .init(&buf);
     _ = try writeLong(&writer, .{
         .kind = .handshake,
