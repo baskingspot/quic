@@ -894,6 +894,8 @@ app: ?Space = null,
 /// implements TLS.
 tls: ?seam.Driver,
 /// Encoded transport parameters for the driver, set before its first message.
+/// They are also the record of what this endpoint advertised, which the
+/// RFC 9221 DATAGRAM rule reads back out of them.
 transport_parameters: []const u8,
 /// Whether the driver has them. Two states, and the transition happens once:
 /// they are handed over before the driver may produce a message (§8.2).
@@ -1336,7 +1338,11 @@ fn finish(
     var stream_count: usize = 0;
     var ack_eliciting = false;
     while (!cursor.atEnd()) {
+        const start = cursor.pos;
         const parsed_frame = try frame.read(&cursor);
+        // §3 of RFC 9221 measures a DATAGRAM frame by its whole encoding, so
+        // the wire size comes from the walk that just read it.
+        const frame_size = cursor.pos - start;
         switch (parsed_frame) {
             .padding, .ack, .connection_close => {},
             else => ack_eliciting = true,
@@ -1354,6 +1360,7 @@ fn finish(
             .streams_blocked => |blocked| try self.onStreamsBlocked(raw.id, blocked),
             .retire_connection_id => |sequence| try self.onRetireConnectionId(raw.id, sequence),
             .new_token => try self.onNewToken(raw.id),
+            .datagram => try self.onDatagram(raw.id, frame_size),
             else => {},
         }
         switch (parsed_frame) {
@@ -1834,6 +1841,25 @@ fn ownParametersAgree(self: *const Conn) bool {
     if ((decoded.initial_max_streams_uni orelse 0) != self.streams_advertised.uni) return false;
     const source = decoded.initial_source_connection_id orelse return false;
     return mem.eql(u8, source, self.source_connection_id);
+}
+
+/// §3 of RFC 9221: the `max_datagram_frame_size` this endpoint sent, read back
+/// out of the parameter bytes it handed the driver.
+///
+/// The bytes are the record of what went on the wire, so they are what the
+/// receive rule is checked against, and they are decoded the way the peer reads
+/// them. Re-reading them per arriving DATAGRAM keeps one copy of what was
+/// advertised; the walk is bounded and allocates nothing. Bytes that do not
+/// decode advertise nothing: a peer would have refused them as
+/// TRANSPORT_PARAMETER_ERROR, so there is no connection to police.
+fn maxDatagramFrameSize(self: *const Conn) u64 {
+    const reader: TransportParameters.Role = switch (self.role) {
+        .client => .server,
+        .server => .client,
+    };
+    var decoded: TransportParameters = .{};
+    TransportParameters.decode(self.transport_parameters, reader, &decoded) catch return 0;
+    return decoded.maxDatagramFrameSize();
 }
 
 /// Drain one handshake message into a packet.
@@ -2565,6 +2591,22 @@ fn onNewToken(self: *Conn, space: SpaceId) Error!void {
     // §12.4: NEW_TOKEN is a 1-RTT frame, so a client receiving one anywhere
     // else has the wrong space rather than an expected frame.
     if (space != .app) return error.WrongFrameSpace;
+}
+
+/// §3 of RFC 9221: a DATAGRAM frame is welcome only when this endpoint said it
+/// would receive one, and only up to the size it named.
+///
+/// The parameter's default is zero, so "never sent it" and "sent a zero" are
+/// one rule: every DATAGRAM frame is at least its type byte, so a limit of zero
+/// refuses all of them. The limit counts the whole frame — type byte, Length
+/// field, and payload — which is why `size` is the bytes the walk consumed and
+/// not `data.len`.
+fn onDatagram(self: *const Conn, space: SpaceId, size: u32) Error!void {
+    // §5: DATAGRAM frames carry application data and MUST be protected with
+    // 0-RTT or 1-RTT keys. This build has no 0-RTT space, so 1-RTT is the only
+    // space they belong to.
+    if (space != .app) return error.WrongFrameSpace;
+    if (size > self.maxDatagramFrameSize()) return error.ProtocolViolation;
 }
 
 /// §19.11: the largest MAX_STREAMS count that can describe a stream id. The
@@ -6036,6 +6078,185 @@ test "RFC 9000 §19.20, only a server sends HANDSHAKE_DONE" {
     const wrong_space = try server.writeFrames(.initial, writer.written(), &datagram, .data(0));
     try testing.expectError(error.WrongFrameSpace, client.feed(
         datagram[0..wrong_space],
+        &plaintext,
+        &frames,
+        &stream_events,
+        &report,
+        0,
+    ));
+}
+
+test "RFC 9221 §3, a DATAGRAM the parameter never allowed is PROTOCOL_VIOLATION" {
+    const dcid = [_]u8{ 0xb2, 0xb3 };
+    const client_cid = [_]u8{0xb4};
+    var client_loss: LossTables = .{};
+    var client: Conn = .init(.{
+        .role = .client,
+        .loss = client_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &client_cid,
+    });
+    // The receiver advertises only its identity, so it never sent 0x20.
+    var server_loss: LossTables = .{};
+    var server: Conn = .init(.{
+        .role = .server,
+        .loss = server_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &client_cid,
+        .source_connection_id = &dcid,
+        .transport_parameters = identityParameters(.server, &dcid, &dcid),
+    });
+    installApp(&client, &server, @splat(0xb5), @splat(0xb6));
+
+    var acked: [16]Recovery.SentPacket = undefined;
+    var lost: [16]Recovery.SentPacket = undefined;
+    var report: Recovery.Events = .init(&acked, &lost);
+    var stream_events: [16]StreamEvent = undefined;
+    var datagram: [512]u8 = undefined;
+    var plaintext: [1400]u8 = undefined;
+    var frames: [8]frame.Frame = undefined;
+    var payload: [16]u8 = undefined;
+    var writer: Writer = .init(&payload);
+    try frame.write(&writer, .{ .datagram = .{ .data = "hi", .length_present = false } });
+
+    // §3: "An endpoint that receives a DATAGRAM frame when it has not
+    // indicated support via the transport parameter MUST terminate the
+    // connection with an error of type PROTOCOL_VIOLATION."
+    const sent = try client.writeFrames(.app, writer.written(), &datagram, .data(0));
+    try testing.expectError(error.ProtocolViolation, server.feed(
+        datagram[0..sent],
+        &plaintext,
+        &frames,
+        &stream_events,
+        &report,
+        0,
+    ));
+}
+
+test "RFC 9221 §3, a DATAGRAM larger than the value sent is PROTOCOL_VIOLATION" {
+    const dcid = [_]u8{ 0xb7, 0xb8 };
+    const client_cid = [_]u8{0xb9};
+    var client_loss: LossTables = .{};
+    var client: Conn = .init(.{
+        .role = .client,
+        .loss = client_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &client_cid,
+    });
+    // The server will accept a ten-byte DATAGRAM frame, counted whole.
+    var params_buffer: [64]u8 = undefined;
+    var server_loss: LossTables = .{};
+    var server: Conn = .init(.{
+        .role = .server,
+        .loss = server_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &client_cid,
+        .source_connection_id = &dcid,
+        .transport_parameters = encodeParameters(&params_buffer, .server, .{
+            .initial_source_connection_id = &dcid,
+            .max_datagram_frame_size = 10,
+        }),
+    });
+    installApp(&client, &server, @splat(0xba), @splat(0xbb));
+
+    var acked: [16]Recovery.SentPacket = undefined;
+    var lost: [16]Recovery.SentPacket = undefined;
+    var report: Recovery.Events = .init(&acked, &lost);
+    var stream_events: [16]StreamEvent = undefined;
+    var datagram: [512]u8 = undefined;
+    var plaintext: [1400]u8 = undefined;
+    var frames: [8]frame.Frame = undefined;
+    var payload: [32]u8 = undefined;
+
+    // §3: the limit includes the frame type and the Length field, so type 0x30
+    // plus a one-byte Length plus eight bytes of data is exactly ten and is
+    // delivered to the caller like any other frame with no home in the machine.
+    var writer: Writer = .init(&payload);
+    try frame.write(&writer, .{ .datagram = .{ .data = "12345678", .length_present = true } });
+    try testing.expectEqual(@as(usize, 10), writer.written().len);
+    var sent = try client.writeFrames(.app, writer.written(), &datagram, .data(0));
+    const opened = try server.feed(
+        datagram[0..sent],
+        &plaintext,
+        &frames,
+        &stream_events,
+        &report,
+        0,
+    );
+    try testing.expectEqual(@as(usize, 1), opened.frames.len);
+    try testing.expect(std.meta.activeTag(opened.frames[0]) == .datagram);
+    try testing.expectEqualStrings("12345678", opened.frames[0].datagram.data);
+
+    // One more byte of data is eleven bytes of frame, and the same size rule
+    // refuses it: this endpoint said ten.
+    var over: Writer = .init(&payload);
+    try frame.write(&over, .{ .datagram = .{ .data = "123456789", .length_present = true } });
+    sent = try client.writeFrames(.app, over.written(), &datagram, .data(0));
+    try testing.expectError(error.ProtocolViolation, server.feed(
+        datagram[0..sent],
+        &plaintext,
+        &frames,
+        &stream_events,
+        &report,
+        0,
+    ));
+
+    // The 0x31 form counts its type byte too: ten bytes of data are eleven
+    // bytes of frame, so the advertised ten refuses it as well.
+    var no_length: Writer = .init(&payload);
+    try frame.write(&no_length, .{ .datagram = .{ .data = "0123456789", .length_present = false } });
+    try testing.expectEqual(@as(usize, 11), no_length.written().len);
+    sent = try client.writeFrames(.app, no_length.written(), &datagram, .data(0));
+    try testing.expectError(error.ProtocolViolation, server.feed(
+        datagram[0..sent],
+        &plaintext,
+        &frames,
+        &stream_events,
+        &report,
+        0,
+    ));
+}
+
+test "RFC 9221 §5, a DATAGRAM belongs to the application space" {
+    const dcid = [_]u8{ 0xbc, 0xbd };
+    const client_cid = [_]u8{0xbe};
+    var client_loss: LossTables = .{};
+    var client: Conn = .init(.{
+        .role = .client,
+        .loss = client_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &client_cid,
+    });
+    var server_loss: LossTables = .{};
+    var server: Conn = .init(.{
+        .role = .server,
+        .loss = server_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &client_cid,
+        .source_connection_id = &dcid,
+    });
+
+    var acked: [16]Recovery.SentPacket = undefined;
+    var lost: [16]Recovery.SentPacket = undefined;
+    var report: Recovery.Events = .init(&acked, &lost);
+    var stream_events: [16]StreamEvent = undefined;
+    var datagram: [512]u8 = undefined;
+    var plaintext: [1400]u8 = undefined;
+    var frames: [8]frame.Frame = undefined;
+    var payload: [16]u8 = undefined;
+    var writer: Writer = .init(&payload);
+    try frame.write(&writer, .{ .datagram = .{ .data = "hi", .length_present = true } });
+
+    // §5: DATAGRAM frames "MUST be protected with either 0-RTT or 1-RTT keys",
+    // and the space check comes before the parameter check: this server never
+    // advertised one, yet an Initial-space frame is the wrong space, not a
+    // size violation.
+    const sent = try client.writeFrames(.initial, writer.written(), &datagram, .data(0));
+    try testing.expectError(error.WrongFrameSpace, server.feed(
+        datagram[0..sent],
         &plaintext,
         &frames,
         &stream_events,
