@@ -7,6 +7,10 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- `grease_quic_bit` (RFC 9287 §3) is encoded and decoded as transport
+  parameter `0x2ab2`. It is sent empty, a non-empty value is
+  `TRANSPORT_PARAMETER_ERROR`, and advertising it makes the machine accept
+  packets whose QUIC bit is clear.
 - `quic-io` routes each datagram by its destination connection ID, through
   `stdx.bounded_array_hash_map` keyed with a seeded rapidhash. `Socket.register`
   and `Socket.unregister` keep the table in step with live connections, and
@@ -378,6 +382,12 @@ All notable changes to quic are recorded here. The format follows
 
 ### Changed
 
+- The fixed bit (0x40) is no longer checked by `packet.parse`,
+  `parseInvariant`, `parseLong`, or `parseShort`. Whether a peer may clear it
+  depends on whether this endpoint advertised `grease_quic_bit` (RFC 9287 §3),
+  which is connection state, so the refusal moved to `Conn` and is now
+  `Conn.Error.FixedBitZero`. It is unchanged for a connection that did not
+  advertise the parameter.
 - `-Dcrypto` is forwarded to `baskingspot/tls` only when set. Unset follows
   tls's own default, so quic and a consumer that also depends on tls resolve
   one shared tls package. Setting `auto`, `native`, `openssl`, `aws-lc`, or
