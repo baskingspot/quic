@@ -541,7 +541,7 @@ fn expectExchange(connection: quic_io.Connection, io: Io) !void {
     const stream = try sendRequest(connection, io);
     var response: [64]u8 = undefined;
     try testing.expectEqualStrings(body, try readAll(stream, io, &response));
-    try testing.expect(test_server.core.peer.eql(&test_client.core.socket.address));
+    try testing.expect(test_server.core.peer.eql(&test_client.core.socket.socket.address));
     stream.close(io);
     connection.close(io);
 }
@@ -878,10 +878,10 @@ test "a local send shutdown wakes a writer blocked by flow control" {
     // The first ring is acknowledged and reused. The second fills the peer's
     // stream window, so the next write waits with no response reader.
     for (0..1000) |_| {
-        loss_client.core.mutex.lockUncancelable(io);
+        loss_client.core.socket.mutex.lockUncancelable(io);
         const entry = loss_client.core.held(stream.index, stream.generation) catch unreachable;
         const written = entry.send.written;
-        loss_client.core.mutex.unlock(io);
+        loss_client.core.socket.mutex.unlock(io);
         if (written >= 2 * LossSizing.limits.stream_ring) break;
         try io.sleep(.fromMilliseconds(1), .awake);
     }
@@ -907,8 +907,8 @@ test "a local send shutdown wakes a writer blocked by flow control" {
 
 /// The streams `endpoint`'s machine holds open, read under its mutex.
 fn openStreams(endpoint: *Endpoint, io: Io) usize {
-    endpoint.core.mutex.lockUncancelable(io);
-    defer endpoint.core.mutex.unlock(io);
+    endpoint.core.socket.mutex.lockUncancelable(io);
+    defer endpoint.core.socket.mutex.unlock(io);
     var count: usize = 0;
     for (endpoint.core.storage.streams) |*entry| count += @intFromBool(entry.isOpen());
     return count;
@@ -916,8 +916,8 @@ fn openStreams(endpoint: *Endpoint, io: Io) usize {
 
 /// How many slots `endpoint`'s pool has taken from its allocator.
 fn poolCapacity(endpoint: *Endpoint, io: Io) u32 {
-    endpoint.core.mutex.lockUncancelable(io);
-    defer endpoint.core.mutex.unlock(io);
+    endpoint.core.socket.mutex.lockUncancelable(io);
+    defer endpoint.core.socket.mutex.unlock(io);
     return endpoint.pool_capacity;
 }
 

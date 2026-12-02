@@ -3,10 +3,10 @@
 //! and close. docs/slop/api-sketch.md is the contract.
 //!
 //! `Io` owns concurrency, so nothing here is a loop, a pump, or a flush. A
-//! connection runs two tasks of its own (see `io/Core.zig` for why two, and why
+//! socket runs two tasks (see `io/Socket.zig` for why two, and why
 //! `Io.concurrent` rather than `Io.async`): one receives datagrams and feeds the
-//! machine, the other sends what is owed and fires the loss, probe, and idle
-//! timers. A `Stream` call takes the connection's mutex, does its part, and
+//! connection, the other sends what is owed and fires the loss, probe, and idle
+//! timers. A `Stream` call takes the socket's mutex, does its part, and
 //! either returns or parks on its stream's `Io.Condition`, cancelable like any
 //! other `Io` wait.
 //!
@@ -56,6 +56,7 @@ const frame = quic.frame;
 pub const Direction = quic.stream_id.Direction;
 
 const Core = @import("io/Core.zig");
+const Socket = @import("io/Socket.zig");
 /// Why a connection ended, which every operation on it returns from then on:
 /// `error.ConnectionClosed` and `error.IdleTimeout`, the socket's errors, and
 /// the machine's transport errors by name (`error.HandshakeFailed`,
@@ -318,7 +319,7 @@ pub fn Sizing(comptime limits_given: SizingLimits) type {
             return .{ .initial = &self.crypto_sent[0], .handshake = &self.crypto_sent[1] };
         }
 
-        fn coreStorage(self: *Self) Core.Storage {
+        fn socketStorage(self: *Self) Socket.Storage {
             return .{
                 .datagram_in = &self.datagram_in,
                 .datagram_out = &self.datagram_out,
@@ -329,6 +330,18 @@ pub fn Sizing(comptime limits_given: SizingLimits) type {
                 .control = &self.control,
                 .offers = &self.offers,
                 .written = &self.written,
+            };
+        }
+
+        fn coreStorage(self: *Self) Core.Storage {
+            return .{
+                .crypto = self.cryptoReceived(),
+                .crypto_sent = self.cryptoSent(),
+                .connection_ids = &self.connection_ids,
+                .adopted_id = &self.adopted_id,
+                .original_id = &self.original_id,
+                .own_id = &self.own_id,
+                .parameter_bytes = &self.parameter_bytes,
                 .records = &self.records,
             };
         }
@@ -362,6 +375,7 @@ pub fn Endpoint(comptime S: type) type {
         const Self = @This();
 
         sizing: S,
+        socket: Socket,
         core: Core,
         driver: quic.handshake.Driver,
         parameters: TransportParameters,
@@ -378,7 +392,6 @@ pub fn Endpoint(comptime S: type) type {
         pool: S.Pool,
         /// How many slots the pool has taken from the allocator, live or free.
         pool_capacity: u32,
-        table: []StreamTable.Slot,
 
         pub const Listen = struct {
             io: Io,
@@ -519,16 +532,15 @@ pub fn Endpoint(comptime S: type) type {
         /// under the Initial keys begins the connection (§8.1); any other
         /// returns with the endpoint untouched: `phase` is still `listening`,
         /// `core.peer` is not set, and nothing was handed to the machine or the
-        /// driver. `sizing.connection_ids` and the datagram buffers are scratch
+        /// driver. `core.storage.connection_ids` and the datagram buffers are scratch
         /// until `begin`, so a refused datagram leaves them written and
         /// meaningless.
         fn receiveFirst(self: *Self, io: Io) AcceptError!void {
             assert(self.core.phase == .listening);
-            const sizing = &self.sizing;
-            const message = try self.core.socket.receive(io, &sizing.datagram_in);
+            const message = try self.socket.socket.receive(io, self.socket.storage.datagram_in);
             if (message.data.len < Conn.min_initial_datagram) return;
-            const opening = Conn.Opening.fromDatagram(message.data, &sizing.connection_ids) catch return;
-            opening.authenticate(message.data, &sizing.scratch, &sizing.plaintext) catch return;
+            const opening = Conn.Opening.fromDatagram(message.data, self.core.storage.connection_ids) catch return;
+            opening.authenticate(message.data, self.socket.storage.scratch, self.socket.storage.plaintext) catch return;
             try self.begin(io, opening, message.data, message.from);
         }
 
@@ -546,13 +558,14 @@ pub fn Endpoint(comptime S: type) type {
             } });
             try self.allocateStreams();
             const sizing = &self.sizing;
-            io.random(&sizing.original_id);
-            io.random(&sizing.own_id);
+            const storage = &self.core.storage;
+            io.random(storage.original_id);
+            io.random(storage.own_id);
 
             var parameters = self.parameters;
-            parameters.initial_source_connection_id = &sizing.own_id;
-            var config_conn = self.machine(Conn.clientConfig(&sizing.original_id, &sizing.own_id, sizing.loss()));
-            config_conn.connection_id_storage = &sizing.adopted_id;
+            parameters.initial_source_connection_id = storage.own_id;
+            var config_conn = self.machine(Conn.clientConfig(storage.original_id, storage.own_id, sizing.loss()));
+            config_conn.connection_id_storage = storage.adopted_id;
             config_conn.transport_parameters = try self.encode(parameters, .client);
 
             try self.core.begin(config_conn, null);
@@ -567,11 +580,11 @@ pub fn Endpoint(comptime S: type) type {
         pub fn deinit(self: *Self, io: Io) void {
             self.core.stop(io);
             self.sizing.tls.deinit();
-            self.core.socket.close(io);
+            self.socket.close(io);
             self.pool.deinit(self.allocator);
             self.allocator.free(self.core.storage.slots);
             self.allocator.free(self.core.storage.streams);
-            self.allocator.free(self.table);
+            self.allocator.free(self.core.storage.stream_slots);
             self.allocator.free(self.flight.server_hello);
             self.allocator.free(self.flight.peer_handshake);
             self.allocator.free(self.flight.peer_initial);
@@ -602,13 +615,17 @@ pub fn Endpoint(comptime S: type) type {
             self.chain = &.{};
             self.pool = .empty;
             self.pool_capacity = 0;
-            self.table = &.{};
-            self.core.init(.{
+            self.socket.init(.{
                 .io = io,
                 .socket = socket,
+                .connection = &self.core,
+                .storage = self.sizing.socketStorage(),
+                .events = .init(&self.sizing.acked, &self.sizing.lost),
+            });
+            self.core.init(.{
+                .socket = &self.socket,
                 .peer = peer,
                 .storage = self.sizing.coreStorage(),
-                .events = .init(&self.sizing.acked, &self.sizing.lost),
                 .loss = self.sizing.loss(),
                 .idle_timeout_ms = self.parameters.max_idle_timeout orelse 0,
                 .pool = .{ .context = self, .create = createSlot, .destroy = destroySlot },
@@ -656,7 +673,7 @@ pub fn Endpoint(comptime S: type) type {
         /// before the first datagram can open it (§4.6).
         fn allocateStreams(self: *Self) Allocator.Error!void {
             const count = S.limits.streams;
-            self.table = try self.allocator.alloc(StreamTable.Slot, count);
+            self.core.storage.stream_slots = try self.allocator.alloc(StreamTable.Slot, count);
             const streams = try self.allocator.alloc(Conn.Stream, count);
             const slots = self.allocator.alloc(Core.Slot, count) catch |err| {
                 self.allocator.free(streams);
@@ -713,11 +730,12 @@ pub fn Endpoint(comptime S: type) type {
             from: IpAddress,
         ) AcceptError!void {
             const sizing = &self.sizing;
-            io.random(&sizing.own_id);
+            const storage = &self.core.storage;
+            io.random(storage.own_id);
             var parameters = self.parameters;
             parameters.original_destination_connection_id = opening.destination_connection_id;
-            parameters.initial_source_connection_id = &sizing.own_id;
-            var config = self.machine(opening.serverConfig(&sizing.own_id, sizing.loss()));
+            parameters.initial_source_connection_id = storage.own_id;
+            var config = self.machine(opening.serverConfig(storage.own_id, sizing.loss()));
             config.transport_parameters = try self.encode(parameters, .server);
             self.core.peer = from;
             try self.core.begin(config, first);
@@ -725,12 +743,11 @@ pub fn Endpoint(comptime S: type) type {
 
         /// Fill in what every machine this endpoint builds shares.
         fn machine(self: *Self, base: Conn.Config) Conn.Config {
-            const sizing = &self.sizing;
             var config = base;
             config.tls = self.driver;
-            config.crypto = sizing.cryptoReceived();
-            config.crypto_sent = sizing.cryptoSent();
-            config.stream_slots = self.table;
+            config.crypto = self.core.storage.crypto;
+            config.crypto_sent = self.core.storage.crypto_sent;
+            config.stream_slots = self.core.storage.stream_slots;
             config.streams = self.core.storage.streams;
             config.receive_limit = S.receive_limit;
             config.max_streams_bidi = self.parameters.initial_max_streams_bidi orelse 0;
@@ -743,7 +760,7 @@ pub fn Endpoint(comptime S: type) type {
             parameters: TransportParameters,
             role: TransportParameters.Role,
         ) TransportParameters.Error![]const u8 {
-            var writer: quic.Writer = .init(&self.sizing.parameter_bytes);
+            var writer: quic.Writer = .init(self.core.storage.parameter_bytes);
             try TransportParameters.encode(&writer, parameters, role);
             return writer.written();
         }
@@ -837,19 +854,19 @@ pub const Stream = struct {
     /// A stream that only sends is `error.WrongDirection`.
     pub fn read(self: Stream, io: Io, data: [][]u8) ReadError!usize {
         const core = self.core;
-        try core.mutex.lock(io);
-        defer core.mutex.unlock(io);
+        try core.socket.mutex.lock(io);
+        defer core.socket.mutex.unlock(io);
         while (true) {
             const entry = try core.held(self.index, self.generation);
             if (!entry.canRecv()) return error.WrongDirection;
             if (try readAvailable(&entry.recv, data)) |count| {
                 // A read is what opens the window (§4.2), so the sender may now
                 // owe the peer a MAX_STREAM_DATA.
-                if (count > 0) core.wake.signal(io);
+                if (count > 0) core.socket.wake.signal(io);
                 return count;
             }
             try core.alive();
-            try core.storage.slots[self.index].changed.wait(io, &core.mutex);
+            try core.storage.slots[self.index].changed.wait(io, &core.socket.mutex);
         }
     }
 
@@ -858,12 +875,12 @@ pub const Stream = struct {
     /// acknowledge bytes, which frees their storage for later offsets.
     pub fn write(self: Stream, io: Io, bytes: []const u8) WriteError!usize {
         const core = self.core;
-        try core.mutex.lock(io);
-        defer core.mutex.unlock(io);
+        try core.socket.mutex.lock(io);
+        defer core.socket.mutex.unlock(io);
         while (true) {
             const count = self.writeAvailable(io, bytes) catch |err| switch (err) {
                 error.NoSpace => {
-                    try core.storage.slots[self.index].changed.wait(io, &core.mutex);
+                    try core.storage.slots[self.index].changed.wait(io, &core.socket.mutex);
                     continue;
                 },
                 else => |e| return e,
@@ -877,8 +894,8 @@ pub const Stream = struct {
     /// acknowledges more bytes.
     pub fn tryWrite(self: Stream, io: Io, bytes: []const u8) WriteError!usize {
         const core = self.core;
-        try core.mutex.lock(io);
-        defer core.mutex.unlock(io);
+        try core.socket.mutex.lock(io);
+        defer core.socket.mutex.unlock(io);
         return self.writeAvailable(io, bytes);
     }
 
@@ -886,10 +903,10 @@ pub const Stream = struct {
     /// mutex be released while peer progress is the only way forward.
     pub fn waitWrite(self: Stream, io: Io) WriteError!void {
         const core = self.core;
-        try core.mutex.lock(io);
-        defer core.mutex.unlock(io);
+        try core.socket.mutex.lock(io);
+        defer core.socket.mutex.unlock(io);
         while (try self.sendRoom() == 0) {
-            try core.storage.slots[self.index].changed.wait(io, &core.mutex);
+            try core.storage.slots[self.index].changed.wait(io, &core.socket.mutex);
         }
     }
 
@@ -901,7 +918,7 @@ pub const Stream = struct {
         const count = @min(room, bytes.len);
         const entry = try self.core.held(self.index, self.generation);
         entry.send.write(bytes[0..count]) catch unreachable;
-        self.core.wake.signal(io);
+        self.core.socket.wake.signal(io);
         return count;
     }
 
@@ -931,8 +948,8 @@ pub const Stream = struct {
     /// left alone.
     pub fn shutdown(self: Stream, io: Io, how: ShutdownHow) ShutdownError!void {
         const core = self.core;
-        try core.mutex.lock(io);
-        defer core.mutex.unlock(io);
+        try core.socket.mutex.lock(io);
+        defer core.socket.mutex.unlock(io);
         _ = try core.held(self.index, self.generation);
         try core.alive();
         switch (how) {
@@ -944,7 +961,7 @@ pub const Stream = struct {
             },
         }
         core.storage.slots[self.index].changed.broadcast(io);
-        core.wake.signal(io);
+        core.socket.wake.signal(io);
     }
 
     /// §19.4: abandon the send half with RESET_STREAM carrying application
@@ -952,13 +969,13 @@ pub const Stream = struct {
     /// alone; the receive half goes on.
     pub fn reset(self: Stream, io: Io, code: u64) ShutdownError!void {
         const core = self.core;
-        try core.mutex.lock(io);
-        defer core.mutex.unlock(io);
+        try core.socket.mutex.lock(io);
+        defer core.socket.mutex.unlock(io);
         _ = try core.held(self.index, self.generation);
         try core.alive();
         core.resetSending(self.index, code);
         core.storage.slots[self.index].changed.broadcast(io);
-        core.wake.signal(io);
+        core.socket.wake.signal(io);
     }
 
     /// §19.5: ask the peer to stop sending with application error `code`.
@@ -967,13 +984,13 @@ pub const Stream = struct {
     /// later `close`, does not rewrite it or put a second frame on the wire.
     pub fn stopSending(self: Stream, io: Io, code: u64) ShutdownError!void {
         const core = self.core;
-        try core.mutex.lock(io);
-        defer core.mutex.unlock(io);
+        try core.socket.mutex.lock(io);
+        defer core.socket.mutex.unlock(io);
         _ = try core.held(self.index, self.generation);
         try core.alive();
         core.stopReceiving(self.index, code);
         core.storage.slots[self.index].changed.broadcast(io);
-        core.wake.signal(io);
+        core.socket.wake.signal(io);
     }
 
     /// Close both directions and release the handle: a FIN after what was
@@ -982,15 +999,15 @@ pub const Stream = struct {
     /// `error.StreamClosed` everywhere else.
     pub fn close(self: Stream, io: Io) void {
         const core = self.core;
-        core.mutex.lockUncancelable(io);
-        defer core.mutex.unlock(io);
+        core.socket.mutex.lockUncancelable(io);
+        defer core.socket.mutex.unlock(io);
         _ = core.held(self.index, self.generation) catch return;
         if (core.phase != .closed) {
             core.finishSending(self.index);
             core.stopReceiving(self.index, 0);
         }
         core.release(self.index);
-        core.wake.signal(io);
+        core.socket.wake.signal(io);
     }
 
     /// A `std.Io.Reader` over `read`, as `Io.net.Stream.Reader` is over a
