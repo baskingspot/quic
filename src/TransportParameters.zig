@@ -1,10 +1,10 @@
-//! QUIC transport parameters, RFC 9000 §18, and RFC 9221 §3's
-//! `max_datagram_frame_size`.
+//! QUIC transport parameters, RFC 9000 §18, RFC 9221 §3's
+//! `max_datagram_frame_size`, and RFC 9287 §3's `grease_quic_bit`.
 //!
 //! These are the contents of the `quic_transport_parameters` TLS extension
 //! (0x0039, §18). The extension carries a sequence of id, length, and value
-//! triples; every id this version defines is listed in §18.2, and an id it does
-//! not define must be ignored rather than refused.
+//! triples; every id this build defines is listed in `Id`, and an id it does not
+//! define must be ignored rather than refused.
 //!
 //! Reading fills a caller-owned struct and borrows the byte strings it finds.
 //! Writing takes that struct. Both directions take the role of the endpoint
@@ -88,7 +88,8 @@ pub const PreferredAddress = struct {
     reset_token: [16]u8,
 };
 
-/// The parameter identifiers of §18.2 and §3 of RFC 9221, in registry order.
+/// The parameter identifiers of §18.2, §3 of RFC 9221, and §3 of RFC 9287, in
+/// registry order.
 pub const Id = enum(u64) {
     original_destination_connection_id = 0x00,
     max_idle_timeout = 0x01,
@@ -175,8 +176,8 @@ pub fn maxDatagramFrameSize(self: *const TransportParameters) u64 {
 /// are skipped as §18.2 requires. On error `out` is left part-written.
 pub fn decode(bytes: []const u8, role: Role, out: *TransportParameters) Error!void {
     // Duplicate detection needs every id seen so far. The cap is far past any
-    // version 1 extension: this version defines 17 parameters, and the RFCs
-    // since add a handful. A peer past it is sending extensions in bulk, and
+    // version 1 extension: RFC 9000 defines 17 parameters and RFCs 9221 and 9287
+    // add two more, so a peer past it is sending extensions in bulk, and
     // one connection error is cheaper than an unbounded scan per parameter.
     var seen: [64]u64 = undefined;
     var seen_len: usize = 0;
