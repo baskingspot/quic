@@ -310,7 +310,13 @@ fn route(self: *Socket, from: *const Io.net.IpAddress, data: []const u8) Routed 
 /// A long-header Initial candidate. `Opening` performs the full validation
 /// before the endpoint claims a core.
 fn isInitial(data: []const u8) bool {
-    return data.len >= Conn.min_initial_datagram and data[0] & 0xf0 == 0xc0;
+    if (data.len < Conn.min_initial_datagram) return false;
+    // A long header of type Initial. The QUIC bit (0x40) is deliberately not
+    // required: RFC 9287 lets a peer clear it, and `Conn` judges the bit
+    // against the parameter the peer advertised, which is not known until the
+    // handshake. Filtering on it here would drop a greasing peer's first
+    // Initial before anything could judge it.
+    return data[0] & 0x80 != 0 and data[0] & 0x30 == 0x00;
 }
 
 /// A long header's destination ID at its actual width, for duplicate-Initial
@@ -451,4 +457,30 @@ test "a client refuses an unknown Initial, and a duplicate reaches its first cor
         .deliver => |connection| try testing.expect(connection == &cores[0]),
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "a first Initial with the QUIC bit clear is still an Initial" {
+    // RFC 9287 §3: a peer that negotiated the parameter may clear the bit, and
+    // the machine judges it against that parameter. The socket's pre-filter
+    // must not drop the datagram before the machine can.
+    const testing = std.testing;
+    const from: Io.net.IpAddress = .{ .ip4 = .loopback(9) };
+    var data: [Conn.min_initial_datagram]u8 = @splat(0);
+    data[0] = 0x83; // long header, QUIC bit clear, type Initial
+    data[1] = 1;
+    data[5] = 8;
+    for (data[6..14], 0..) |*byte, index| byte.* = @intCast(index + 1);
+
+    var socket: Socket = undefined;
+    socket.id_len = 8;
+    socket.connections = &.{};
+    socket.capacity = 4;
+    socket.allow_accept = true;
+    socket.live = 0;
+    socket.routes = Routes.initContext(.{ .seed = 0 });
+    switch (socket.route(&from, &data)) {
+        .accept => {},
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expect(isInitial(&data));
 }
