@@ -10,7 +10,7 @@
 //! the wire is already the natural form, so they stay encoded bytes and
 //! `Ack.ranges` walks them.
 //!
-//! A DATAGRAM frame without a Length field (type 0x31) owns every byte to the
+//! A DATAGRAM frame without a Length field (type 0x30) owns every byte to the
 //! end of the packet, so no frame can follow it. The reader takes the rest of
 //! the payload, which makes that rule structural: the cursor is at the end.
 
@@ -253,7 +253,7 @@ pub fn read(cursor: *Cursor) Error!Frame {
         0x1b => .{ .path_response = try readPathData(cursor) },
         0x1c, 0x1d => .{ .connection_close = try readConnectionClose(cursor, frame_type == 0x1d) },
         0x1e => .handshake_done,
-        0x30, 0x31 => .{ .datagram = try readDatagram(cursor, frame_type == 0x30) },
+        0x30, 0x31 => .{ .datagram = try readDatagram(cursor, frame_type & 0x01 != 0) },
         else => error.UnknownFrameType,
     };
 }
@@ -618,7 +618,9 @@ fn readConnectionClose(cursor: *Cursor, application: bool) Error!ConnectionClose
 
 /// §4 of RFC 9221: the type byte's low bit says whether a Length field follows.
 fn writeDatagram(writer: *Writer, datagram: Datagram) Error!void {
-    try writer.putByte(if (datagram.length_present) 0x30 else 0x31);
+    // §4: the LEN bit is 0x01 and it is set when the Length field is present.
+    const length_bit: u8 = if (datagram.length_present) 0x01 else 0x00;
+    try writer.putByte(0x30 | length_bit);
     if (datagram.length_present) try writeVarint(writer, datagram.data.len);
     try writer.put(datagram.data);
 }
@@ -895,46 +897,75 @@ test "RFC 9221 §4, a DATAGRAM round trips with and without a Length field" {
     try testing.expectEqualStrings("a datagram", without_length.datagram.data);
     try expect(without_length.datagram.length_present == false);
 
-    // §4: empty datagrams are allowed. Type 0x30 carries a zero Length; type
-    // 0x31 is the type byte alone.
+    // §4: empty datagrams are allowed. Type 0x31 carries a zero Length; type
+    // 0x30 is the type byte alone.
     const empty_with_length = try roundTrip(.{ .datagram = .{ .data = "", .length_present = true } });
     try expectEqual(@as(usize, 0), empty_with_length.datagram.data.len);
     const empty_without_length = try roundTrip(.{ .datagram = .{ .data = "", .length_present = false } });
     try expectEqual(@as(usize, 0), empty_without_length.datagram.data.len);
 }
 
-test "RFC 9221 §4, the 0x31 DATAGRAM runs to the end so no frame can follow" {
+test "RFC 9221 §4, the LEN bit is set when the Length field is present" {
+    // The polarity is the one thing a round trip cannot check, so these are
+    // fixed bytes from the RFC rather than our own encoder's output.
+
+    // LEN=1: 0x31, Length 5, "hello", then a frame that may follow.
+    var with_length: Cursor = .init(&.{ 0x31, 0x05, 'h', 'e', 'l', 'l', 'o', 0x01 });
+    const bounded = try read(&with_length);
+    try testing.expectEqualStrings("hello", bounded.datagram.data);
+    try expect(bounded.datagram.length_present);
+    try expectEqual(@as(u32, 7), with_length.pos);
+    try expect(std.meta.activeTag(try read(&with_length)) == .ping);
+
+    // LEN=0: 0x30, and every remaining byte is data even when the first one has
+    // its high bits set, which a Length varint would have consumed.
+    var to_end: Cursor = .init(&.{ 0x30, 0xff, 0x00, 0x01, 0x02 });
+    const rest = try read(&to_end);
+    try testing.expectEqualSlices(u8, &.{ 0xff, 0x00, 0x01, 0x02 }, rest.datagram.data);
+    try expect(rest.datagram.length_present == false);
+
+    // And the encoder puts the same polarity on the wire.
+    var buf: [16]u8 = undefined;
+    var writer: Writer = .init(&buf);
+    try write(&writer, .{ .datagram = .{ .data = "hello", .length_present = true } });
+    try testing.expectEqualSlices(u8, &.{ 0x31, 0x05, 'h', 'e', 'l', 'l', 'o' }, writer.written());
+    writer = .init(&buf);
+    try write(&writer, .{ .datagram = .{ .data = "hello", .length_present = false } });
+    try testing.expectEqualSlices(u8, &.{ 0x30, 'h', 'e', 'l', 'l', 'o' }, writer.written());
+}
+
+test "RFC 9221 §4, the 0x30 DATAGRAM runs to the end so no frame can follow" {
     // The trailing 0x01 would be a PING if a parser were allowed to continue,
     // but the frame without a Length field owns every byte to the end of the
     // packet, so it is part of this datagram's data and the cursor is done.
-    var cursor: Cursor = .init(&.{ 0x31, 'x', 0x01 });
+    var cursor: Cursor = .init(&.{ 0x30, 'x', 0x01 });
     const frame = try read(&cursor);
     try testing.expectEqualStrings("x\x01", frame.datagram.data);
     try expect(frame.datagram.length_present == false);
     try expect(cursor.atEnd());
 
-    // An empty 0x31 is the last frame too, and the smallest DATAGRAM there is.
-    var empty: Cursor = .init(&.{0x31});
+    // An empty 0x30 is the last frame too, and the smallest DATAGRAM there is.
+    var empty: Cursor = .init(&.{0x30});
     const last = try read(&empty);
     try expectEqual(@as(usize, 0), last.datagram.data.len);
     try expect(empty.atEnd());
 }
 
-test "RFC 9221 §4, the 0x30 Length bounds the DATAGRAM and may be zero" {
+test "RFC 9221 §4, the 0x31 Length bounds the DATAGRAM and may be zero" {
     // A zero Length is an empty datagram, and the next frame is still readable.
-    var empty: Cursor = .init(&.{ 0x30, 0x00, 0x01 });
+    var empty: Cursor = .init(&.{ 0x31, 0x00, 0x01 });
     const empty_datagram = try read(&empty);
     try expectEqual(@as(usize, 0), empty_datagram.datagram.data.len);
     try expectEqual(@as(u32, 2), empty.pos);
     try expect(std.meta.activeTag(try read(&empty)) == .ping);
 
     // A Length past the end is truncation, and the cursor stays where it was.
-    var short: Cursor = .init(&.{ 0x30, 0x05, 0xaa });
+    var short: Cursor = .init(&.{ 0x31, 0x05, 0xaa });
     try testing.expectError(error.Truncated, read(&short));
     try expectEqual(@as(u32, 0), short.pos);
 
     // A Length varint that ends inside the buffer is truncation too.
-    var cut: Cursor = .init(&.{0x30});
+    var cut: Cursor = .init(&.{0x31});
     try testing.expectError(error.Truncated, read(&cut));
     try expectEqual(@as(u32, 0), cut.pos);
 }
@@ -946,13 +977,15 @@ test "every prefix of a payload is truncation, not a wrong answer" {
     try write(&writer, .{ .max_data = 1 << 30 });
     try write(&writer, .{ .stream = .{ .id = 2, .offset = 9, .data = "abc", .fin = true, .length_present = true } });
     try write(&writer, .{ .datagram = .{ .data = "abc", .length_present = true } });
-    try write(&writer, .{ .datagram = .{ .data = "abc", .length_present = false } });
     try write(&writer, .{ .connection_close = .{
         .application = false,
         .error_code = 1,
         .frame_type = 0,
         .reason = "x",
     } });
+    // The to-end DATAGRAM goes last: it owns every byte after it, so anything
+    // written behind it would never be parsed as a frame in any prefix.
+    try write(&writer, .{ .datagram = .{ .data = "abc", .length_present = false } });
 
     const bytes = writer.written();
     var len: usize = 0;
