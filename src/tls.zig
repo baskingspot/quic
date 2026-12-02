@@ -423,6 +423,13 @@ pub fn Fixed(comptime limits: Limits) type {
             return self.engine.driver();
         }
 
+        /// End the current engine but keep the decoded chain and key for a
+        /// later connection. `start` can then build a fresh engine.
+        pub fn restart(self: *Self) void {
+            if (self.running) self.engine.deinit();
+            self.running = false;
+        }
+
         /// Zero the secrets and free the key. Safe after `init`, whether or not
         /// `start` or `loadKey` ran.
         pub fn deinit(self: *Self) void {

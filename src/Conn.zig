@@ -127,6 +127,10 @@ pub const Error = protection.Error ||
         /// The bytes name a version this package does not implement, so the
         /// caller's answer is Version Negotiation, not a connection (§6).
         UnsupportedVersion,
+        /// §17.2: the QUIC bit is clear and this endpoint never advertised
+        /// `grease_quic_bit`, so RFC 9287 §3 did not license the peer to clear
+        /// it. The packet is discarded, not closed on.
+        FixedBitZero,
         /// §7.2: the packet that would start a connection is not an Initial.
         NotInitial,
         /// §7.2: a first Initial with no Destination Connection ID names no
@@ -398,6 +402,13 @@ pub const Config = struct {
     /// `PeerParameters.ack_delay_exponent`. The default is the RFC's, and `init`
     /// asserts the bound §18.2 gives it.
     ack_delay_exponent: u8 = 3,
+    /// RFC 9287 §3: whether this endpoint advertised `grease_quic_bit` in
+    /// `transport_parameters`. Advertising it is the obligation to accept
+    /// packets whose QUIC bit is clear (0x40 of byte 0), so this is the
+    /// predicate `locate` applies and not a separate policy switch. It must
+    /// agree with the encoded `transport_parameters` the caller passed; the
+    /// only legal reason to set it is that they already did.
+    grease_quic_bit: bool = false,
     /// §6.2.1 of RFC 9002: a client that has not seen its peer validate its
     /// address keeps its PTO backoff across acknowledgments. The machine cannot
     /// observe validation, so the caller seeds this and flips the field of the
@@ -499,13 +510,28 @@ pub const Opening = struct {
     ///
     /// `error.NoSpace` means `storage` cannot hold the two connection IDs, and
     /// it is refused before anything is written.
-    pub fn fromDatagram(bytes: []const u8, storage: []u8) Error!Opening {
+    ///
+    /// `grease_quic_bit` is whether this endpoint advertised RFC 9287 §3's
+    /// parameter, and it is the whole of the fixed-bit policy: a peer may clear
+    /// the QUIC bit only toward an endpoint that did, so this is the one place
+    /// the judgment can be made for a packet that has no `Conn` yet. Passing it
+    /// here rather than checking later is what keeps a phantom connection from
+    /// being committed to a datagram §17.2 says to discard.
+    pub fn fromDatagram(bytes: []const u8, storage: []u8, grease_quic_bit: bool) Error!Opening {
         const invariant = try packet.parseInvariant(bytes);
 
         // §17.2.1: a Version Negotiation packet carries neither a version nor a
         // packet type, so the version is read before the type bits mean
-        // anything.
+        // anything. Its Unused field, including 0x40, is arbitrary.
         if (invariant.version == .negotiation) return error.NotInitial;
+
+        // §17.2: a packet with the QUIC bit clear is invalid in version 1, and
+        // RFC 9287 §3 licenses it only toward an endpoint that advertised
+        // `grease_quic_bit`. The bit sits above header protection (RFC 9001
+        // §5.4.1 masks 0x0f or 0x1f of byte 0), so it reads here as it will
+        // after unprotection.
+        if (!grease_quic_bit and invariant.first & 0x40 == 0) return error.FixedBitZero;
+
         if (invariant.version != .v1) return error.UnsupportedVersion;
 
         const kind: packet.Kind = @fromBackingInt(@intCast((invariant.first >> 4) & 0x03));
@@ -895,6 +921,11 @@ app: ?Space = null,
 tls: ?seam.Driver,
 /// Encoded transport parameters for the driver, set before its first message.
 transport_parameters: []const u8,
+/// RFC 9287 §3: this endpoint advertised `grease_quic_bit`, so the peer may
+/// clear the QUIC bit and `locate` must accept it. Mirrors one field of the
+/// parameters in `transport_parameters`, which are encoded bytes and cannot be
+/// read here.
+grease_quic_bit: bool = false,
 /// Whether the driver has them. Two states, and the transition happens once:
 /// they are handed over before the driver may produce a message (§8.2).
 parameters: Parameters = .pending,
@@ -976,6 +1007,7 @@ pub fn init(config: Config) Conn {
         else
             null,
         .packet_number_len = config.packet_number_len,
+        .grease_quic_bit = config.grease_quic_bit,
         .destination_connection_id = config.destination_connection_id,
         .source_connection_id = config.source_connection_id,
         .loss = config.loss,
@@ -1175,6 +1207,13 @@ const Located = struct {
 
 fn locate(self: *const Conn, bytes: []u8) Error!Located {
     if (bytes.len == 0) return error.Truncated;
+
+    // RFC 9287 §3: a peer may clear the QUIC bit (0x40) only if this endpoint
+    // advertised `grease_quic_bit`, so the obligation lives on what we sent and
+    // the codec cannot know it. The bit sits above both header protection masks
+    // (0x0f for long headers, 0x1f for short), so it reads the same before and
+    // after unprotection.
+    if (!self.grease_quic_bit and bytes[0] & 0x40 == 0) return error.FixedBitZero;
 
     if (bytes[0] & 0x80 == 0) {
         // §17.3.1: a short header omits the destination connection ID length,
@@ -1829,6 +1868,10 @@ fn ownParametersAgree(self: *const Conn) bool {
     var decoded: TransportParameters = .{};
     TransportParameters.decode(self.transport_parameters, reader, &decoded) catch return false;
 
+    // RFC 9287 §3: advertising `grease_quic_bit` and accepting a clear QUIC bit
+    // are one obligation, and a machine that does one without the other closes
+    // a peer that did nothing wrong.
+    if (decoded.grease_quic_bit != self.grease_quic_bit) return false;
     if ((decoded.initial_max_data orelse 0) != self.receive_window.window) return false;
     if ((decoded.initial_max_streams_bidi orelse 0) != self.streams_advertised.bidi) return false;
     if ((decoded.initial_max_streams_uni orelse 0) != self.streams_advertised.uni) return false;
@@ -3091,6 +3134,13 @@ pub fn onRetry(self: *Conn, retry: *const packet.Retry, raw: []const u8) Error!s
     // `Client.onRetry`, because it costs nothing and settles the question.
     if (!mem.eql(u8, retry.destination_connection_id, self.source_connection_id)) return .ignored;
 
+    // §17.2.5: a Retry header's fixed bit is set. RFC 9287 §3.1 lets a server
+    // clear it only toward a client that advertised `grease_quic_bit`, and this
+    // path never reaches `locate`, so the judgment is here. `.ignored` rather
+    // than an error: a packet this endpoint must discard is not a connection
+    // error, and that is this function's vocabulary for one.
+    if (!self.grease_quic_bit and raw.len > 0 and raw[0] & 0x40 == 0) return .ignored;
+
     // The connection ID and token point into the datagram, which the caller will
     // reuse. Refused before anything is adopted, so a configuration too small for
     // them cannot half-accept a Retry.
@@ -3859,6 +3909,70 @@ test "RFC 9000 §17.2.5.3, a Retry rekeys the Initial space and keeps its packet
     try testing.expectEqual(@as(u64, 1), opened.packet_number);
 }
 
+test "RFC 9287 §3, a clear QUIC bit on a Retry is ignored unless we advertised" {
+    const dcid = [_]u8{ 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8 };
+    const client_scid = [_]u8{ 0xa1, 0xa2 };
+    const retry_scid = [_]u8{ 0xb1, 0xb2, 0xb3, 0xb4 };
+
+    var retry_bytes: [256]u8 = undefined;
+    const retry_length = try setup.Retry.write(&retry_bytes, &dcid, .{
+        .destination_connection_id = &client_scid,
+        .source_connection_id = &retry_scid,
+        .token = "retry-token",
+    });
+
+    // §17.2.5 draws a Retry header with the fixed bit set, and RFC 9287 §3.1
+    // lets a server clear it only toward a client that advertised. Clearing the
+    // bit after the tag was computed would fail authentication rather than test
+    // the policy, so the tag is recomputed over the modified header: this is a
+    // well-formed, correctly tagged Retry whose only fault is the QUIC bit.
+    retry_bytes[0] &= ~@as(u8, 0x40);
+    const tag = setup.Retry.integrityTag(&dcid, retry_bytes[0 .. retry_length - protection.tag_length]);
+    @memcpy(retry_bytes[retry_length - protection.tag_length ..][0..protection.tag_length], &tag);
+    const retry = try packet.parseRetry(try packet.parseInvariant(retry_bytes[0..retry_length]));
+
+    var initial_storage: [128]u8 = undefined;
+    var quiet_storage: [64]u8 = undefined;
+    var quiet_loss: LossTables = .{};
+    var quiet: Conn = .init(.{
+        .role = .client,
+        .loss = quiet_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &client_scid,
+        .crypto_sent = .{ .initial = &initial_storage },
+        .retry_storage = &quiet_storage,
+    });
+    try testing.expectEqual(
+        setup.Client.Outcome.ignored,
+        try quiet.onRetry(&retry, retry_bytes[0..retry_length]),
+    );
+    // Nothing was adopted, so the client still answers to the name it chose.
+    try testing.expectEqualSlices(u8, &dcid, quiet.destination_connection_id);
+    try testing.expectEqualStrings("", quiet.token);
+
+    // The same Retry, from a client that did advertise the parameter: accepted,
+    // and the new name and token are adopted (§17.2.5.3).
+    var greasing_storage: [64]u8 = undefined;
+    var greasing_loss: LossTables = .{};
+    var greasing: Conn = .init(.{
+        .role = .client,
+        .loss = greasing_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &client_scid,
+        .crypto_sent = .{ .initial = &initial_storage },
+        .retry_storage = &greasing_storage,
+        .grease_quic_bit = true,
+    });
+    try testing.expectEqual(
+        setup.Client.Outcome.accepted,
+        try greasing.onRetry(&retry, retry_bytes[0..retry_length]),
+    );
+    try testing.expectEqualSlices(u8, &retry_scid, greasing.destination_connection_id);
+    try testing.expectEqualStrings("retry-token", greasing.token);
+}
+
 test "RFC 9000 §17.2.5.2, a Retry that is not ours, or is late, is ignored" {
     const dcid = [_]u8{0xb8};
     const client_scid = [_]u8{ 0xb9, 0xba };
@@ -4209,6 +4323,69 @@ test "fuzz the datagram walk" {
             }
         }
     }.run, .{});
+}
+
+test "RFC 9287 §3, a clear QUIC bit is refused unless we advertised the parameter" {
+    // §17.2 says a packet with the QUIC bit clear is invalid in version 1, and
+    // §3 of RFC 9287 makes the exception exact: a peer may clear it only toward
+    // an endpoint that sent `grease_quic_bit`. The codec reports the bit, so the
+    // refusal is the machine's and follows what this endpoint advertised.
+    //
+    // `Datagram.next` swallows a `locate` failure into `dropped`, which is the
+    // right answer on the wire and no answer in a test, so this asks `locate`.
+    const dcid = [_]u8{ 0x4f, 0x50 };
+    var bytes: [64]u8 = @splat(0xaa);
+    bytes[0] = 0x00;
+
+    var quiet_loss: LossTables = .{};
+    const quiet: Conn = .init(.{
+        .role = .server,
+        .loss = quiet_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &dcid,
+    });
+    try testing.expectError(error.FixedBitZero, quiet.locate(&bytes));
+
+    // The same bytes, from an endpoint that did advertise: the first byte is no
+    // longer the reason to refuse, and the packet is located in the 1-RTT space.
+    var greasing_loss: LossTables = .{};
+    const greasing: Conn = .init(.{
+        .role = .server,
+        .loss = greasing_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &dcid,
+        .grease_quic_bit = true,
+    });
+    const located = try greasing.locate(&bytes);
+    try testing.expectEqual(SpaceId.app, located.id);
+
+    // A long header is the same question on the other path, and the bit is above
+    // the header protection mask there too. 0x83 is a version 1 Initial with the
+    // QUIC bit clear: form 0x80, type 0b00, four-byte packet number.
+    var initial: [17]u8 = .{
+        0x83,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        0x02,
+        0x4f,
+        0x50,
+        0x02,
+        0x4f,
+        0x50,
+        0x00,
+        0x04,
+        0xaa,
+        0xaa,
+        0xaa,
+        0xaa,
+    };
+    try testing.expectError(error.FixedBitZero, quiet.locate(&initial));
+    const long_located = try greasing.locate(&initial);
+    try testing.expectEqual(SpaceId.initial, long_located.id);
 }
 
 test "RFC 9000 §19.8, a packed packet reports its number and the frames it carried" {
@@ -4624,7 +4801,7 @@ test "RFC 9000 §8.1, an opening is proven by opening its packet, and the datagr
     const sent = try client.writeFrames(.initial, &payload, &datagram, .data(0));
 
     var id_storage: [40]u8 = undefined;
-    const opening = try Opening.fromDatagram(datagram[0..sent], &id_storage);
+    const opening = try Opening.fromDatagram(datagram[0..sent], &id_storage, false);
     var copy: [512]u8 = undefined;
     var plaintext: [512]u8 = undefined;
     const before = datagram;
@@ -4668,7 +4845,7 @@ test "RFC 9000 §7.2, a server is built from the datagram that called it" {
     // The server reads the identity out of those bytes, and calls itself
     // something the client has never seen.
     var id_storage: [40]u8 = undefined;
-    const opening = try Opening.fromDatagram(datagram[0..sent], &id_storage);
+    const opening = try Opening.fromDatagram(datagram[0..sent], &id_storage, false);
     try testing.expectEqualSlices(u8, &named_server, opening.destination_connection_id);
     try testing.expectEqualSlices(u8, &.{ 0xc1, 0xc2 }, opening.source_connection_id);
 
@@ -4694,36 +4871,52 @@ test "RFC 9000 §7.2, a server is built from the datagram that called it" {
     try testing.expectEqual(.initial, at_server.space);
     try testing.expectEqual(@as(u64, 0), at_server.packet_number);
 
+    // RFC 9287 §3: a peer may clear the QUIC bit only toward an endpoint that
+    // advertised `grease_quic_bit`. This library never greases its own packets,
+    // so the only way to produce one is to clear the bit on a sealed datagram.
+    // The tag cannot verify afterwards, which is why this asks `fromDatagram`:
+    // the judgment is on the header and happens before any AEAD.
+    var cleared: [512]u8 = undefined;
+    @memcpy(cleared[0..sent], datagram[0..sent]);
+    cleared[0] &= ~@as(u8, 0x40);
+    try testing.expectError(
+        error.FixedBitZero,
+        Opening.fromDatagram(cleared[0..sent], &id_storage, false),
+    );
+    // The same bytes from an endpoint that did advertise are read, not refused:
+    // the policy is the advertisement, not the bit.
+    _ = try Opening.fromDatagram(cleared[0..sent], &id_storage, true);
+
     // A short header names a connection that is already open, so there is no
     // identity to read out of it.
     var short: [24]u8 = @splat(0);
     short[0] = 0x40;
-    try testing.expectError(error.NotLongHeader, Opening.fromDatagram(&short, &id_storage));
+    try testing.expectError(error.NotLongHeader, Opening.fromDatagram(&short, &id_storage, false));
 
     // A Handshake arrives after this endpoint has answered, and a Retry is this
     // endpoint's own packet.
     const handshake = [_]u8{ 0xe0, 0, 0, 0, 1, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0 };
-    try testing.expectError(error.NotInitial, Opening.fromDatagram(&handshake, &id_storage));
+    try testing.expectError(error.NotInitial, Opening.fromDatagram(&handshake, &id_storage, false));
     const retry = [_]u8{ 0xf0, 0, 0, 0, 1, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0 };
-    try testing.expectError(error.NotInitial, Opening.fromDatagram(&retry, &id_storage));
+    try testing.expectError(error.NotInitial, Opening.fromDatagram(&retry, &id_storage, false));
 
     // §17.2.1: a Version Negotiation packet has no version and no type, and a
     // version this package does not implement is the caller's cue to answer with
     // Version Negotiation (§6).
     const negotiation = [_]u8{ 0xc0, 0, 0, 0, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0 };
-    try testing.expectError(error.NotInitial, Opening.fromDatagram(&negotiation, &id_storage));
+    try testing.expectError(error.NotInitial, Opening.fromDatagram(&negotiation, &id_storage, false));
     const unknown = [_]u8{ 0xc0, 0x0a, 0x0a, 0x0a, 0x0a, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0 };
-    try testing.expectError(error.UnsupportedVersion, Opening.fromDatagram(&unknown, &id_storage));
+    try testing.expectError(error.UnsupportedVersion, Opening.fromDatagram(&unknown, &id_storage, false));
 
     // §7.2: with no Destination Connection ID the first Initial names nobody
     // and seeds nothing.
     const unnamed = [_]u8{ 0xc0, 0, 0, 0, 1, 0, 0 };
-    try testing.expectError(error.InvalidConnectionId, Opening.fromDatagram(&unnamed, &id_storage));
+    try testing.expectError(error.InvalidConnectionId, Opening.fromDatagram(&unnamed, &id_storage, false));
 
     // The two names have to fit the caller's storage together, and a refusal
     // writes nothing.
     var tight: [9]u8 = @splat(0xff);
-    try testing.expectError(error.NoSpace, Opening.fromDatagram(datagram[0..sent], &tight));
+    try testing.expectError(error.NoSpace, Opening.fromDatagram(datagram[0..sent], &tight, false));
     const untouched: [9]u8 = @splat(0xff);
     try testing.expectEqualSlices(u8, &untouched, &tight);
 }
@@ -5860,6 +6053,23 @@ test "RFC 9000 §18.2, the parameters this endpoint sends must agree with its co
         .initial_max_data = 4096,
     });
     try testing.expect(ownParametersAgree(&conn));
+
+    // RFC 9287 §3: advertising `grease_quic_bit` and accepting a clear QUIC bit
+    // are one obligation, so either half on its own is a configuration that
+    // closes a peer that did nothing wrong.
+    conn.transport_parameters = encodeParameters(&buffer, .server, .{
+        .initial_source_connection_id = &dcid,
+        .initial_max_data = 4096,
+        .grease_quic_bit = true,
+    });
+    try testing.expect(!ownParametersAgree(&conn));
+    conn.grease_quic_bit = true;
+    try testing.expect(ownParametersAgree(&conn));
+    conn.transport_parameters = encodeParameters(&buffer, .server, .{
+        .initial_source_connection_id = &dcid,
+        .initial_max_data = 4096,
+    });
+    try testing.expect(!ownParametersAgree(&conn));
 }
 
 test "RFC 9000 §13.3, a server sends HANDSHAKE_DONE once its handshake is confirmed" {

@@ -42,6 +42,9 @@ pub const id_len = 8;
 /// met its client, so there is no machine yet; `closed` holds `failure`.
 pub const Phase = enum { listening, handshaking, established, closed };
 
+/// Where a server connection is in the endpoint's accept queue.
+pub const AcceptState = enum { none, queued, handed };
+
 /// Why a connection ended, which every waiter on it is told.
 pub const Failure = error{
     /// The peer sent CONNECTION_CLOSE (§10.2.2), or `Connection.close` ran.
@@ -154,6 +157,12 @@ failure: Failure = error.ConnectionClosed,
 /// This connection's destination connection ID as the socket's table keys it,
 /// or null while it is not in the table.
 route_key: ?u64 = null,
+/// The destination ID of the first Initial, for duplicate-Initial routing.
+initial_id: []const u8 = &.{},
+/// Incremented on reuse, so an old public handle names no later connection.
+generation: u64 = 0,
+/// Whether `accept` still owes the application this connection or its failure.
+accept_state: AcceptState = .none,
 /// The machine, built in place by `begin`. The endpoint owns it beside this
 /// core, and neither moves after `begin`.
 conn: *Conn = undefined,
@@ -219,20 +228,50 @@ pub fn attach(self: *Core, streams: []Conn.Stream, slots: []Slot) void {
     self.storage.slots = slots;
 }
 
-/// Build the machine, walk the datagram that started it (a server's first
-/// Initial), and spawn the two tasks.
-pub fn begin(self: *Core, config: Conn.Config, first: ?[]u8) Io.ConcurrentError!void {
+/// Return a closed core to the free pool. Allocated tables stay in place, live
+/// stream buffers go back, and every old handle's generation becomes stale.
+pub fn reset(self: *Core, loss: Conn.Loss) void {
+    assert(self.phase == .closed);
+    assert(self.route_key == null);
+    for (self.storage.streams) |*entry| {
+        if (entry.send_buffer.len > 0) {
+            self.pool.destroy(self.pool.context, .{ .send = entry.send_buffer, .recv = entry.recv_buffer });
+        }
+        entry.* = .{};
+    }
+    for (self.storage.slots) |*slot| {
+        slot.generation +%= 1;
+        slot.handle = .none;
+        slot.owe_reset = false;
+        slot.owe_stop = false;
+    }
+    for (self.storage.records) |*record| record.* = .{};
+    self.generation +%= 1;
+    self.accept_state = .none;
+    self.phase = .listening;
+    self.initial_id = &.{};
+    self.failure = error.ConnectionClosed;
+    self.received_at = 0;
+    self.opened = .{};
+    self.peer_opened = .{};
+    self.recovery_spaces = .{ &loss.spaces[0], &loss.spaces[1], &loss.spaces[2] };
+    self.recovery = .init(loss.shared, &self.recovery_spaces);
+}
+
+/// Build the machine and walk the datagram that started it. The endpoint owns
+/// task startup because one socket drives every core.
+pub fn begin(self: *Core, config: Conn.Config, first: ?[]u8) void {
     assert(self.phase == .listening);
     // In place: the machine is first used, and so pinned, after this.
     self.conn.* = .init(config);
+    self.initial_id = config.original_destination_connection_id;
     // Before the first datagram: the socket cannot deliver to a connection the
     // table does not name, and `first` is walked just below.
     self.socket.register(self, config.source_connection_id);
     self.phase = .handshaking;
     self.received_at = self.clock();
-    // No task runs yet, so nothing else can hold the mutex.
+    // The caller holds the socket mutex, so the sender cannot run meanwhile.
     if (first) |data| self.onDatagram(data);
-    try self.socket.start();
 }
 
 /// Wait until the handshake is done or the connection has failed.
@@ -249,17 +288,25 @@ pub fn stop(self: *Core, io: Io) void {
     self.socket.stop(io);
 }
 
-/// Stop the tasks, send what the application already wrote, then
-/// CONNECTION_CLOSE with an application `code` (§10.2.3).
+/// Send what the application already wrote, then CONNECTION_CLOSE with an
+/// application `code` (§10.2.3). A single-connection endpoint stops its tasks.
+/// A pool keeps the other connections' tasks running.
 ///
 /// Cleanup, like a `defer`: a canceled caller still sends the close, so the
 /// whole of it runs with cancelation blocked.
-pub fn close(self: *Core, io: Io, code: u64) void {
+pub fn close(self: *Core, io: Io, code: u64, generation: u64) void {
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
-    self.stop(io);
+    self.socket.mutex.lockUncancelable(io);
+    const current = self.generation == generation and self.phase != .listening and self.phase != .closed;
+    self.socket.mutex.unlock(io);
+    if (!current) return;
+    // A single-connection endpoint keeps its old stop-before-close behavior.
+    // A pool keeps the other connections' tasks running.
+    if (self.socket.capacity == 1) self.stop(io);
     self.socket.mutex.lockUncancelable(io);
     defer self.socket.mutex.unlock(io);
+    if (self.generation != generation) return;
     if (self.phase == .listening or self.phase == .closed) return;
     // Nothing is a cancelation point while protection is blocked.
     self.flush() catch unreachable;
@@ -302,10 +349,11 @@ fn hold(self: *Core, index: u16) Held {
 
 /// The next stream the peer opened, lowest ID first, waiting for one. Taking
 /// it lets the peer open another (`replenish`).
-pub fn acceptStream(self: *Core, io: Io) (Failure || Io.Cancelable)!Held {
+pub fn acceptStream(self: *Core, io: Io, generation: u64) (Failure || Io.Cancelable)!Held {
     try self.socket.mutex.lock(io);
     defer self.socket.mutex.unlock(io);
     while (true) {
+        if (self.generation != generation) return error.ConnectionClosed;
         // A stream that arrived with the close is still the application's.
         if (try self.takePending()) |index| {
             const taken = self.hold(index);
@@ -326,6 +374,7 @@ pub fn openStream(
     self: *Core,
     io: Io,
     direction: stream_id.Direction,
+    generation: u64,
 ) (Failure || Io.Cancelable || error{OutOfMemory})!Held {
     try self.socket.mutex.lock(io);
     defer self.socket.mutex.unlock(io);
@@ -335,6 +384,7 @@ pub fn openStream(
         .uni => &self.opened.uni,
     };
     while (true) {
+        if (self.generation != generation) return error.ConnectionClosed;
         try self.alive();
         const id = kind.at(count.*) catch return error.StreamLimit;
         const reserved = self.reserve();
@@ -514,7 +564,10 @@ fn settle(self: *Core) void {
     for (0..self.storage.slots.len) |index| self.reclaim(@intCast(index));
     self.rearm();
     self.replenish();
-    if (self.phase == .handshaking and self.established()) self.phase = .established;
+    if (self.phase == .handshaking and self.established()) {
+        self.phase = .established;
+        self.socket.established(self);
+    }
     self.socket.changed.broadcast(self.socket.io);
     self.socket.wake.signal(self.socket.io);
 }
@@ -990,6 +1043,7 @@ fn end(self: *Core, err: Failure) void {
     self.socket.changed.broadcast(self.socket.io);
     self.socket.wake.signal(self.socket.io);
     for (self.storage.slots) |*slot| slot.changed.broadcast(self.socket.io);
+    self.socket.closed(self);
 }
 
 /// §20.1: the transport error code a failure closes the connection with.
@@ -1127,6 +1181,7 @@ const LossFixture = struct {
     server_stream_slots: [2]StreamTable.Slot = undefined,
     server_streams: [2]Conn.Stream = undefined,
     datagram_in: [1500]u8 = undefined,
+    opening_ids: [40]u8 = undefined,
     datagram_out: [1500]u8 = undefined,
     plaintext: [1500]u8 = undefined,
     scratch: [1500]u8 = undefined,
@@ -1157,6 +1212,7 @@ const LossFixture = struct {
     fn socketStorage(self: *LossFixture) Socket.Storage {
         return .{
             .datagram_in = &self.datagram_in,
+            .opening_ids = &self.opening_ids,
             .datagram_out = &self.datagram_out,
             .plaintext = &self.plaintext,
             .scratch = &self.scratch,
@@ -1247,7 +1303,8 @@ const LossFixture = struct {
         self.socket.init(.{
             .io = io,
             .socket = socket,
-            .connection = &self.core,
+            .connections = (&self.core)[0..1],
+            .capacity = 1,
             .storage = self.socketStorage(),
             .events = .init(&self.acked, &self.lost),
             .seed = 0x5EED,
@@ -1435,7 +1492,13 @@ fn parkWriter(real: Io, f: *LossFixture) !Suspended {
     const index = f.core.indexOf(entry);
     const handle = f.core.hold(index);
     const slot = &f.core.storage.slots[index];
-    const stream: Stream = .{ .core = &f.core, .index = index, .generation = handle.generation, .id = handle.id };
+    const stream: Stream = .{
+        .core = &f.core,
+        .index = index,
+        .generation = handle.generation,
+        .connection_generation = f.core.generation,
+        .id = handle.id,
+    };
 
     // The core's broadcasts go through the same `Io` as the waiter's park, so
     // the wake the test holds is the production one.

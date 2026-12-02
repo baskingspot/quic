@@ -7,18 +7,23 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- `grease_quic_bit` (RFC 9287 §3) is encoded and decoded as transport
+  parameter `0x2ab2`. It is sent empty, a non-empty value is
+  `TRANSPORT_PARAMETER_ERROR`, and advertising it makes the machine accept
+  packets whose QUIC bit is clear.
 - `quic-io` routes each datagram by its destination connection ID, through
   `stdx.bounded_array_hash_map` keyed with a seeded rapidhash. `Socket.register`
   and `Socket.unregister` keep the table in step with live connections, and
-  `Socket.route` answers deliver, drop, or stop, which is the seam the pool
-  grows into. The seed is per endpoint so a client cannot be steered into a
-  probe cluster by a peer that chooses its connection IDs. `quic-io` now
-  depends on `baskingspot/stdx`.
+  `Socket.route` answers deliver, accept, drop, or stop. The seed is per
+  endpoint so a client cannot be steered into a probe cluster by a peer that
+  chooses its connection IDs. `quic-io` now depends on `baskingspot/stdx`.
 
-- `SizingLimits.connections` reserves machine, core, crypto, connection-ID,
-  parameter, record, and stream-table storage for that many connections. The
-  default of 1 preserves the existing reservations. Other values return
-  `error.NotImplemented` from `listen` and `connect` until CID routing lands.
+- `SizingLimits.connections` runs that many connections on one endpoint. Loss
+  recovery, TLS drivers, handshake flights, crypto, connection IDs, parameters,
+  records, and stream tables are per connection. `listen` starts the socket
+  loop immediately, and `accept` returns established connections oldest first.
+  Closed cores are reusable, and old handles cannot act on a later connection.
+  Values above `Socket.max_connections` return `error.TooManyConnections`.
 - `quic_io.Stream.reset(code)` and `Stream.stopSending(code)` put an
   application error code on RESET_STREAM (§19.4) and STOP_SENDING (§19.5), so
   a protocol above QUIC can send its own code, such as HTTP/3's
@@ -378,6 +383,20 @@ All notable changes to quic are recorded here. The format follows
 
 ### Changed
 
+- The fixed bit (0x40) is no longer checked by `packet.parse`,
+  `parseInvariant`, `parseLong`, or `parseShort`. Whether a peer may clear it
+  depends on whether this endpoint advertised `grease_quic_bit` (RFC 9287 §3),
+  which is connection state, so the refusal moved to the machine and is now
+  `Conn.Error.FixedBitZero`. It is enforced on all three receive paths that can
+  carry a cleared bit: `Conn.feed` through `locate`, `Opening.fromDatagram` for
+  a server's first Initial, which now takes the advertisement as an argument,
+  and `Conn.onRetry`, which answers `Outcome.ignored`. A connection that did not
+  advertise still discards every one of them.
+- `Storage.opening` takes the `grease_quic_bit` advertisement, and
+  `Storage.config` sets the machine's flag from the same `TransportParameters`
+  it encodes. `Conn.ownParametersAgree` now asserts the two agree, so a caller
+  that advertises without accepting panics at `installSpaces` instead of closing
+  a peer that greased correctly.
 - `-Dcrypto` is forwarded to `baskingspot/tls` only when set. Unset follows
   tls's own default, so quic and a consumer that also depends on tls resolve
   one shared tls package. Setting `auto`, `native`, `openssl`, `aws-lc`, or
