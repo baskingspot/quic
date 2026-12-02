@@ -423,6 +423,10 @@ pub const Config = struct {
     /// `grease_quic_bit`, which is the timing §3.1 requires: a server must not
     /// clear before processing the client's parameters, and a client may not
     /// clear its first flight at all without a NEW_TOKEN.
+    ///
+    /// It cannot be combined with a preseeded `peer`: those limits carry no
+    /// provenance, so the machine cannot know the peer advertised toward *this*
+    /// connection. `init` refuses the pair.
     grease_outbound: bool = false,
     /// §6.2.1 of RFC 9002: a client that has not seen its peer validate its
     /// address keeps its PTO backoff across acknowledgments. The machine cannot
@@ -999,6 +1003,8 @@ pub fn init(config: Config) Conn {
     // §7.4: with a driver the peer's parameters come from the handshake, and a
     // second source for the same limits is the bug this refuses.
     assert(config.tls == null or config.peer == null);
+    // RFC 9287 §3.1: greasing needs parameters the peer sent on this connection.
+    assert(greaseConfigValid(config.peer, config.grease_outbound));
 
     assert(streamsValid(config.stream_slots, config.streams));
     assert(lossTablesValid(config.loss));
@@ -2126,6 +2132,19 @@ fn installSpace(
 /// Kept as a predicate rather than an inline loop so a test can drive every bad
 /// shape directly: the assertion at `init` is a programmer-error check, and
 /// there is no way to expect a panic in this Zig version.
+/// RFC 9287 §3.1: whether this configuration can grease at all.
+///
+/// A preseeded `Config.peer` is a set of limits a caller handed over before the
+/// handshake — the driverless machine's way of describing a peer. It carries no
+/// provenance, so it cannot say that the peer advertised `grease_quic_bit` on
+/// *this* connection, and clearing the QUIC bit toward it would be a client
+/// greasing its first flight without the NEW_TOKEN §3.1 requires. Greasing is
+/// therefore refused outright for that configuration rather than made to guess;
+/// an embedder that wants it runs a driver and lets the handshake answer.
+fn greaseConfigValid(peer: ?PeerParameters, grease_outbound: bool) bool {
+    return peer == null or !grease_outbound;
+}
+
 fn streamsValid(slots: []const StreamTable.Slot, streams: []const Stream) bool {
     if (slots.len != streams.len) return false;
     for (streams, 0..) |*entry, index| {
@@ -6381,6 +6400,41 @@ test "RFC 9287 §3.1, the QUIC bit is cleared only after the peer offers it" {
     try testing.expect(!plain.clearsQuicBit());
 }
 
+test "RFC 9287 §3.1, greasing requires parameters the peer sent on this connection" {
+    const dcid = [_]u8{ 0xd1, 0xd2 };
+    const client_cid = [_]u8{0xd3};
+    var loss: LossTables = .{};
+    var client: Conn = .init(.{
+        .role = .client,
+        .loss = loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &client_cid,
+        .grease_outbound = true,
+    });
+    try testing.expect(!client.clearsQuicBit());
+
+    // A client's first flight keeps the bit. §3.1 lets it clear only with a
+    // NEW_TOKEN, and this build has none, so the wire byte is the assertion.
+    var datagram: [1400]u8 = undefined;
+    var payload: [16]u8 = undefined;
+    var writer: Writer = .init(&payload);
+    try frame.write(&writer, .{ .ping = {} });
+    const sent = try client.writeFrames(.initial, writer.written(), &datagram, .data(0));
+    try testing.expectEqual(@as(u8, 0x40), datagram[0] & 0x40);
+    try testing.expect(sent > 0);
+
+    // A peer that does not advertise it does not license it either.
+    client.adopt(.{});
+    try testing.expect(!client.clearsQuicBit());
+
+    // And the preseeded configuration is refused at construction, because those
+    // limits cannot say what the peer advertised on this connection.
+    try testing.expect(greaseConfigValid(null, true));
+    try testing.expect(greaseConfigValid(.{ .grease_quic_bit = true }, false));
+    try testing.expect(!greaseConfigValid(.{ .grease_quic_bit = true }, true));
+}
+
 test "RFC 9287 §3.1, a greased packet is accepted by an endpoint that advertised the parameter" {
     const dcid = [_]u8{ 0xca, 0xcb };
     const client_cid = [_]u8{0xcc};
@@ -6392,7 +6446,6 @@ test "RFC 9287 §3.1, a greased packet is accepted by an endpoint that advertise
         .destination_connection_id = &dcid,
         .source_connection_id = &client_cid,
         .grease_outbound = true,
-        .peer = .{ .grease_quic_bit = true },
     });
     var server_loss: LossTables = .{};
     var server: Conn = .init(.{
@@ -6406,6 +6459,11 @@ test "RFC 9287 §3.1, a greased packet is accepted by an endpoint that advertise
         .transport_parameters = identityParameters(.server, &dcid, &dcid),
     });
     installApp(&client, &server, @splat(0xcd), @splat(0xce));
+    // The handshake is what delivers the peer's parameters, and §3.1 makes them
+    // the license to grease. A preseeded `Config.peer` cannot stand in for this:
+    // it says nothing about what the peer advertised on this connection.
+    client.adopt(.{ .grease_quic_bit = true });
+    try testing.expect(client.clearsQuicBit());
 
     var acked: [16]Recovery.SentPacket = undefined;
     var lost: [16]Recovery.SentPacket = undefined;
