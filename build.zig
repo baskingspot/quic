@@ -43,6 +43,8 @@ pub fn build(b: *std.Build) void {
         "TLS crypto backend: unset uses the pinned native default; auto, native, " ++
             "openssl, aws-lc, or boringssl forks the tls package",
     );
+    const stdx_dep = b.dependency("stdx", .{ .target = target, .optimize = optimize });
+
     const tls_dep: ?*std.Build.Dependency = if (no_tls)
         null
     else if (crypto_backend) |backend|
@@ -78,6 +80,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "quic", .module = mod },
                 .{ .name = "quic-tls", .module = driver },
+                .{ .name = "stdx", .module = stdx_dep.module("stdx") },
             },
         });
         break :blk .{ .driver = driver, .io = io };
@@ -143,6 +146,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "quic", .module = mod },
                 .{ .name = "quic-tls", .module = driver_mod },
+                .{ .name = "stdx", .module = stdx_dep.module("stdx") },
             },
         });
         io_test_mod.addAnonymousImport("tls_server_crt", .{

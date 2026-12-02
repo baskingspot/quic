@@ -33,6 +33,11 @@ const Socket = @import("Socket.zig");
 
 const Core = @This();
 
+/// The width of the connection IDs this endpoint issues. One length for every
+/// connection, chosen once, so a datagram's destination ID is a fixed-width
+/// key for the socket's table.
+pub const id_len = 8;
+
 /// Where a connection is in its life. `listening` is a server that has not
 /// met its client, so there is no machine yet; `closed` holds `failure`.
 pub const Phase = enum { listening, handshaking, established, closed };
@@ -146,6 +151,9 @@ storage: Storage,
 phase: Phase = .listening,
 /// Meaningful once `phase` is `closed`.
 failure: Failure = error.ConnectionClosed,
+/// This connection's destination connection ID as the socket's table keys it,
+/// or null while it is not in the table.
+route_key: ?u64 = null,
 /// The machine, built in place by `begin`. The endpoint owns it beside this
 /// core, and neither moves after `begin`.
 conn: *Conn = undefined,
@@ -217,6 +225,9 @@ pub fn begin(self: *Core, config: Conn.Config, first: ?[]u8) Io.ConcurrentError!
     assert(self.phase == .listening);
     // In place: the machine is first used, and so pinned, after this.
     self.conn.* = .init(config);
+    // Before the first datagram: the socket cannot deliver to a connection the
+    // table does not name, and `first` is walked just below.
+    self.socket.register(self, config.source_connection_id);
     self.phase = .handshaking;
     self.received_at = self.clock();
     // No task runs yet, so nothing else can hold the mutex.
@@ -973,6 +984,7 @@ fn sendClose(self: *Core, args: Conn.Close) void {
 /// Record the failure and wake every waiter, so each one returns it.
 fn end(self: *Core, err: Failure) void {
     assert(self.phase != .closed);
+    self.socket.unregister(self);
     self.failure = err;
     self.phase = .closed;
     self.socket.changed.broadcast(self.socket.io);
@@ -1238,6 +1250,8 @@ const LossFixture = struct {
             .connection = &self.core,
             .storage = self.socketStorage(),
             .events = .init(&self.acked, &self.lost),
+            .seed = 0x5EED,
+            .id_len = 1,
         });
         self.core.init(.{
             .socket = &self.socket,
@@ -1256,6 +1270,9 @@ const LossFixture = struct {
         config.streams = &self.streams;
         self.core.conn.* = .init(config);
         try self.core.conn.installSpaces();
+        // The fixture builds its machine by hand rather than through `begin`,
+        // so it registers the same connection ID by hand too.
+        self.socket.register(&self.core, &client_id);
         self.core.phase = .established;
 
         self.server = .init(.{
