@@ -768,9 +768,6 @@ fn replenish(self: *Core) void {
 
 /// Send everything owed, failing the connection on anything but cancelation.
 fn flush(self: *Core) Io.Cancelable!void {
-    // §8.1: below one datagram's worth of budget there is nothing worth writing,
-    // and writing would overshoot it. More arriving is what unblocks it.
-    if (self.amplificationBlocked()) return;
     self.flushOwed() catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => |e| self.fail(e),
@@ -781,10 +778,16 @@ fn flush(self: *Core) Io.Cancelable!void {
 /// updates, stream data, then ACKs.
 fn flushOwed(self: *Core) Failure!void {
     const now = self.clock();
-    while (try self.conn.writeHandshake(self.socket.storage.scratch, self.socket.storage.datagram_out, now)) |length| {
+    // Before the driver is asked, because a message taken cannot be given back.
+    while (self.maySend()) {
+        const length = (try self.conn.writeHandshake(
+            self.socket.storage.scratch,
+            self.socket.storage.datagram_out,
+            now,
+        )) orelse break;
         try self.transmit(length);
     }
-    try self.sendConfirmation(now);
+    if (self.maySend()) try self.sendConfirmation(now);
     if (self.conn.app != null) {
         try self.sendControl(now);
         try self.sendFlowControl(now);
@@ -792,6 +795,7 @@ fn flushOwed(self: *Core) Failure!void {
     }
     var owed: [3]Conn.SpaceId = undefined;
     for (self.conn.acksOwed(&owed)) |id| {
+        if (!self.maySend()) return;
         const length = try self.conn.writeAck(id, self.socket.storage.datagram_out, now);
         if (length == 0) continue;
         try self.transmit(length);
@@ -801,7 +805,7 @@ fn flushOwed(self: *Core) Failure!void {
 /// A server's HANDSHAKE_DONE. The machine says it is owed again when the
 /// packet carrying it is lost (§13.3).
 fn sendConfirmation(self: *Core, now: Conn.Duration) Failure!void {
-    if (!self.sentHasRoom(.app)) return;
+    if (!self.sentHasRoom(.app) or !self.maySend()) return;
     const length = (try self.conn.writeConfirmation(self.socket.storage.datagram_out, now)) orelse return;
     try self.transmit(length);
 }
@@ -812,11 +816,15 @@ fn sendControl(self: *Core, now: Conn.Duration) Failure!void {
         if (!entry.isOpen()) continue;
         if (slot.owe_reset) {
             if (!self.appHasRoom()) return;
+            // Before the flag is cleared: a frame that never left has to stay
+            // owed, or the peer is never told to stop.
+            if (!self.maySend()) return;
             slot.owe_reset = false;
             try self.sendOwed(.{ .reset_stream = idOf(entry) }, now);
         }
         if (slot.owe_stop) {
             if (!self.appHasRoom()) return;
+            if (!self.maySend()) return;
             slot.owe_stop = false;
             try self.sendOwed(.{ .stop_sending = idOf(entry) }, now);
         }
@@ -832,7 +840,7 @@ fn sendOwed(self: *Core, owed: Entry, now: Conn.Duration) Failure!void {
 /// §4.2: the window updates the application's reads made due, and the ones
 /// whose newest copy was lost (§13.3). The machine keeps both.
 fn sendFlowControl(self: *Core, now: Conn.Duration) Failure!void {
-    if (!self.sentHasRoom(.app)) return;
+    if (!self.sentHasRoom(.app) or !self.maySend()) return;
     const storage = &self.socket.storage;
     const out = storage.datagram_out;
     const length = (try self.conn.writeFlowControl(storage.control, storage.scratch, out, now)) orelse return;
@@ -843,7 +851,7 @@ fn sendFlowControl(self: *Core, now: Conn.Duration) Failure!void {
 /// machine until nothing is left that the peer's credit allows (§4.1, §13.3).
 fn sendStreams(self: *Core, now: Conn.Duration) Failure!void {
     const out = self.socket.storage.datagram_out;
-    while (self.sentHasRoom(.app)) {
+    while (self.sentHasRoom(.app) and self.maySend()) {
         var count: usize = 0;
         for (self.conn.streams) |*entry| {
             if (!entry.canSend()) continue;
@@ -915,6 +923,14 @@ fn amplificationBlocked(self: *const Core) bool {
     return budgetBelow(self.conn.amplificationBudget(), self.socket.storage.datagram_out.len);
 }
 
+/// §8.1: whether one more packet may go out. Checked before every packet the
+/// shell builds, not once per flush: a flush can send a handshake flight, a
+/// confirmation, control frames, flow control, stream data, and ACKs, and one
+/// check at the top would let every one after it overshoot the budget.
+fn maySend(self: *const Core) bool {
+    return !self.amplificationBlocked();
+}
+
 /// The decision itself, split out so a test can pin both directions without
 /// standing up a socket. Null is "the limit does not apply", which is most
 /// connections; equal is allowed, because a datagram that fits exactly does not
@@ -951,7 +967,7 @@ fn probe(self: *Core, id: Conn.SpaceId, count: u8, now: Conn.Duration) Failure!v
     if (id != .app and self.conn.replayCrypto(id).len > 0) return self.replayCrypto(id, now);
     var sent: u8 = 0;
     while (sent < @max(count, 1)) : (sent += 1) {
-        if (!self.sentHasRoom(id)) return;
+        if (!self.sentHasRoom(id) or !self.maySend()) return;
         var writer: quic.Writer = .init(self.socket.storage.scratch);
         try frame.write(&writer, .ping);
         const out = self.socket.storage.datagram_out;
@@ -967,7 +983,7 @@ fn replayCrypto(self: *Core, id: Conn.SpaceId, now: Conn.Duration) Failure!void 
     const chunk = self.socket.storage.datagram_out.len - crypto_overhead;
     var offset: usize = 0;
     while (offset < bytes.len) : (offset += chunk) {
-        if (!self.sentHasRoom(id)) return;
+        if (!self.sentHasRoom(id) or !self.maySend()) return;
         var writer: quic.Writer = .init(self.socket.storage.scratch);
         try frame.write(&writer, .{ .crypto = .{
             .offset = offset,
@@ -989,6 +1005,7 @@ fn padded(self: *Core, id: Conn.SpaceId, writer: *const quic.Writer) []const u8 
 /// Send a lost 1-RTT packet's owed frame again, in one new packet, under the
 /// same record, if it still means something.
 fn resend(self: *Core, number: u64, now: Conn.Duration) Failure!void {
+    if (!self.maySend()) return;
     const index = self.findRecord(number) orelse return;
     const entry = self.storage.records[index].entry.?;
     self.storage.records[index] = .{};
@@ -1112,8 +1129,13 @@ fn idleDeadline(self: *const Core) ?Conn.Duration {
 /// deadline, whichever is first.
 fn nextTimeout(self: *Core) Io.Timeout {
     var at = self.idleDeadline();
-    const due = self.recovery.deadline(self.conn.recoveryOptions());
-    if (due.kind != .none) at = if (at) |idle| @min(idle, due.at) else due.at;
+    // §6.2.2.1: a server that cannot send must not probe, so a recovery deadline
+    // it is not allowed to act on must not wake it either. Without this, `turn`
+    // returns an expired deadline every time and the send task spins.
+    if (self.maySend()) {
+        const due = self.recovery.deadline(self.conn.recoveryOptions());
+        if (due.kind != .none) at = if (at) |idle| @min(idle, due.at) else due.at;
+    }
     const deadline = at orelse return .none;
     return .{ .deadline = .{
         .raw = self.socket.origin.addDuration(.fromNanoseconds(@intCast(deadline))),
