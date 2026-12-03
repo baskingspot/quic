@@ -52,6 +52,10 @@ pub const Failure = error{
     /// §10.1: nothing arrived for the idle timeout, so the connection is
     /// discarded without a word.
     IdleTimeout,
+    /// §6.2: the server answered Version Negotiation with a list that does not
+    /// hold the version this client offered, so the attempt is abandoned. There
+    /// is nothing to send: the connection never existed.
+    VersionNegotiation,
 } || Conn.Error || Io.net.Socket.ReceiveError;
 
 /// Who holds a stream slot. Exhaustive: a slot is never both pending and held.
@@ -122,6 +126,9 @@ pub const Storage = struct {
     /// Scratch for the first Initial's two connection IDs.
     connection_ids: []u8 = &.{},
     adopted_id: []u8 = &.{},
+    /// §17.2.5: where a Retry's token and Source Connection ID are copied, so
+    /// they outlive the datagram they arrived in. Empty until a client sets it.
+    retry_storage: []u8 = &.{},
     original_id: []u8 = &.{},
     own_id: []u8 = &.{},
     parameter_bytes: []u8 = &.{},
@@ -471,6 +478,19 @@ pub fn turn(self: *Core) Io.Cancelable!?Io.Timeout {
 /// Walk one datagram, every packet in it (§12.2), then settle what changed.
 pub fn onDatagram(self: *Core, data: []u8) void {
     const now = self.clock();
+    // §17.2.5 and §6.2: a Retry and a Version Negotiation packet answer the
+    // flight this endpoint sent; they are not packets the connection opens, and
+    // the walk below would drop them as unreadable. Only while the attempt is
+    // live: afterward they are stale and belong in the bin either way.
+    // A client, and only a client: §17.2.5.1 has a server sending Retry and
+    // never receiving one, and §6.2's Version Negotiation is the answer to a
+    // client's choice of version. A server that intercepted either would tear
+    // down its own handshake on a packet any peer can send.
+    if (self.phase == .handshaking and self.conn.role == .client) {
+        self.onSetupResponse(data, now) catch |err| return self.fail(err);
+        if (self.phase == .closed) return;
+    }
+
     var walk: Conn.Datagram = .init(data);
     while (true) {
         const opened = walk.next(
@@ -488,6 +508,69 @@ pub fn onDatagram(self: *Core, data: []u8) void {
     }
     self.settle();
 }
+
+/// The two datagrams that are answers to the attempt rather than packets in it,
+/// handled before the walk sees them.
+///
+/// §6.2: a Version Negotiation packet is discarded if any packet from the server
+/// has been processed, and if it lists the version this client chose. Otherwise
+/// the attempt is abandoned — this build implements one version and §6.2 leaves
+/// switching to a future specification, which `connection_setup` refuses to
+/// express.
+///
+/// §17.2.5: a Retry rekeys the Initial space and hands the client the token and
+/// the name to use from then on. The machine keeps the ClientHello, so the
+/// flight goes out again under the new keys without asking the driver for it.
+fn onSetupResponse(self: *Core, data: []u8, now: Conn.Duration) Failure!void {
+    switch (setupResponse(data) orelse return) {
+        .version_negotiation => |*response| switch (try self.conn.onVersionNegotiation(response)) {
+            // §6.2: ignored when the server has said something else first, or
+            // when the list holds the version this client offered. The machine
+            // keeps that state, so it answers rather than a timestamp.
+            .ignore => return,
+            .abandon => return error.VersionNegotiation,
+        },
+        .retry => |*retry| {
+            const outcome = self.conn.onRetry(retry, data) catch |err| switch (err) {
+                // §17.2.5.2: "Clients MUST discard Retry packets that have a
+                // Retry Integrity Tag that cannot be validated." An empty token
+                // and a Retry too large for this endpoint's buffer are the same
+                // kind of packet: thrown away, with the attempt still running.
+                error.IntegrityCheckFailed, error.EmptyToken, error.NoSpace => return,
+                else => return err,
+            };
+            switch (outcome) {
+                // Not ours, or late. The connection waits.
+                .ignored => return,
+                .accepted => return self.replayCrypto(.initial, now),
+            }
+        },
+    }
+}
+
+/// The datagrams that answer this endpoint's attempt rather than join it:
+/// §6.2's Version Negotiation and §17.2.5's Retry. `null` is everything else,
+/// which is every packet the connection is meant to open and every packet it is
+/// meant to drop for its own reasons.
+///
+/// Pure, and split out so a test can pin which datagrams get intercepted without
+/// standing up a socket. A datagram that does not parse is `null` on purpose:
+/// the walk below is where a malformed packet belongs, and it already knows how
+/// to say so.
+fn setupResponse(data: []const u8) ?SetupResponse {
+    const invariant = quic.packet.parseInvariant(data) catch return null;
+    if (invariant.version == .negotiation) {
+        return .{ .version_negotiation = quic.packet.parseVersionNegotiation(invariant) catch return null };
+    }
+    const kind: quic.packet.Kind = @fromBackingInt(@intCast((invariant.first >> 4) & 0x03));
+    if (kind != .retry) return null;
+    return .{ .retry = quic.packet.parseRetry(invariant) catch return null };
+}
+
+const SetupResponse = union(enum) {
+    version_negotiation: quic.packet.VersionNegotiation,
+    retry: quic.packet.Retry,
+};
 
 /// Act on one opened packet: what its ACK cleared and lost, the streams it
 /// changed, and the frames the machine handed back.
@@ -1015,8 +1098,9 @@ fn writeStop(writer: *quic.Writer, entry: *Conn.Stream) Failure!bool {
 pub fn fail(self: *Core, err: Failure) void {
     if (self.phase == .closed) return;
     switch (err) {
-        // §10.2.2 and §10.1: a draining or idle connection sends nothing.
-        error.ConnectionClosed, error.IdleTimeout => {},
+        // §10.2.2, §10.1, and §6.2: a draining connection, an idle one, and a
+        // failed attempt all send nothing.
+        error.ConnectionClosed, error.IdleTimeout, error.VersionNegotiation => {},
         else => self.sendClose(.{ .error_code = self.transportCode(err) }),
     }
     self.end(err);
@@ -1194,8 +1278,11 @@ const LossFixture = struct {
     records: [8]Record = undefined,
     parameter_bytes: [2][64]u8 = undefined,
 
-    const client_id = [_]u8{0xc1};
-    const server_id = [_]u8{0x5e};
+    // Storage, not constants: `Conn` borrows these for the life of the test, so
+    // they have to outlive `init`'s frame. As locals they were read from a dead
+    // stack frame that happened not to have been overwritten yet.
+    client_id: [1]u8 = undefined,
+    server_id: [1]u8 = undefined,
     const secrets: [4][32]u8 = .{ @splat(0x11), @splat(0x22), @splat(0x33), @splat(0x44) };
 
     fn loss(self: *LossFixture, side: usize, shared: *Recovery) Conn.Loss {
@@ -1254,6 +1341,8 @@ const LossFixture = struct {
     }
 
     fn init(self: *LossFixture) !void {
+        self.client_id = .{0xc1};
+        self.server_id = .{0x5e};
         self.threaded = .init(testing.allocator, .{});
         errdefer self.threaded.deinit();
         const io = self.threaded.io();
@@ -1266,12 +1355,12 @@ const LossFixture = struct {
         // Each stub stands in for TLS: the same secrets on both ends, and the
         // other end's transport parameters. The server grants one stream of
         // each kind, and a 64-byte window on one.
-        const client_parameters = self.encode(0, .client, .{ .initial_source_connection_id = &client_id });
+        const client_parameters = self.encode(0, .client, .{ .initial_source_connection_id = &self.client_id });
         const both: quic.handshake.Secrets = .{ .client = &secrets[0], .server = &secrets[1] };
         const app: quic.handshake.Secrets = .{ .client = &secrets[2], .server = &secrets[3] };
         const server_parameters = self.encode(1, .server, .{
-            .original_destination_connection_id = &server_id,
-            .initial_source_connection_id = &server_id,
+            .original_destination_connection_id = &self.server_id,
+            .initial_source_connection_id = &self.server_id,
             // Room for the 64-byte ring and a frame header: the connection
             // window is spent on headers too, so exactly 64 would split the
             // write across two packets.
@@ -1320,7 +1409,7 @@ const LossFixture = struct {
             .pool = no_pool,
             .peer_streams = .{},
         });
-        var config = Conn.clientConfig(&server_id, &client_id, self.loss(0, &self.client_loss));
+        var config = Conn.clientConfig(&self.server_id, &self.client_id, self.loss(0, &self.client_loss));
         config.tls = self.client_stub.driver();
         config.transport_parameters = client_parameters;
         config.stream_slots = &self.stream_slots;
@@ -1329,15 +1418,15 @@ const LossFixture = struct {
         try self.core.conn.installSpaces();
         // The fixture builds its machine by hand rather than through `begin`,
         // so it registers the same connection ID by hand too.
-        self.socket.register(&self.core, &client_id);
+        self.socket.register(&self.core, &self.client_id);
         self.core.phase = .established;
 
         self.server = .init(.{
             .role = .server,
             .loss = self.loss(1, &self.server_loss),
-            .original_destination_connection_id = &server_id,
-            .destination_connection_id = &client_id,
-            .source_connection_id = &server_id,
+            .original_destination_connection_id = &self.server_id,
+            .destination_connection_id = &self.client_id,
+            .source_connection_id = &self.server_id,
             .tls = self.server_stub.driver(),
             .stream_slots = &self.server_stream_slots,
             .streams = &self.server_streams,
@@ -1546,6 +1635,136 @@ fn expectSettled(slot: *Slot) !void {
     const state = slot.changed.state.load(.monotonic);
     try testing.expectEqual(@as(u16, 0), state.waiters);
     try testing.expectEqual(@as(u16, 0), state.signals);
+}
+
+test "RFC 9000 §6.2 and §17.2.5, only a Retry or a Version Negotiation is intercepted" {
+    const dcid = [_]u8{ 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98 };
+    const scid = [_]u8{ 0x99, 0x9a };
+
+    // §17.2: an ordinary Initial is a packet the walk sees, not an answer.
+    var initial: [64]u8 = undefined;
+    var writer: quic.Writer = .init(&initial);
+    _ = try quic.packet.writeLong(&writer, .{
+        .kind = .initial,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &scid,
+        .packet_number_len = 1,
+        .body_len = 32,
+    });
+    try testing.expect(setupResponse(writer.written()) == null);
+
+    // §6.2: a Version Negotiation packet, which carries no version and no type.
+    var negotiation: [64]u8 = undefined;
+    writer = .init(&negotiation);
+    try quic.packet.writeVersionNegotiation(&writer, .{
+        .destination_connection_id = &scid,
+        .source_connection_id = &dcid,
+        .versions = &.{.v1},
+    });
+    try testing.expect(setupResponse(writer.written()).? == .version_negotiation);
+
+    // §17.2.5: a Retry, tagged against the connection ID the client invented.
+    var retry: [128]u8 = undefined;
+    const length = try quic.connection_setup.Retry.write(&retry, &dcid, .{
+        .destination_connection_id = &scid,
+        .source_connection_id = &dcid,
+        .token = "t",
+    });
+    try testing.expect(setupResponse(retry[0..length]).? == .retry);
+
+    // Anything the parser cannot read is the walk's business, not this one's.
+    try testing.expect(setupResponse(&.{}) == null);
+    try testing.expect(setupResponse(&.{ 0x00, 0x01, 0x02 }) == null);
+}
+
+test "RFC 9000 §17.2.5.2, a Retry the client must discard leaves the attempt alone" {
+    const f = &loss_fixture;
+    f.* = .{};
+    try f.init();
+    defer f.deinit();
+
+    f.core.phase = .handshaking;
+    var retry_storage: [256]u8 = undefined;
+    f.core.conn.retry_storage = &retry_storage;
+    const original = f.core.conn.destination_connection_id;
+    const original_token = f.core.conn.token;
+
+    // A correctly addressed Retry with one bit of its tag flipped: "Clients MUST
+    // discard Retry packets that have a Retry Integrity Tag that cannot be
+    // validated." Discarded means the name and token are untouched, and the
+    // connection is not closed.
+    const retry_scid = [_]u8{ 0x7e, 0x7f };
+    var bytes: [256]u8 = undefined;
+    const length = try quic.connection_setup.Retry.write(&bytes, original, .{
+        .destination_connection_id = f.core.conn.source_connection_id,
+        .source_connection_id = &retry_scid,
+        .token = "retry-token",
+    });
+    bytes[length - 1] ^= 0x01;
+    f.core.onDatagram(bytes[0..length]);
+
+    try testing.expectEqualSlices(u8, original, f.core.conn.destination_connection_id);
+    try testing.expectEqualStrings(original_token, f.core.conn.token);
+    try testing.expect(f.core.phase != .closed);
+}
+
+test "RFC 9000 §6.2, a Version Negotiation packet with no common version ends the attempt" {
+    const f = &loss_fixture;
+    f.* = .{};
+    try f.init();
+    defer f.deinit();
+
+    f.core.phase = .handshaking;
+    var bytes: [64]u8 = undefined;
+    var writer: quic.Writer = .init(&bytes);
+    try quic.packet.writeVersionNegotiation(&writer, .{
+        .destination_connection_id = f.core.conn.source_connection_id,
+        .source_connection_id = f.core.conn.destination_connection_id,
+        // A version this build has never heard of, and not the one it chose.
+        .versions = &.{@fromBackingInt(@intCast(0x0a0a0a0a))},
+    });
+    f.core.onDatagram(writer.written());
+
+    // §6.2: the client abandons the attempt. Nothing goes on the wire, because
+    // the connection never existed.
+    try testing.expectEqual(Core.Phase.closed, f.core.phase);
+    try testing.expect(f.core.failure == error.VersionNegotiation);
+}
+
+test "RFC 9000 §17.2.5, a Retry reaches the client through the endpoint's peek" {
+    const f = &loss_fixture;
+    f.* = .{};
+    try f.init();
+    defer f.deinit();
+
+    // The fixture leaves its machine established; a Retry answers an attempt, so
+    // put it back to one and give it the storage the endpoint reserves.
+    f.core.phase = .handshaking;
+    // The same reservation `Sizing` makes for a client core.
+    var retry_storage: [256]u8 = undefined;
+    f.core.conn.retry_storage = &retry_storage;
+
+    // §17.2.5.1: the tag covers the connection ID the client invented, which is
+    // still the one it is addressing until a Retry arrives.
+    const retry_scid = [_]u8{ 0x7a, 0x7b, 0x7c, 0x7d };
+    var bytes: [256]u8 = undefined;
+    const length = try quic.connection_setup.Retry.write(
+        &bytes,
+        f.core.conn.destination_connection_id,
+        .{
+            .destination_connection_id = f.core.conn.source_connection_id,
+            .source_connection_id = &retry_scid,
+            .token = "retry-token",
+        },
+    );
+
+    f.core.onDatagram(bytes[0..length]);
+
+    // §17.2.5.3: the attempt continues under the name the server chose and the
+    // token it gave. The phase is not the assertion here — the fixture's machine
+    // already holds both key spaces, so `settle` promotes it either way.
+    try testing.expectEqualSlices(u8, &retry_scid, f.core.conn.destination_connection_id);
+    try testing.expectEqualStrings("retry-token", f.core.conn.token);
 }
 
 test "a reclaimed slot's held writer returns StreamClosed" {
