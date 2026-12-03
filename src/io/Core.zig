@@ -912,8 +912,16 @@ fn onTimers(self: *Core) Io.Cancelable!void {
 /// the end and can never overshoot; the alternative is knowing a packet's size
 /// before building it, and the size is not known until a frame has been packed.
 fn amplificationBlocked(self: *const Core) bool {
-    const budget = self.conn.amplificationBudget() orelse return false;
-    return budget < self.socket.storage.datagram_out.len;
+    return budgetBelow(self.conn.amplificationBudget(), self.socket.storage.datagram_out.len);
+}
+
+/// The decision itself, split out so a test can pin both directions without
+/// standing up a socket. Null is "the limit does not apply", which is most
+/// connections; equal is allowed, because a datagram that fits exactly does not
+/// overshoot.
+fn budgetBelow(budget: ?u64, datagram: usize) bool {
+    const remaining = budget orelse return false;
+    return remaining < datagram;
 }
 
 fn pollRecovery(self: *Core, now: Conn.Duration) Failure!void {
@@ -1569,6 +1577,21 @@ fn expectSettled(slot: *Slot) !void {
     const state = slot.changed.state.load(.monotonic);
     try testing.expectEqual(@as(u16, 0), state.waiters);
     try testing.expectEqual(@as(u16, 0), state.signals);
+}
+
+test "RFC 9000 §8.1, the budget blocks a send only when it cannot fit a datagram" {
+    const datagram: usize = 1500;
+    // No limit at all: a client, or a server whose peer has proved it can
+    // receive. Nothing is withheld.
+    try testing.expect(!budgetBelow(null, datagram));
+    // Below one datagram: write nothing, because the packet about to be built
+    // might not fit and the size is not known until it is built.
+    try testing.expect(budgetBelow(0, datagram));
+    try testing.expect(budgetBelow(datagram - 1, datagram));
+    // Exactly one datagram fits, and refusing it would strand a connection that
+    // has budget for the very packet it needs to send.
+    try testing.expect(!budgetBelow(datagram, datagram));
+    try testing.expect(!budgetBelow(datagram + 1, datagram));
 }
 
 test "a reclaimed slot's held writer returns StreamClosed" {
