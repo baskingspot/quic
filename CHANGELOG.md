@@ -7,6 +7,12 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- `quic-io` handles the two datagrams that answer a connection attempt rather
+  than join it. A Retry (§17.2.5) rekeys the Initial space and sends the
+  ClientHello again under the token and the new name; a Version Negotiation
+  packet (§6.2) is ignored once any packet has been processed or when it lists
+  the version this client offered, and otherwise ends the attempt with
+  `error.VersionNegotiation` and nothing on the wire.
 - `frame.Frame.datagram` carries RFC 9221 DATAGRAM frames (types 0x30 and
   0x31), and `TransportParameters.max_datagram_frame_size` (0x20) advertises the
   largest one this endpoint will receive. A DATAGRAM arriving in any space but
