@@ -126,6 +126,9 @@ pub const Storage = struct {
     /// Scratch for the first Initial's two connection IDs.
     connection_ids: []u8 = &.{},
     adopted_id: []u8 = &.{},
+    /// §17.2.5: where a Retry's token and Source Connection ID are copied, so
+    /// they outlive the datagram they arrived in. Empty until a client sets it.
+    retry_storage: []u8 = &.{},
     original_id: []u8 = &.{},
     own_id: []u8 = &.{},
     parameter_bytes: []u8 = &.{},
@@ -516,11 +519,12 @@ pub fn onDatagram(self: *Core, data: []u8) void {
 /// flight goes out again under the new keys without asking the driver for it.
 fn onSetupResponse(self: *Core, data: []u8, now: Conn.Duration) Failure!void {
     switch (setupResponse(data) orelse return) {
-        .version_negotiation => |*response| {
-            switch (quic.connection_setup.VersionNegotiation.handle(response, .v1, self.received_at != 0)) {
-                .ignore => return,
-                .abandon => return error.VersionNegotiation,
-            }
+        .version_negotiation => |*response| switch (try self.conn.onVersionNegotiation(response)) {
+            // §6.2: ignored when the server has said something else first, or
+            // when the list holds the version this client offered. The machine
+            // keeps that state, so it answers rather than a timestamp.
+            .ignore => return,
+            .abandon => return error.VersionNegotiation,
         },
         .retry => |*retry| switch (try self.conn.onRetry(retry, data)) {
             // §17.2.5.2: not ours, late, or badly tagged. The connection waits.

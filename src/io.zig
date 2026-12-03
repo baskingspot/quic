@@ -135,6 +135,13 @@ const own_id_len = Core.id_len;
 /// Room for this endpoint's encoded transport parameters.
 const parameter_capacity = 256;
 
+/// §17.2.5: a Retry's token and the Source Connection ID it names, copied out of
+/// the datagram because the caller reuses that buffer. A token is opaque and
+/// unbounded on the wire, so this is the largest one this endpoint will accept:
+/// a Retry that does not fit is `error.NoSpace`, the same answer a caller gets
+/// from `Conn.Config.retry_storage`.
+const retry_capacity = 256;
+
 /// Every buffer an endpoint needs, sized from `limits`. Loss recovery, TLS,
 /// crypto, connection IDs, parameter bytes, sent-frame records, and stream
 /// tables have a per-connection dimension. Datagram and frame scratch stays
@@ -290,6 +297,10 @@ pub fn Sizing(comptime limits_given: SizingLimits) type {
         crypto_sent: [connections][2][limits_given.crypto]u8 = undefined,
         connection_ids: [connections][2 * max_connection_id]u8 = undefined,
         adopted_id: [connections][max_connection_id]u8 = undefined,
+        /// §17.2.5: the token and name a Retry handed this client. Outlives the
+        /// datagram they arrived in, because every later Initial carries the
+        /// token.
+        retry_storage: [connections][retry_capacity]u8 = undefined,
         original_id: [connections][own_id_len]u8 = undefined,
         own_id: [connections][own_id_len]u8 = undefined,
         parameter_bytes: [connections][parameter_capacity]u8 = undefined,
@@ -377,6 +388,7 @@ pub fn Sizing(comptime limits_given: SizingLimits) type {
                 .crypto_sent = self.cryptoSent(index),
                 .connection_ids = &self.connection_ids[index],
                 .adopted_id = &self.adopted_id[index],
+                .retry_storage = &self.retry_storage[index],
                 .original_id = &self.original_id[index],
                 .own_id = &self.own_id[index],
                 .parameter_bytes = &self.parameter_bytes[index],
@@ -619,6 +631,7 @@ pub fn Endpoint(comptime S: type) type {
                 Conn.clientConfig(storage.original_id, storage.own_id, sizing.loss(index)),
             );
             config_conn.connection_id_storage = storage.adopted_id;
+            config_conn.retry_storage = storage.retry_storage;
             config_conn.transport_parameters = try self.encode(index, parameters, .client);
             // RFC 9287 §3: the obligation to accept a clear QUIC bit follows the
             // parameter we just advertised, so the two are set from one value.
@@ -1408,15 +1421,27 @@ test "RFC 9287 §3.1, the greasing coin uses the low bit" {
     try testing.expect(coinFrom(0xff));
 }
 
+test "RFC 9000 §17.2.5, a client endpoint reserves room for a Retry" {
+    // A Retry's token and name have to outlive the datagram they arrived in,
+    // because every later Initial carries the token. Nothing issues a Retry in
+    // this build yet, so without a reservation the first one a real server sent
+    // would fail with `error.NoSpace` — which is what happened before this
+    // buffer existed.
+    var sizing: Sizing(.{ .connections = 4 }) = undefined;
+    for (0..4) |index| {
+        try testing.expectEqual(retry_capacity, sizing.coreStorage(index).retry_storage.len);
+    }
+}
+
 test "SizingLimits.connections reserves four connections" {
     const one = Sizing(.{});
     const four = Sizing(.{ .connections = 4 });
-    try testing.expectEqual(51136, @sizeOf(Endpoint(one)));
+    try testing.expectEqual(51408, @sizeOf(Endpoint(one)));
     try testing.expectEqual(26032, one.listenBytes(411));
     try testing.expectEqual(27016, one.connect_bytes);
     try testing.expectEqual(33408, one.allocation_bytes);
 
-    try testing.expectEqual(150432, @sizeOf(Endpoint(four)));
+    try testing.expectEqual(151520, @sizeOf(Endpoint(four)));
     try testing.expectEqual(110824, four.listenBytes(411));
     try testing.expectEqual(115984, four.connect_bytes);
     try testing.expectEqual(129248, four.allocation_bytes);
