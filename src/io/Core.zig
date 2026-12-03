@@ -482,7 +482,11 @@ pub fn onDatagram(self: *Core, data: []u8) void {
     // flight this endpoint sent; they are not packets the connection opens, and
     // the walk below would drop them as unreadable. Only while the attempt is
     // live: afterward they are stale and belong in the bin either way.
-    if (self.phase == .handshaking) {
+    // A client, and only a client: §17.2.5.1 has a server sending Retry and
+    // never receiving one, and §6.2's Version Negotiation is the answer to a
+    // client's choice of version. A server that intercepted either would tear
+    // down its own handshake on a packet any peer can send.
+    if (self.phase == .handshaking and self.conn.role == .client) {
         self.onSetupResponse(data, now) catch |err| return self.fail(err);
         if (self.phase == .closed) return;
     }
@@ -526,10 +530,20 @@ fn onSetupResponse(self: *Core, data: []u8, now: Conn.Duration) Failure!void {
             .ignore => return,
             .abandon => return error.VersionNegotiation,
         },
-        .retry => |*retry| switch (try self.conn.onRetry(retry, data)) {
-            // §17.2.5.2: not ours, late, or badly tagged. The connection waits.
-            .ignored => return,
-            .accepted => return self.replayCrypto(.initial, now),
+        .retry => |*retry| {
+            const outcome = self.conn.onRetry(retry, data) catch |err| switch (err) {
+                // §17.2.5.2: "Clients MUST discard Retry packets that have a
+                // Retry Integrity Tag that cannot be validated." An empty token
+                // and a Retry too large for this endpoint's buffer are the same
+                // kind of packet: thrown away, with the attempt still running.
+                error.IntegrityCheckFailed, error.EmptyToken, error.NoSpace => return,
+                else => return err,
+            };
+            switch (outcome) {
+                // Not ours, or late. The connection waits.
+                .ignored => return,
+                .accepted => return self.replayCrypto(.initial, now),
+            }
         },
     }
 }
