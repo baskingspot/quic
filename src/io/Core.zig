@@ -1278,8 +1278,11 @@ const LossFixture = struct {
     records: [8]Record = undefined,
     parameter_bytes: [2][64]u8 = undefined,
 
-    const client_id = [_]u8{0xc1};
-    const server_id = [_]u8{0x5e};
+    // Storage, not constants: `Conn` borrows these for the life of the test, so
+    // they have to outlive `init`'s frame. As locals they were read from a dead
+    // stack frame that happened not to have been overwritten yet.
+    client_id: [1]u8 = undefined,
+    server_id: [1]u8 = undefined,
     const secrets: [4][32]u8 = .{ @splat(0x11), @splat(0x22), @splat(0x33), @splat(0x44) };
 
     fn loss(self: *LossFixture, side: usize, shared: *Recovery) Conn.Loss {
@@ -1338,6 +1341,8 @@ const LossFixture = struct {
     }
 
     fn init(self: *LossFixture) !void {
+        self.client_id = .{0xc1};
+        self.server_id = .{0x5e};
         self.threaded = .init(testing.allocator, .{});
         errdefer self.threaded.deinit();
         const io = self.threaded.io();
@@ -1350,12 +1355,12 @@ const LossFixture = struct {
         // Each stub stands in for TLS: the same secrets on both ends, and the
         // other end's transport parameters. The server grants one stream of
         // each kind, and a 64-byte window on one.
-        const client_parameters = self.encode(0, .client, .{ .initial_source_connection_id = &client_id });
+        const client_parameters = self.encode(0, .client, .{ .initial_source_connection_id = &self.client_id });
         const both: quic.handshake.Secrets = .{ .client = &secrets[0], .server = &secrets[1] };
         const app: quic.handshake.Secrets = .{ .client = &secrets[2], .server = &secrets[3] };
         const server_parameters = self.encode(1, .server, .{
-            .original_destination_connection_id = &server_id,
-            .initial_source_connection_id = &server_id,
+            .original_destination_connection_id = &self.server_id,
+            .initial_source_connection_id = &self.server_id,
             // Room for the 64-byte ring and a frame header: the connection
             // window is spent on headers too, so exactly 64 would split the
             // write across two packets.
@@ -1404,7 +1409,7 @@ const LossFixture = struct {
             .pool = no_pool,
             .peer_streams = .{},
         });
-        var config = Conn.clientConfig(&server_id, &client_id, self.loss(0, &self.client_loss));
+        var config = Conn.clientConfig(&self.server_id, &self.client_id, self.loss(0, &self.client_loss));
         config.tls = self.client_stub.driver();
         config.transport_parameters = client_parameters;
         config.stream_slots = &self.stream_slots;
@@ -1413,15 +1418,15 @@ const LossFixture = struct {
         try self.core.conn.installSpaces();
         // The fixture builds its machine by hand rather than through `begin`,
         // so it registers the same connection ID by hand too.
-        self.socket.register(&self.core, &client_id);
+        self.socket.register(&self.core, &self.client_id);
         self.core.phase = .established;
 
         self.server = .init(.{
             .role = .server,
             .loss = self.loss(1, &self.server_loss),
-            .original_destination_connection_id = &server_id,
-            .destination_connection_id = &client_id,
-            .source_connection_id = &server_id,
+            .original_destination_connection_id = &self.server_id,
+            .destination_connection_id = &self.client_id,
+            .source_connection_id = &self.server_id,
             .tls = self.server_stub.driver(),
             .stream_slots = &self.server_stream_slots,
             .streams = &self.server_streams,
@@ -1670,6 +1675,42 @@ test "RFC 9000 §6.2 and §17.2.5, only a Retry or a Version Negotiation is inte
     // Anything the parser cannot read is the walk's business, not this one's.
     try testing.expect(setupResponse(&.{}) == null);
     try testing.expect(setupResponse(&.{ 0x00, 0x01, 0x02 }) == null);
+}
+
+test "RFC 9000 §17.2.5, a Retry reaches the client through the endpoint's peek" {
+    const f = &loss_fixture;
+    f.* = .{};
+    try f.init();
+    defer f.deinit();
+
+    // The fixture leaves its machine established; a Retry answers an attempt, so
+    // put it back to one and give it the storage the endpoint reserves.
+    f.core.phase = .handshaking;
+    // The same reservation `Sizing` makes for a client core.
+    var retry_storage: [256]u8 = undefined;
+    f.core.conn.retry_storage = &retry_storage;
+
+    // §17.2.5.1: the tag covers the connection ID the client invented, which is
+    // still the one it is addressing until a Retry arrives.
+    const retry_scid = [_]u8{ 0x7a, 0x7b, 0x7c, 0x7d };
+    var bytes: [256]u8 = undefined;
+    const length = try quic.connection_setup.Retry.write(
+        &bytes,
+        f.core.conn.destination_connection_id,
+        .{
+            .destination_connection_id = f.core.conn.source_connection_id,
+            .source_connection_id = &retry_scid,
+            .token = "retry-token",
+        },
+    );
+
+    f.core.onDatagram(bytes[0..length]);
+
+    // §17.2.5.3: the attempt continues under the name the server chose and the
+    // token it gave. The phase is not the assertion here — the fixture's machine
+    // already holds both key spaces, so `settle` promotes it either way.
+    try testing.expectEqualSlices(u8, &retry_scid, f.core.conn.destination_connection_id);
+    try testing.expectEqualStrings("retry-token", f.core.conn.token);
 }
 
 test "a reclaimed slot's held writer returns StreamClosed" {
