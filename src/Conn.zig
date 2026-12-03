@@ -936,10 +936,10 @@ send_streams: PeerStreamLimits = .{},
 /// The peer's `max_ack_delay`, which bounds a reported delay once the handshake
 /// is confirmed (§5.3 of RFC 9002).
 max_ack_delay: Duration = 0,
-/// §8.1: the bytes every packet this endpoint has received added up to, and the
-/// bytes it has sent. The pair is what the three-times budget is measured from,
-/// so each is counted where the bytes cross the boundary: `open` for a packet
-/// that arrived, `sealFrames` for one that left.
+/// §8.1: the bytes every datagram this endpoint has received added up to, and
+/// the bytes it has sent. The pair is what the three-times budget is measured
+/// from, so each is counted where the bytes cross the boundary: once per
+/// datagram by `onDatagramReceived`, and per packet by `sealFrames`.
 bytes_received: u64 = 0,
 bytes_sent: u64 = 0,
 /// §6.2.1 of RFC 9002: a client that has not seen its peer validate its address
@@ -1202,6 +1202,7 @@ pub fn feed(
     // §10.2.1 and §10.2.2: a connection that has closed, either way, processes
     // no more frames. The caller decides whether to answer with its close again.
     if (self.state != .open) return error.Closed;
+    self.onDatagramReceived(datagram.len);
 
     const raw = try self.open(try self.locate(datagram), plaintext);
     const opened = try self.finish(raw, frames, stream_events, events, now);
@@ -1311,10 +1312,6 @@ const Raw = struct {
 /// Unprotect one packet and account for it: the packet number, the received
 /// range, and the key discards §17.2.2.1 orders.
 fn open(self: *Conn, at: Located, plaintext: []u8) Error!Raw {
-    // §8.1: what the budget is measured against. Counted before the tag is
-    // checked, because the bytes arrived whether or not they were authentic:
-    // an attacker who wants credit for them has to send them.
-    self.bytes_received += at.bytes.len;
     const space = try self.spaceFor(at.id);
 
     const opened = try protection.openPacket(
@@ -1749,6 +1746,10 @@ pub const Datagram = struct {
         conn.pin();
         // The same rule as `feed`: a closed connection walks nothing.
         if (conn.state != .open) return error.Closed;
+
+        // §8.1: the first packet of a walk is the first packet of a datagram, so
+        // this is where the whole thing is counted, opening or not.
+        if (self.cursor.pos == 0) conn.onDatagramReceived(self.bytes.len);
 
         while (self.cursor.remaining() > 0) {
             const rest = self.bytes[self.cursor.pos..];
@@ -3315,6 +3316,19 @@ fn rekeyInitial(self: *Conn, destination_connection_id: []const u8) void {
 pub fn onPeerAddressValidated(self: *Conn) void {
     self.pin();
     self.peer_address_validated = true;
+}
+
+/// §8.1: one datagram arrived, so the budget grows by its whole length.
+///
+/// "Servers MUST count all of the payload bytes received in datagrams that are
+/// uniquely attributed to a single connection. This includes datagrams that
+/// contain packets that are successfully processed and datagrams that contain
+/// packets that are all discarded." So this is per datagram and not per packet,
+/// and a datagram that opens nothing still counts. Called once for each, by
+/// `feed` and by the first `Datagram.next` of a walk.
+pub fn onDatagramReceived(self: *Conn, bytes: u64) void {
+    self.pin();
+    self.bytes_received +|= bytes;
 }
 
 /// The bytes the application has taken out of every receive ring. §4.2 ties the
@@ -6468,6 +6482,39 @@ test "RFC 9287 §3.1, the QUIC bit is cleared only after the peer offers it" {
     });
     plain.adopt(.{ .grease_quic_bit = true });
     try testing.expect(!plain.clearsQuicBit());
+}
+
+test "RFC 9000 §8.1, a datagram that opens nothing still buys budget" {
+    const dcid = [_]u8{ 0xe4, 0xe5 };
+    var loss: LossTables = .{};
+    var server: Conn = .init(.{
+        .role = .server,
+        .loss = loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &.{0xe6},
+        .source_connection_id = &dcid,
+        .peer_address_validated = false,
+    });
+
+    var acked: [8]Recovery.SentPacket = undefined;
+    var lost: [8]Recovery.SentPacket = undefined;
+    var report: Recovery.Events = .init(&acked, &lost);
+    var stream_events: [8]StreamEvent = undefined;
+    var plaintext: [1400]u8 = undefined;
+    var frames: [8]frame.Frame = undefined;
+
+    // "This includes ... datagrams that contain packets that are all
+    // discarded." This one has a short header and no keys behind it, so it opens
+    // nothing at all — and the client still paid for every byte of it.
+    var junk: [64]u8 = @splat(0xaa);
+    junk[0] = 0x40;
+    _ = server.feed(&junk, &plaintext, &frames, &stream_events, &report, 0) catch {};
+    try testing.expectEqual(@as(u64, junk.len), server.bytes_received);
+
+    // A datagram the locator refuses outright counts too, because it arrived.
+    var short: [8]u8 = @splat(0);
+    _ = server.feed(&short, &plaintext, &frames, &stream_events, &report, 0) catch {};
+    try testing.expectEqual(@as(u64, junk.len + short.len), server.bytes_received);
 }
 
 test "RFC 9000 §8.1, a server sends at most three times what it has received" {
