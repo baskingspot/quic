@@ -6508,12 +6508,27 @@ test "RFC 9000 §8.1, a datagram that opens nothing still buys budget" {
     // nothing at all — and the client still paid for every byte of it.
     var junk: [64]u8 = @splat(0xaa);
     junk[0] = 0x40;
-    _ = server.feed(&junk, &plaintext, &frames, &stream_events, &report, 0) catch {};
+    // No 1-RTT keys exist yet, so nothing opens, and that is the point.
+    try testing.expectError(error.NoKeys, server.feed(
+        &junk,
+        &plaintext,
+        &frames,
+        &stream_events,
+        &report,
+        0,
+    ));
     try testing.expectEqual(@as(u64, junk.len), server.bytes_received);
 
     // A datagram the locator refuses outright counts too, because it arrived.
     var short: [8]u8 = @splat(0);
-    _ = server.feed(&short, &plaintext, &frames, &stream_events, &report, 0) catch {};
+    try testing.expectError(error.FixedBitZero, server.feed(
+        &short,
+        &plaintext,
+        &frames,
+        &stream_events,
+        &report,
+        0,
+    ));
     try testing.expectEqual(@as(u64, junk.len + short.len), server.bytes_received);
 }
 
