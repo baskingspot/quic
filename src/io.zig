@@ -29,10 +29,9 @@
 //! meets TLS.
 //!
 //! What it does not do yet, by name: congestion control (it sends what the
-//! peer's flow control allows), Version Negotiation and Retry (a client drops
-//! both, a server answers neither), connection migration, PATH_CHALLENGE,
-//! NEW_TOKEN, and new connection IDs (all dropped), and the anti-amplification
-//! limit.
+//! peer's flow control allows), the server side of Version Negotiation and Retry
+//! (a client handles both, a server answers neither), connection migration,
+//! PATH_CHALLENGE, NEW_TOKEN, and new connection IDs (all dropped).
 
 const std = @import("std");
 const assert = std.debug.assert;

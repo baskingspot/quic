@@ -3214,6 +3214,15 @@ pub fn onRetry(self: *Conn, retry: *const packet.Retry, raw: []const u8) Error!s
     // `Client.onRetry`, because it costs nothing and settles the question.
     if (!mem.eql(u8, retry.destination_connection_id, self.source_connection_id)) return .ignored;
 
+    // §17.2.5.1: "A client MUST discard a Retry packet that contains a Source
+    // Connection ID field that is identical to the Destination Connection ID
+    // field of its Initial packet." That is the one value a server is forbidden
+    // to choose, so a Retry carrying it did not come from the server this
+    // endpoint is talking to.
+    if (mem.eql(u8, retry.source_connection_id, attempt.original_destination_connection_id)) {
+        return .ignored;
+    }
+
     // §17.2.5: a Retry header's fixed bit is set. RFC 9287 §3.1 lets a server
     // clear it only toward a client that advertised `grease_quic_bit`, and this
     // path never reaches `locate`, so the judgment is here. `.ignored` rather
