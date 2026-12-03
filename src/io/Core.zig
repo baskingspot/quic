@@ -1677,6 +1677,60 @@ test "RFC 9000 §6.2 and §17.2.5, only a Retry or a Version Negotiation is inte
     try testing.expect(setupResponse(&.{ 0x00, 0x01, 0x02 }) == null);
 }
 
+test "RFC 9000 §17.2.5.2, a Retry the client must discard leaves the attempt alone" {
+    const f = &loss_fixture;
+    f.* = .{};
+    try f.init();
+    defer f.deinit();
+
+    f.core.phase = .handshaking;
+    var retry_storage: [256]u8 = undefined;
+    f.core.conn.retry_storage = &retry_storage;
+    const original = f.core.conn.destination_connection_id;
+    const original_token = f.core.conn.token;
+
+    // A correctly addressed Retry with one bit of its tag flipped: "Clients MUST
+    // discard Retry packets that have a Retry Integrity Tag that cannot be
+    // validated." Discarded means the name and token are untouched, and the
+    // connection is not closed.
+    const retry_scid = [_]u8{ 0x7e, 0x7f };
+    var bytes: [256]u8 = undefined;
+    const length = try quic.connection_setup.Retry.write(&bytes, original, .{
+        .destination_connection_id = f.core.conn.source_connection_id,
+        .source_connection_id = &retry_scid,
+        .token = "retry-token",
+    });
+    bytes[length - 1] ^= 0x01;
+    f.core.onDatagram(bytes[0..length]);
+
+    try testing.expectEqualSlices(u8, original, f.core.conn.destination_connection_id);
+    try testing.expectEqualStrings(original_token, f.core.conn.token);
+    try testing.expect(f.core.phase != .closed);
+}
+
+test "RFC 9000 §6.2, a Version Negotiation packet with no common version ends the attempt" {
+    const f = &loss_fixture;
+    f.* = .{};
+    try f.init();
+    defer f.deinit();
+
+    f.core.phase = .handshaking;
+    var bytes: [64]u8 = undefined;
+    var writer: quic.Writer = .init(&bytes);
+    try quic.packet.writeVersionNegotiation(&writer, .{
+        .destination_connection_id = f.core.conn.source_connection_id,
+        .source_connection_id = f.core.conn.destination_connection_id,
+        // A version this build has never heard of, and not the one it chose.
+        .versions = &.{@fromBackingInt(@intCast(0x0a0a0a0a))},
+    });
+    f.core.onDatagram(writer.written());
+
+    // §6.2: the client abandons the attempt. Nothing goes on the wire, because
+    // the connection never existed.
+    try testing.expectEqual(Core.Phase.closed, f.core.phase);
+    try testing.expect(f.core.failure == error.VersionNegotiation);
+}
+
 test "RFC 9000 §17.2.5, a Retry reaches the client through the endpoint's peek" {
     const f = &loss_fixture;
     f.* = .{};
