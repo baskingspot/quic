@@ -770,6 +770,11 @@ fn replenish(self: *Core) void {
 fn flush(self: *Core) Io.Cancelable!void {
     self.flushOwed() catch |err| switch (err) {
         error.Canceled => return error.Canceled,
+        // §8.1: the peer has not proved it can receive yet, so the three-times
+        // budget is spent and there is nothing to do but wait for more bytes to
+        // arrive. This is backpressure, not a failure: treating it as one closes
+        // a working connection the first time a big flight meets a small budget.
+        error.AmplificationLimit => return,
         else => |e| self.fail(e),
     };
 }

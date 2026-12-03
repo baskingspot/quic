@@ -131,6 +131,11 @@ pub const Error = protection.Error ||
         /// `grease_quic_bit`, so RFC 9287 §3 did not license the peer to clear
         /// it. The packet is discarded, not closed on.
         FixedBitZero,
+        /// §8.1: the peer's address is not validated and this packet would take
+        /// the endpoint past three times the bytes it has received. Nothing was
+        /// sealed and the connection is unchanged: the caller waits for more to
+        /// arrive, which is what unblocks it.
+        AmplificationLimit,
         /// §7.2: the packet that would start a connection is not an Initial.
         NotInitial,
         /// §7.2: a first Initial with no Destination Connection ID names no
@@ -428,10 +433,14 @@ pub const Config = struct {
     /// provenance, so the machine cannot know the peer advertised toward *this*
     /// connection. `init` refuses the pair.
     grease_outbound: bool = false,
-    /// §6.2.1 of RFC 9002: a client that has not seen its peer validate its
-    /// address keeps its PTO backoff across acknowledgments. The machine cannot
-    /// observe validation, so the caller seeds this and flips the field of the
-    /// same name on `Conn` when it happens.
+    /// §8.1: whether the peer's address is validated, which is what lets this
+    /// endpoint send without the three-times budget. A server starts unvalidated
+    /// (`serverConfig` sets it) and becomes validated when it processes the
+    /// peer's first Handshake packet, which the machine sees for itself; a token
+    /// is the caller's to report with `onPeerAddressValidated`.
+    ///
+    /// §6.2.1 of RFC 9002 reads the same flag: a client that has not seen its
+    /// peer validate its address keeps its PTO backoff across acknowledgments.
     peer_address_validated: bool = true,
     /// §17.2.2: the address validation token, empty unless a Retry or a
     /// NEW_TOKEN frame gave one. It goes in every Initial packet this endpoint
@@ -623,6 +632,9 @@ pub const Opening = struct {
             .original_destination_connection_id = self.destination_connection_id,
             .destination_connection_id = self.source_connection_id,
             .source_connection_id = connection_id,
+            // §8.1: a server that has only heard from a client once has not
+            // validated anything about where those bytes came from.
+            .peer_address_validated = false,
         };
     }
 };
@@ -924,9 +936,15 @@ send_streams: PeerStreamLimits = .{},
 /// The peer's `max_ack_delay`, which bounds a reported delay once the handshake
 /// is confirmed (§5.3 of RFC 9002).
 max_ack_delay: Duration = 0,
+/// §8.1: the bytes every packet this endpoint has received added up to, and the
+/// bytes it has sent. The pair is what the three-times budget is measured from,
+/// so each is counted where the bytes cross the boundary: `open` for a packet
+/// that arrived, `sealFrames` for one that left.
+bytes_received: u64 = 0,
+bytes_sent: u64 = 0,
 /// §6.2.1 of RFC 9002: a client that has not seen its peer validate its address
-/// keeps its PTO backoff across acknowledgments. The caller flips this when the
-/// peer's address is validated, because only the caller sees the handshake.
+/// keeps its PTO backoff across acknowledgments. The machine flips this when it
+/// processes a Handshake packet (§8.1); the caller flips it for a token.
 peer_address_validated: bool,
 /// Initial keys are derivable from the connection ID alone, so this space
 /// exists from `init`, and goes when §17.2.2.1 says it is no longer needed.
@@ -1205,6 +1223,11 @@ pub fn feed(
 /// there, so the space the walk was recording into has to be finished with
 /// first.
 fn commitPacket(self: *Conn, id: SpaceId, number: u64, ack_eliciting: bool) Error!void {
+    // §8.1: "Once an endpoint has successfully processed a Handshake packet from
+    // the peer, it can consider the peer address to have been validated." A
+    // Handshake packet only opens if the peer received this endpoint's flight,
+    // so the proof is in the space rather than in anything the caller can see.
+    if (id == .handshake) self.peer_address_validated = true;
     // §13.2.1: an acknowledgment is never owed for a packet that carried only
     // ACK, PADDING, or CONNECTION_CLOSE. Recording it would owe one anyway,
     // and two endpoints acknowledging each other's acknowledgments never stop.
@@ -1288,6 +1311,10 @@ const Raw = struct {
 /// Unprotect one packet and account for it: the packet number, the received
 /// range, and the key discards §17.2.2.1 orders.
 fn open(self: *Conn, at: Located, plaintext: []u8) Error!Raw {
+    // §8.1: what the budget is measured against. Counted before the tag is
+    // checked, because the bytes arrived whether or not they were authentic:
+    // an attacker who wants credit for them has to send them.
+    self.bytes_received += at.bytes.len;
     const space = try self.spaceFor(at.id);
 
     const opened = try protection.openPacket(
@@ -3385,6 +3412,15 @@ fn clearsQuicBit(self: *const Conn) bool {
     return peer.grease_quic_bit;
 }
 
+/// §8.1: whether one more packet fits inside the three-times budget an
+/// unvalidated peer's address allows. Saturating on both sides: a connection
+/// that has been going long enough to overflow a counter is validated, and the
+/// only way to overflow this sum is to have sent more than the budget already.
+fn withinAmplificationBudget(self: *const Conn, packet_len: u32) bool {
+    const budget = self.bytes_received *| 3;
+    return self.bytes_sent + packet_len <= budget;
+}
+
 /// The body of `writeFrames`, without the closing check: the close itself has to
 /// go out while the connection is already closing (§10.2.1 lets a closing
 /// endpoint answer a late packet, and the answer is another CONNECTION_CLOSE).
@@ -3419,15 +3455,20 @@ fn sealFrames(self: *Conn, id: SpaceId, frames: []const u8, out: []u8, write: Wr
 
     const total: u32 = pn_offset + @as(u32, pn_len) + @as(u32, @intCast(frames.len)) + protection.tag_length;
 
-    // Both refusals come before anything is sealed or recorded: a buffer too
-    // small for the packet is the caller's number to fix, and a full table is a
-    // packet whose frames nobody could ever be told to resend. Neither may leave
-    // the sent table holding a record of a packet that never left.
+    // Every refusal comes before anything is sealed or recorded: a buffer too
+    // small for the packet is the caller's number to fix, a full table is a
+    // packet whose frames nobody could ever be told to resend, and the budget is
+    // §8.1 saying the peer has not proved it can receive yet. None may leave the
+    // sent table holding a record of a packet that never left.
     if (out.len < total) return error.NoSpace;
+    if (!self.peer_address_validated and !self.withinAmplificationBudget(total)) {
+        return error.AmplificationLimit;
+    }
     if (tracked and !space.recovery.hasRoom()) return error.NoSpace;
 
     const sealed = try protection.sealPacket(&space.send_keys, pn, pn_offset, pn_len, frames, out);
     assert(sealed == total);
+    self.bytes_sent += total;
 
     if (tracked) try space.recovery.onPacketSent(
         pn,
@@ -6427,6 +6468,67 @@ test "RFC 9287 §3.1, the QUIC bit is cleared only after the peer offers it" {
     });
     plain.adopt(.{ .grease_quic_bit = true });
     try testing.expect(!plain.clearsQuicBit());
+}
+
+test "RFC 9000 §8.1, a server sends at most three times what it has received" {
+    const dcid = [_]u8{ 0xe1, 0xe2 };
+    const peer_cid = [_]u8{0xe3};
+    const secret: [protection.secret_length]u8 = @splat(0x29);
+    const keys = protection.deriveKeys(&secret, .aes_128_gcm) catch unreachable;
+
+    var loss: LossTables = .{};
+    var server: Conn = .init(.{
+        .role = .server,
+        .loss = loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &peer_cid,
+        .source_connection_id = &dcid,
+        // What `serverConfig` gives a server: nothing about the client's address
+        // has been proved yet.
+        .peer_address_validated = false,
+    });
+    plantSpace(&server, .handshake, keys, keys);
+
+    var datagram: [1400]u8 = undefined;
+    var payload: [16]u8 = undefined;
+    var writer: Writer = .init(&payload);
+    try frame.write(&writer, .{ .ping = {} });
+
+    // Nothing has arrived, so nothing may leave. This is the reflection case the
+    // limit exists to close.
+    try testing.expectError(
+        error.AmplificationLimit,
+        server.writeFrames(.handshake, writer.written(), &datagram, .data(0)),
+    );
+    try testing.expectEqual(@as(u64, 0), server.bytes_sent);
+
+    // A 1200-byte client Initial buys 3600 bytes of reply.
+    server.bytes_received = 1200;
+    const budget: u64 = 3 * 1200;
+    var sent: u64 = 0;
+    // Untracked packets, so the budget is what stops the loop rather than the
+    // sent table filling first.
+    const untracked: Write = .{ .now = 0, .ack_eliciting = false, .in_flight = false };
+    while (true) {
+        const length = server.writeFrames(.handshake, writer.written(), &datagram, untracked) catch |err| switch (err) {
+            error.AmplificationLimit => break,
+            else => return err,
+        };
+        sent += length;
+        try testing.expect(sent <= budget);
+    }
+    try testing.expect(sent > 0);
+    try testing.expect(sent <= budget);
+    try testing.expectEqual(sent, server.bytes_sent);
+    // The loop only stops when the next packet would not fit, so what is left is
+    // smaller than one packet of this shape.
+    try testing.expect(budget - sent < datagram.len);
+
+    // Validation is what lifts it, and §8.1 says a Handshake packet from the peer
+    // is the proof: it only opens if that peer received this endpoint's flight.
+    try server.commitPacket(.handshake, 1, false);
+    try testing.expect(server.peer_address_validated);
+    _ = try server.writeFrames(.handshake, writer.written(), &datagram, untracked);
 }
 
 test "RFC 9287 §3.1, the gate holds on the wire in both spaces and both roles" {
