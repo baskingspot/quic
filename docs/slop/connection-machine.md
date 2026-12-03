@@ -123,7 +123,8 @@ resource a library must not hold:
   `Recovery.Space` already holds, and those exist for loss detection, not for
   the caller to query.
 - pacing, ECN, PMTUD, stream scheduling, and any server policy with a clock in
-  it (token minting, anti-amplification, idle timeout).
+  it (token minting, idle timeout). Anti-amplification is the machine's: `Conn`
+  counts both directions and refuses a packet that would cross the §8.1 budget.
 
 To be a QUIC endpoint a caller writes: a UDP socket, a monotonic clock, a
 resend queue, a TLS driver satisfying the seam above, a `Congestion`, and its
