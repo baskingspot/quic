@@ -484,3 +484,94 @@ test "a first Initial with the QUIC bit clear is still an Initial" {
     }
     try testing.expect(isInitial(&data));
 }
+
+test "two connections share a socket, a duplicate reaches its own core, and a full pool refuses a third" {
+    const testing = std.testing;
+    const from: Io.net.IpAddress = .{ .ip4 = .loopback(12345) };
+
+    // Two first Initials with different destination IDs, so the pool has to
+    // tell them apart rather than take the first core that will listen.
+    var first: [Conn.min_initial_datagram]u8 = @splat(0);
+    first[0] = 0xc3;
+    first[1] = 1;
+    first[5] = 8;
+    for (first[6..14], 0..) |*byte, index| byte.* = @intCast(index + 1);
+    var second: [Conn.min_initial_datagram]u8 = @splat(0);
+    second[0] = 0xc3;
+    second[1] = 1;
+    second[5] = 8;
+    for (second[6..14], 0..) |*byte, index| byte.* = @intCast(index + 0x41);
+
+    var socket: Socket = undefined;
+    socket.id_len = 8;
+    socket.routes = Routes.initContext(.{ .seed = 0 });
+    var cores: [2]Core = undefined;
+    for (&cores) |*core| {
+        core.phase = .listening;
+        core.peer = from;
+    }
+    socket.connections = &cores;
+    socket.capacity = 2;
+    socket.allow_accept = true;
+    socket.live = 0;
+
+    // What the handler does with `.accept`: claim a listening core and key it.
+    const open = struct {
+        fn call(cores_: *[2]Core, live: *u16, from_: Io.net.IpAddress, data: []const u8) void {
+            for (cores_) |*core| {
+                if (core.phase != .listening) continue;
+                core.phase = .handshaking;
+                core.peer = from_;
+                core.initial_id = data[6..14];
+                live.* += 1;
+                return;
+            }
+            unreachable;
+        }
+    }.call;
+
+    switch (socket.route(&from, &first)) {
+        .accept => {},
+        else => return error.TestUnexpectedResult,
+    }
+    open(&cores, &socket.live, from, &first);
+
+    switch (socket.route(&from, &second)) {
+        .accept => {},
+        else => return error.TestUnexpectedResult,
+    }
+    open(&cores, &socket.live, from, &second);
+    try testing.expectEqual(@as(u16, 2), socket.live);
+
+    // Each Initial now goes to the core that owns its destination ID, in
+    // whichever slot that core sits.
+    for ([_]struct { data: []const u8, core: usize }{
+        .{ .data = &first, .core = 0 },
+        .{ .data = &second, .core = 1 },
+    }) |case| {
+        switch (socket.route(&from, case.data)) {
+            .deliver => |connection| try testing.expect(connection == &cores[case.core]),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+
+    // A third first Initial has nowhere to go while both cores are live, and
+    // it must not take one of them.
+    var third: [Conn.min_initial_datagram]u8 = first;
+    for (third[6..14], 0..) |*byte, index| byte.* = @intCast(index + 0x61);
+    switch (socket.route(&from, &third)) {
+        .drop => {},
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(u16, 2), socket.live);
+    try testing.expectEqualSlices(u8, first[6..14], cores[0].initial_id);
+    try testing.expectEqualSlices(u8, second[6..14], cores[1].initial_id);
+
+    // A retired core frees its slot for the next first Initial.
+    cores[0].phase = .closed;
+    socket.live -= 1;
+    switch (socket.route(&from, &third)) {
+        .accept => {},
+        else => return error.TestUnexpectedResult,
+    }
+}

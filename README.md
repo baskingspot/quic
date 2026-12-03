@@ -8,7 +8,7 @@ The package is three modules. `quic` holds the machine: packets, frames, streams
 
 This is RFC 9000 and the RFC 9001 packet protection around it. HTTP/3 and QPACK are not here.
 
-The driver is the newest layer. What it does not do yet is listed in [`src/io.zig`](src/io.zig): congestion control in the driver, Retry and version negotiation, connection migration, and more than one connection per endpoint.
+The driver is the newest layer. What it does not do yet is listed in [`src/io.zig`](src/io.zig): congestion control in the driver, Retry and version negotiation, connection migration.
 
 ## Work on it
 

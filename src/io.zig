@@ -1627,6 +1627,85 @@ test "RFC 9000 §8.1, a first datagram that does not open leaves the endpoint as
     try testing.expect(test_endpoint.cores[0].peer.eql(&sender.address));
 }
 
+/// File scope: an endpoint is tens of kilobytes and must not move.
+var pair_endpoint: Endpoint(Sizing(.{ .connections = 2 })) = undefined;
+
+test "RFC 9000 §5.1, two first Initials open two cores on one endpoint" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var address: IpAddress = undefined;
+    const socket = bound: {
+        var port: u16 = 47701;
+        while (port < 47751) : (port += 1) {
+            address = .{ .ip4 = .loopback(port) };
+            break :bound address.bind(io, .{ .mode = .dgram, .protocol = .udp }) catch continue;
+        }
+        return error.NoFreePort;
+    };
+    const local: IpAddress = .{ .ip4 = .loopback(0) };
+    const sender = try local.bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer sender.close(io);
+
+    try pair_endpoint.listen(testing.allocator, .{
+        .io = io,
+        .socket = socket,
+        .certificate = test_certificate,
+        .key = test_key,
+    });
+    defer pair_endpoint.deinit(io);
+
+    // Two clients, two destination IDs, two packets sealed under each ID's own
+    // initial secrets: the only way both can open is a core per connection.
+    var opened: [2][8]u8 = undefined;
+    var initial: [2][Conn.min_initial_datagram]u8 = undefined;
+    for (&initial, 0..) |*datagram, index| {
+        var dcid: [8]u8 = @splat(0);
+        dcid[0] = @intCast(0xa1 + index);
+        dcid[7] = @intCast(index + 1);
+        opened[index] = dcid;
+        clientInitial(datagram, &dcid);
+        try sender.send(io, &address, datagram);
+    }
+
+    // The endpoint's receive task owns the pool; wait on it with a deadline so
+    // a broken pool fails here instead of hanging the suite.
+    try pair_endpoint.socket.mutex.lock(io);
+    defer pair_endpoint.socket.mutex.unlock(io);
+    while (pair_endpoint.socket.live < 2) {
+        pair_endpoint.socket.changed.waitTimeout(io, &pair_endpoint.socket.mutex, .{
+            .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake },
+        }) catch return error.TestTimedOut;
+    }
+
+    var seen: [2]bool = .{ false, false };
+    for (&pair_endpoint.cores) |*core| {
+        try testing.expectEqual(Core.Phase.handshaking, core.phase);
+        for (opened, 0..) |dcid, index| {
+            if (mem.eql(u8, core.initial_id, &dcid)) seen[index] = true;
+        }
+    }
+    try testing.expect(seen[0] and seen[1]);
+
+    // The pool is full: a third destination ID is dropped by the socket and
+    // takes neither core over.
+    var third_id: [8]u8 = @splat(0);
+    third_id[0] = 0xb1;
+    third_id[7] = 3;
+    var third: [Conn.min_initial_datagram]u8 = undefined;
+    clientInitial(&third, &third_id);
+    const before = pair_endpoint.socket.received;
+    try sender.send(io, &address, &third);
+    while (pair_endpoint.socket.received == before) {
+        pair_endpoint.socket.changed.waitTimeout(io, &pair_endpoint.socket.mutex, .{
+            .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake },
+        }) catch return error.TestTimedOut;
+    }
+    try testing.expectEqual(@as(u16, 2), pair_endpoint.socket.live);
+    for (&pair_endpoint.cores) |*core| try testing.expect(!mem.eql(u8, core.initial_id, &third_id));
+}
+
 // -- The handshake's buffers -------------------------------------------------
 //
 // What `listen` and `connect` take from the allocator for TLS, and when they
