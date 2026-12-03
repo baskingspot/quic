@@ -1043,6 +1043,11 @@ pub fn fail(self: *Core, err: Failure) void {
 /// Seal and send one CONNECTION_CLOSE, best effort: the connection is over
 /// whether or not it leaves.
 fn sendClose(self: *Core, args: Conn.Close) void {
+    // §8.1 has no exception for CONNECTION_CLOSE: an unvalidated server that
+    // cannot afford the packet says nothing and lets the peer's idle timeout do
+    // the rest. Overshooting the budget is the one thing the limit forbids, and
+    // a peer that cannot be reached is not made reachable by one more packet.
+    if (self.amplificationBlocked()) return;
     const out = self.socket.storage.datagram_out;
     const length = self.conn.close(args, self.socket.storage.scratch, out, self.clock()) catch return;
     self.socket.socket.send(self.socket.io, &self.peer, out[0..length]) catch |err| switch (err) {
