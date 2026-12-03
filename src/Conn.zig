@@ -428,10 +428,14 @@ pub const Config = struct {
     /// provenance, so the machine cannot know the peer advertised toward *this*
     /// connection. `init` refuses the pair.
     grease_outbound: bool = false,
-    /// §6.2.1 of RFC 9002: a client that has not seen its peer validate its
-    /// address keeps its PTO backoff across acknowledgments. The machine cannot
-    /// observe validation, so the caller seeds this and flips the field of the
-    /// same name on `Conn` when it happens.
+    /// §8.1: whether the peer's address is validated, which is what lifts the
+    /// three-times sending budget. A server starts unvalidated (`serverConfig`
+    /// sets it) and becomes validated when it processes the peer's first
+    /// Handshake packet, which the machine sees for itself; a token is the
+    /// caller's to report with `onPeerAddressValidated`.
+    ///
+    /// §6.2.1 of RFC 9002 reads the same flag: a client that has not seen its
+    /// peer validate its address keeps its PTO backoff across acknowledgments.
     peer_address_validated: bool = true,
     /// §17.2.2: the address validation token, empty unless a Retry or a
     /// NEW_TOKEN frame gave one. It goes in every Initial packet this endpoint
@@ -623,6 +627,9 @@ pub const Opening = struct {
             .original_destination_connection_id = self.destination_connection_id,
             .destination_connection_id = self.source_connection_id,
             .source_connection_id = connection_id,
+            // §8.1: a server that has heard from a client once has not
+            // validated anything about where those bytes came from.
+            .peer_address_validated = false,
         };
     }
 };
@@ -924,9 +931,15 @@ send_streams: PeerStreamLimits = .{},
 /// The peer's `max_ack_delay`, which bounds a reported delay once the handshake
 /// is confirmed (§5.3 of RFC 9002).
 max_ack_delay: Duration = 0,
+/// §8.1: the bytes every datagram this endpoint has received added up to, and
+/// the bytes it has sent. The pair is what the three-times budget is measured
+/// from, so each is counted where the bytes cross the boundary: once per
+/// datagram by `onDatagramReceived`, and per packet by `sealFrames`.
+bytes_received: u64 = 0,
+bytes_sent: u64 = 0,
 /// §6.2.1 of RFC 9002: a client that has not seen its peer validate its address
-/// keeps its PTO backoff across acknowledgments. The caller flips this when the
-/// peer's address is validated, because only the caller sees the handshake.
+/// keeps its PTO backoff across acknowledgments. The machine flips this when it
+/// processes a Handshake packet (§8.1); the caller flips it for a token.
 peer_address_validated: bool,
 /// Initial keys are derivable from the connection ID alone, so this space
 /// exists from `init`, and goes when §17.2.2.1 says it is no longer needed.
@@ -1184,6 +1197,7 @@ pub fn feed(
     // §10.2.1 and §10.2.2: a connection that has closed, either way, processes
     // no more frames. The caller decides whether to answer with its close again.
     if (self.state != .open) return error.Closed;
+    self.onDatagramReceived(datagram.len);
 
     const raw = try self.open(try self.locate(datagram), plaintext);
     const opened = try self.finish(raw, frames, stream_events, events, now);
@@ -1205,6 +1219,11 @@ pub fn feed(
 /// there, so the space the walk was recording into has to be finished with
 /// first.
 fn commitPacket(self: *Conn, id: SpaceId, number: u64, ack_eliciting: bool) Error!void {
+    // §8.1: "Once an endpoint has successfully processed a Handshake packet from
+    // the peer, it can consider the peer address to have been validated." A
+    // Handshake packet only opens if the peer received this endpoint's flight,
+    // so the proof is in the space rather than in anything the caller can see.
+    if (id == .handshake) self.peer_address_validated = true;
     // §13.2.1: an acknowledgment is never owed for a packet that carried only
     // ACK, PADDING, or CONNECTION_CLOSE. Recording it would owe one anyway,
     // and two endpoints acknowledging each other's acknowledgments never stop.
@@ -1722,6 +1741,10 @@ pub const Datagram = struct {
         conn.pin();
         // The same rule as `feed`: a closed connection walks nothing.
         if (conn.state != .open) return error.Closed;
+
+        // §8.1: the first packet of a walk is the first packet of a datagram, so
+        // this is where the whole thing is counted, opening or not.
+        if (self.cursor.pos == 0) conn.onDatagramReceived(self.bytes.len);
 
         while (self.cursor.remaining() > 0) {
             const rest = self.bytes[self.cursor.pos..];
@@ -3290,6 +3313,38 @@ pub fn onPeerAddressValidated(self: *Conn) void {
     self.peer_address_validated = true;
 }
 
+/// §8.1: how many more bytes this endpoint may send before the peer's address is
+/// validated, or null when the limit does not apply.
+///
+/// It does not apply to a client: §21.1.1.1 exempts a client establishing a
+/// connection, and a client's first Initial is what starts the exchange. It
+/// stops applying to a server once the peer has proved it can receive.
+///
+/// The machine reports this rather than refusing a packet, because a refusal
+/// would land after the caller had already taken a driver message or advanced a
+/// stream cursor, and neither can be given back. Enforcing "when may I send" is
+/// the caller's job here for the same reason congestion control is: the caller
+/// owns the socket and the clock.
+pub fn amplificationBudget(self: *const Conn) ?u64 {
+    if (self.role == .client) return null;
+    if (self.peer_address_validated) return null;
+    const allowed = self.bytes_received *| 3;
+    return allowed -| self.bytes_sent;
+}
+
+/// §8.1: one datagram arrived, so the budget grows by its whole length.
+///
+/// "Servers MUST count all of the payload bytes received in datagrams that are
+/// uniquely attributed to a single connection. This includes datagrams that
+/// contain packets that are successfully processed and datagrams that contain
+/// packets that are all discarded." So this is per datagram and not per packet,
+/// and a datagram that opens nothing still counts. Called once for each, by
+/// `feed` and by the first `Datagram.next` of a walk.
+pub fn onDatagramReceived(self: *Conn, bytes: u64) void {
+    self.pin();
+    self.bytes_received +|= bytes;
+}
+
 /// The bytes the application has taken out of every receive ring. §4.2 ties the
 /// connection window to what was consumed, not to what arrived, because credit
 /// the rings cannot back is credit this endpoint would have to refuse.
@@ -3428,6 +3483,7 @@ fn sealFrames(self: *Conn, id: SpaceId, frames: []const u8, out: []u8, write: Wr
 
     const sealed = try protection.sealPacket(&space.send_keys, pn, pn_offset, pn_len, frames, out);
     assert(sealed == total);
+    self.bytes_sent += total;
 
     if (tracked) try space.recovery.onPacketSent(
         pn,
@@ -6427,6 +6483,111 @@ test "RFC 9287 §3.1, the QUIC bit is cleared only after the peer offers it" {
     });
     plain.adopt(.{ .grease_quic_bit = true });
     try testing.expect(!plain.clearsQuicBit());
+}
+
+test "RFC 9000 §8.1, the sending budget is a server's until the peer proves it can receive" {
+    const dcid = [_]u8{ 0xe1, 0xe2 };
+    const peer_cid = [_]u8{0xe3};
+    const secret: [protection.secret_length]u8 = @splat(0x29);
+    const keys = protection.deriveKeys(&secret, .aes_128_gcm) catch unreachable;
+
+    var server_loss: LossTables = .{};
+    var server: Conn = .init(.{
+        .role = .server,
+        .loss = server_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &peer_cid,
+        .source_connection_id = &dcid,
+        // What `serverConfig` gives a server: §8.1 has validated nothing yet.
+        .peer_address_validated = false,
+    });
+    plantSpace(&server, .handshake, keys, keys);
+
+    // Nothing received, nothing may be sent. This is the reflection case the
+    // budget exists to close.
+    try testing.expectEqual(@as(?u64, 0), server.amplificationBudget());
+
+    // A 1200-byte client Initial buys 3600 bytes, and what leaves is charged.
+    server.bytes_received = 1200;
+    try testing.expectEqual(@as(?u64, 3600), server.amplificationBudget());
+
+    var datagram: [1400]u8 = undefined;
+    var payload: [16]u8 = undefined;
+    var writer: Writer = .init(&payload);
+    try frame.write(&writer, .{ .ping = {} });
+    const untracked: Write = .{ .now = 0, .ack_eliciting = false, .in_flight = false };
+    const sent = try server.writeFrames(.handshake, writer.written(), &datagram, untracked);
+    try testing.expectEqual(@as(u64, sent), server.bytes_sent);
+    try testing.expectEqual(@as(?u64, 3600 - sent), server.amplificationBudget());
+
+    // §8.1: "Once an endpoint has successfully processed a Handshake packet from
+    // the peer, it can consider the peer address to have been validated." The
+    // machine sees that for itself, so a budget ends and does not have to be
+    // lifted by the caller.
+    try server.commitPacket(.handshake, 1, false);
+    try testing.expect(server.amplificationBudget() == null);
+
+    // §21.1.1.1: a client establishing a connection is never limited this way,
+    // which matters because its first Initial is what starts the exchange and a
+    // caller may have set the flag for the RFC 9002 PTO rule.
+    var client_loss: LossTables = .{};
+    const client: Conn = .init(.{
+        .role = .client,
+        .loss = client_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &peer_cid,
+        .peer_address_validated = false,
+    });
+    try testing.expect(client.amplificationBudget() == null);
+}
+
+test "RFC 9000 §8.1, a datagram that opens nothing still buys budget" {
+    const dcid = [_]u8{ 0xe4, 0xe5 };
+    var loss: LossTables = .{};
+    var server: Conn = .init(.{
+        .role = .server,
+        .loss = loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &.{0xe6},
+        .source_connection_id = &dcid,
+        .peer_address_validated = false,
+    });
+
+    var acked: [8]Recovery.SentPacket = undefined;
+    var lost: [8]Recovery.SentPacket = undefined;
+    var report: Recovery.Events = .init(&acked, &lost);
+    var stream_events: [8]StreamEvent = undefined;
+    var plaintext: [1400]u8 = undefined;
+    var frames: [8]frame.Frame = undefined;
+
+    // "This includes ... datagrams that contain packets that are all
+    // discarded." This one has a short header and no keys behind it, so it opens
+    // nothing at all — and the client still paid for every byte of it.
+    var junk: [64]u8 = @splat(0xaa);
+    junk[0] = 0x40;
+    try testing.expectError(error.NoKeys, server.feed(
+        &junk,
+        &plaintext,
+        &frames,
+        &stream_events,
+        &report,
+        0,
+    ));
+    try testing.expectEqual(@as(u64, junk.len), server.bytes_received);
+    try testing.expectEqual(@as(?u64, junk.len * 3), server.amplificationBudget());
+
+    // A datagram the locator refuses outright counts too, because it arrived.
+    var short: [8]u8 = @splat(0);
+    try testing.expectError(error.FixedBitZero, server.feed(
+        &short,
+        &plaintext,
+        &frames,
+        &stream_events,
+        &report,
+        0,
+    ));
+    try testing.expectEqual(@as(u64, junk.len + short.len), server.bytes_received);
 }
 
 test "RFC 9287 §3.1, the gate holds on the wire in both spaces and both roles" {

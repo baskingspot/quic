@@ -397,6 +397,14 @@ All notable changes to quic are recorded here. The format follows
 
 ### Changed
 
+- A server now respects RFC 9000 §8.1's anti-amplification limit:
+  `Conn.serverConfig` starts it unvalidated, `Conn.amplificationBudget` reports
+  how many more bytes it may send — three times what it has received, and null
+  once the peer proves it can receive by sending a Handshake packet — and
+  `quic-io` writes nothing while that budget is below one datagram. A server that
+  reported itself validated at construction now reports the truth, and a caller
+  that validated an address by a token reports it with
+  `Conn.onPeerAddressValidated`. A client is never limited this way (§21.1.1.1).
 - The fixed bit (0x40) is no longer checked by `packet.parse`,
   `parseInvariant`, `parseLong`, or `parseShort`. Whether a peer may clear it
   depends on whether this endpoint advertised `grease_quic_bit` (RFC 9287 §3),

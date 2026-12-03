@@ -768,6 +768,9 @@ fn replenish(self: *Core) void {
 
 /// Send everything owed, failing the connection on anything but cancelation.
 fn flush(self: *Core) Io.Cancelable!void {
+    // §8.1: below one datagram's worth of budget there is nothing worth writing,
+    // and writing would overshoot it. More arriving is what unblocks it.
+    if (self.amplificationBlocked()) return;
     self.flushOwed() catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => |e| self.fail(e),
@@ -892,10 +895,25 @@ fn onTimers(self: *Core) Io.Cancelable!void {
     if (self.idleDeadline()) |deadline| {
         if (now >= deadline) return self.fail(error.IdleTimeout);
     }
+    // §8.1: a server that cannot send must not probe either. The idle timer
+    // above still runs, so a blocked connection still dies of silence.
+    if (self.amplificationBlocked()) return;
     self.pollRecovery(now) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => |e| self.fail(e),
     };
+}
+
+/// §8.1: whether the three-times budget cannot fit one more full datagram, so
+/// nothing should be written until more arrives.
+///
+/// Conservative on purpose. It compares against the whole output buffer rather
+/// than the packet about to be built, so it can leave a little budget unused at
+/// the end and can never overshoot; the alternative is knowing a packet's size
+/// before building it, and the size is not known until a frame has been packed.
+fn amplificationBlocked(self: *const Core) bool {
+    const budget = self.conn.amplificationBudget() orelse return false;
+    return budget < self.socket.storage.datagram_out.len;
 }
 
 fn pollRecovery(self: *Core, now: Conn.Duration) Failure!void {

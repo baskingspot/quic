@@ -31,8 +31,14 @@
 //! What it does not do yet, by name: congestion control (it sends what the
 //! peer's flow control allows), Version Negotiation and Retry (a client drops
 //! both, a server answers neither), connection migration, PATH_CHALLENGE,
-//! NEW_TOKEN, and new connection IDs (all dropped), and the anti-amplification
-//! limit.
+//! NEW_TOKEN, and new connection IDs (all dropped).
+//!
+//! §8.1's anti-amplification budget lives here rather than in the machine:
+//! `Conn.amplificationBudget` reports what a server may still send before the
+//! peer's address is validated, and the send task writes nothing while that is
+//! below one datagram. The machine reports it that way because a refusal inside
+//! `sealFrames` would land after a caller had already taken a driver message or
+//! advanced a stream cursor, and neither can be given back.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -1411,12 +1417,12 @@ test "RFC 9287 §3.1, the greasing coin uses the low bit" {
 test "SizingLimits.connections reserves four connections" {
     const one = Sizing(.{});
     const four = Sizing(.{ .connections = 4 });
-    try testing.expectEqual(51136, @sizeOf(Endpoint(one)));
+    try testing.expectEqual(51152, @sizeOf(Endpoint(one)));
     try testing.expectEqual(26032, one.listenBytes(411));
     try testing.expectEqual(27016, one.connect_bytes);
     try testing.expectEqual(33408, one.allocation_bytes);
 
-    try testing.expectEqual(150432, @sizeOf(Endpoint(four)));
+    try testing.expectEqual(150496, @sizeOf(Endpoint(four)));
     try testing.expectEqual(110824, four.listenBytes(411));
     try testing.expectEqual(115984, four.connect_bytes);
     try testing.expectEqual(129248, four.allocation_bytes);
