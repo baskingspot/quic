@@ -8,12 +8,17 @@ default:
 [doc("Unit tests, including the TLS driver, loopback, and seam suites over baskingspot/tls. The tls pin is the native-default commit; the default needs no OpenSSL, and the libcrypto backends use the devshell's openssl and pkg-config")]
 [group("test")]
 test:
-    zig build test --summary all
+    timeout {{ test_timeout }} zig build test --summary all
+
+# A backstop, not a fix: a fixture that parks waiting for a handshake that will
+# never complete used to stall the runner until its job timeout. Fifteen minutes
+# turns that into a failed recipe. It cannot say which test hung; #33 is that.
+test_timeout := "900"
 
 [doc("Unit tests of the codecs alone, built with -Dno-tls: no quic-tls module, no tls dependency, and no C toolchain in the build. CI runs this so the escape hatch cannot rot")]
 [group("test")]
 test-no-tls:
-    zig build test -Dno-tls --summary all
+    timeout {{ test_timeout }} zig build test -Dno-tls --summary all
 
 [doc("Build and run the hello world, examples/echo.zig: a `quic-io` server and client in one process, a real TLS 1.3 handshake over loopback, and one stream echoed back")]
 [group("test")]
