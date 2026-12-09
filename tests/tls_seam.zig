@@ -48,18 +48,14 @@ const ClientAtEncryptedExtensions = struct {
         // The client's own transport parameters, opaque to TLS (RFC 9001 §8.2).
         // Sending them works: this is the direction tls already carries.
         const our_parameters = [_]u8{ 0x01, 0x02, 0x03 };
-        const client_hello = try tls.client_hello.encodeWithHybridGroupsAndExtensions(
-            &self.client_hello_buf,
-            .init(@splat(0x11)),
-            self.keypairs.x25519.public_key,
-            self.keypairs.p256.public_key,
-            null,
-            "localhost",
-            &.{"h3"},
-            &.{},
-            null,
-            &.{.{ .extension_type = 0x0039, .data = &our_parameters }},
-        );
+        const client_hello = try tls.client_hello.encode(&self.client_hello_buf, .{
+            .random = .init(@splat(0x11)),
+            .public_key = self.keypairs.x25519.public_key,
+            .public_key_p256 = self.keypairs.p256.public_key,
+            .server_name = "localhost",
+            .alpn_protocols = &.{"h3"},
+            .extra_extensions = &.{.{ .extension_type = 0x0039, .data = &our_parameters }},
+        });
         try self.client.start(client_hello);
         _ = self.client.next();
 
@@ -180,25 +176,21 @@ test "RFC 9001 §8.2: the ClientHello parser keeps a listed extension verbatim" 
         .{ .extension_type = 0x0039, .data = &parameters },
     };
     var hello_buf: [1024]u8 = undefined;
-    const hello = try tls.client_hello.encodeWithHybridGroupsAndExtensions(
-        &hello_buf,
-        .init(@splat(0x77)),
-        keypairs.x25519.public_key,
-        keypairs.p256.public_key,
-        null,
-        "localhost",
-        &.{"h3"},
-        &.{},
-        null,
-        &sent,
-    );
+    const hello = try tls.client_hello.encode(&hello_buf, .{
+        .random = .init(@splat(0x77)),
+        .public_key = keypairs.x25519.public_key,
+        .public_key_p256 = keypairs.p256.public_key,
+        .server_name = "localhost",
+        .alpn_protocols = &.{"h3"},
+        .extra_extensions = &sent,
+    });
 
     const allowed = [_]tls.extension_type.ExtraExtension{
         .{ .extension_type = 0x0039, .data = &.{} },
     };
     var slots: [2]tls.extension_type.ExtraExtension = undefined;
     var sink: tls.extension_type.ExtensionSink = .init(&slots);
-    const parsed = try tls.client_hello.parseWithExtensions(hello, .{
+    const parsed = try tls.client_hello.parse(hello, .{
         .allowed_extensions = &allowed,
         .received = &sink,
     });

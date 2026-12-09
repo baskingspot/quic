@@ -67,7 +67,7 @@ test "RFC 9001 §4, a client and a server complete a TLS handshake through Conn"
     );
     var key = try tls.signature.PrivateKey.fromPemAuto(server_key_pem);
     defer key.deinit();
-    const credentials: core.Credentials = .{ .chain = chain, .signer = key.signer() };
+    const credentials = try core.Credentials.init(chain, key.signer());
 
     // -- Two drivers, each with its own storage -----------------------------
     const client_storage: driver.Buffers = .{
@@ -79,7 +79,7 @@ test "RFC 9001 §4, a client and a server complete a TLS handshake through Conn"
             .app = &client_app,
         },
         .peer_shares = &client_shares,
-        .extension_slots = &client_extension_slots,
+        .extension_sink = &client_extension_sink,
         .our_parameters = &client_our_parameters,
         .peer_parameters = &client_peer_parameters,
         .alpn = &client_alpn,
@@ -104,7 +104,7 @@ test "RFC 9001 §4, a client and a server complete a TLS handshake through Conn"
             .app = &server_app,
         },
         .peer_shares = &server_shares,
-        .extension_slots = &server_extension_slots,
+        .extension_sink = &server_extension_sink,
         .our_parameters = &server_our_parameters,
         .peer_parameters = &server_peer_parameters,
         .alpn = &server_alpn,
@@ -277,20 +277,28 @@ const Loss = struct {
 var client_loss: Loss = .{};
 var server_loss: Loss = .{};
 
+/// The driver's default limits, and the buffers they ask for. Sized from the
+/// driver rather than picked: a tls that grows a message moves these numbers
+/// here instead of overflowing a round one.
+const limits: driver.Limits = .{};
+const server_flight = driver.Flight.lengths(limits, .server, limits.chain);
+
 var client_slots: [16]tls.level.Output = undefined;
 var server_slots: [16]tls.level.Output = undefined;
-var client_out: [4096]u8 = undefined;
-var server_out: [4096]u8 = undefined;
-var client_initial: [2048]u8 = undefined;
-var server_initial: [2048]u8 = undefined;
-var client_handshake: [4096]u8 = undefined;
-var server_handshake: [4096]u8 = undefined;
+var client_out: [server_flight.out]u8 = undefined;
+var server_out: [server_flight.out]u8 = undefined;
+var client_initial: [server_flight.peer_initial]u8 = undefined;
+var server_initial: [server_flight.peer_initial]u8 = undefined;
+var client_handshake: [server_flight.peer_handshake]u8 = undefined;
+var server_handshake: [server_flight.peer_handshake]u8 = undefined;
 var client_app: [512]u8 = undefined;
 var server_app: [512]u8 = undefined;
 var client_shares: [core.peer_share_storage_len]u8 = undefined;
 var server_shares: [core.peer_share_storage_len]u8 = undefined;
 var client_extension_slots: [1]tls.extension_type.ExtraExtension = undefined;
 var server_extension_slots: [1]tls.extension_type.ExtraExtension = undefined;
+var client_extension_sink: tls.extension_type.ExtensionSink = .init(&client_extension_slots);
+var server_extension_sink: tls.extension_type.ExtensionSink = .init(&server_extension_slots);
 var client_our_parameters: [512]u8 = undefined;
 var server_our_parameters: [512]u8 = undefined;
 var client_peer_parameters: [512]u8 = undefined;
