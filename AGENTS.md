@@ -12,10 +12,10 @@ Zig 0.17 only. The flake is the tool contract, from `baskingspot/nix`: `nix deve
 
 TLS is built by default: `zig build test` runs the `quic-tls` driver, loopback,
 and handshake seam suites (`tests/tls_seam.zig`) over `baskingspot/tls`. The
-The tls pin is the merged native-default commit `83f5630`, so an unset build
-is native. `-Dcrypto` is forwarded to tls only when set; setting a backend
-forks the tls package, and a consumer that also depends on tls must pin the
-same commit and pass the same value. On native, a clean build needs no OpenSSL
+The tls pin is the v0.6.1 release, so an unset build is native. `-Dcrypto` is
+forwarded to tls only when set; setting a backend forks the tls package, and a
+consumer that also depends on tls must pin the same version and pass the same
+value. On native, a clean build needs no OpenSSL
 headers, pkg-config, or libcrypto, and a server needs ECDSA P-256 or P-384
 credentials. `-Dno-tls` is the codec-only build, with no tls,
 no `quic-tls`, no `quic-io`, and no C toolchain; `just test-no-tls` runs it, and

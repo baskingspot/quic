@@ -553,15 +553,16 @@ pub fn Endpoint(comptime S: type) type {
         /// answering one stream at a time with the default limits needs two
         /// slots (`preheat = 2`, which `peer_initial = 1` makes `1 + 1`).
         /// With tls's fixture certificate
-        /// (411 DER bytes) `listen` takes 411 + 10,317 of handshake (out 1,622,
-        /// peer Initial 3,201, peer Handshake 5,307, ServerHello 187), then
+        /// (411 DER bytes) `listen` takes 411 + 18,591 of handshake (out 5,759,
+        /// peer Initial 3,201, peer Handshake 9,444, ServerHello 187), then
         /// 4 * 736 = 2,944 of table, then 24 + 3 * 8,192 = 24,600 of pool:
-        /// `S.listenBytes(411)` = 38,272. The client's `connect` takes 11,709
-        /// of handshake (out 3,201, peer Initial 3,201, peer Handshake 5,307),
-        /// 3 of alignment, and the same table and pool: `S.connect_bytes` =
-        /// 39,256. With the chain at its 4,096-byte limit, `S.allocation_bytes`
-        /// = 45,648. The allocator is the endpoint's alone: give each endpoint
-        /// its own.
+        /// `S.listenBytes(411)` = 46,552. The client's `connect` takes 15,846
+        /// of handshake (out 3,201, peer Initial 3,201, peer Handshake 9,444),
+        /// 2 of alignment, and the same table and pool: `S.connect_bytes` =
+        /// 43,392. With the chain at its 4,096-byte limit, `S.allocation_bytes`
+        /// = 53,920. The largest CertificateVerify a TLS 1.3 flight can carry
+        /// is 4,627 bytes (ML-DSA), and it is most of both those numbers. The
+        /// allocator is the endpoint's alone: give each endpoint its own.
         pub fn listen(self: *Self, allocator: Allocator, config: Listen) ListenError!void {
             const nowhere: IpAddress = .{ .ip4 = .{ .bytes = .{ 0, 0, 0, 0 }, .port = 0 } };
             self.prepare(allocator, config.io, config.socket, nowhere, config.parameters, true);
@@ -750,7 +751,7 @@ pub fn Endpoint(comptime S: type) type {
                 const again = try tls.decodeChain(self.chain, certificate);
                 assert(again == used);
                 try tls.loadKey(key);
-                self.credentials[index] = tls.credentials();
+                self.credentials[index] = try tls.credentials();
             }
         }
 
@@ -1435,15 +1436,15 @@ test "RFC 9000 §17.2.5, a client endpoint reserves room for a Retry" {
 test "SizingLimits.connections reserves four connections" {
     const one = Sizing(.{});
     const four = Sizing(.{ .connections = 4 });
-    try testing.expectEqual(51408, @sizeOf(Endpoint(one)));
-    try testing.expectEqual(26032, one.listenBytes(411));
-    try testing.expectEqual(27016, one.connect_bytes);
-    try testing.expectEqual(33408, one.allocation_bytes);
+    try testing.expectEqual(58384, @sizeOf(Endpoint(one)));
+    try testing.expectEqual(34312, one.listenBytes(411));
+    try testing.expectEqual(31152, one.connect_bytes);
+    try testing.expectEqual(41680, one.allocation_bytes);
 
-    try testing.expectEqual(151520, @sizeOf(Endpoint(four)));
-    try testing.expectEqual(110824, four.listenBytes(411));
-    try testing.expectEqual(115984, four.connect_bytes);
-    try testing.expectEqual(129248, four.allocation_bytes);
+    try testing.expectEqual(179392, @sizeOf(Endpoint(four)));
+    try testing.expectEqual(143920, four.listenBytes(411));
+    try testing.expectEqual(132528, four.connect_bytes);
+    try testing.expectEqual(162344, four.allocation_bytes);
 }
 
 test "SizingLimits.connections above Socket.max_connections is refused at listen" {

@@ -403,6 +403,18 @@ All notable changes to quic are recorded here. The format follows
 
 ### Changed
 
+- `baskingspot/tls` v0.6.1 replaces the 0.4.6 commit pin. The handshake is the
+  same on the wire; the driver moved to the release's surface. Three things a
+  caller can notice. `driver.Fixed.credentials` is now fallible: tls parses the
+  chain at load for the signature schemes a peer must accept, and a
+  certificate signed with an algorithm this build cannot verify is
+  `error.UnsupportedCertificateSignatureAlgorithm` from `credentials` instead
+  of a failed handshake later. `driver.Buffers.extension_slots` is now
+  `extension_sink`, a `*tls.extension_type.ExtensionSink` the caller owns for
+  the handshake's life. And a server's handshake buffers grow, because a TLS
+  1.3 flight may carry a 4,627-byte ML-DSA CertificateVerify: with the default
+  limits and the fixture's 411-byte chain, `Sizing(.{}).listenBytes(411)` goes
+  from 26,032 to 34,312 and `allocation_bytes` from 33,408 to 41,680.
 - The fixed bit (0x40) is no longer checked by `packet.parse`,
   `parseInvariant`, `parseLong`, or `parseShort`. Whether a peer may clear it
   depends on whether this endpoint advertised `grease_quic_bit` (RFC 9287 §3),
@@ -423,10 +435,9 @@ All notable changes to quic are recorded here. The format follows
   `boringssl` deliberately forks it; a consumer that also depends on tls must
   pass the same value. On native, `quic-io` builds with no libcrypto, OpenSSL
   headers, or pkg-config; a server needs ECDSA P-256 or P-384 credentials.
-  The tls pin is the merged native-default commit
-  `git+https://github.com/baskingspot/tls#83f5630114cf624f12d26d3877720c7e4e02dda9`,
-  a commit pin until the next tls release, so an unset build is native. A
-  consumer that also depends on tls must pin the same commit.
+  The tls pin is the v0.6.1 release,
+  `https://baskingspot.dev/tls/v0.6.1.tar.gz`, so an unset build is native. A
+  consumer that also depends on tls must pin the same version.
 - `quic-io`'s TLS handshake buffers come from the allocator `listen` and
   `connect` take, and `Sizing(.{})` drops from 61,256 to 44,192 bytes. The
   flights (`quic-tls`'s `Flight`: what the driver composes, the peer's Initial

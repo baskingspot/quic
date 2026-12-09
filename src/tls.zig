@@ -106,9 +106,11 @@ pub const Buffers = struct {
     /// Storage the server retains the client's key shares in. Must be
     /// `handshake_core.Server.peer_share_storage_len` bytes.
     peer_shares: []u8,
-    /// Slots for the peer's extension payloads. One is enough: QUIC reads one
-    /// extension, 0x0039.
-    extension_slots: []tls.extension_type.ExtraExtension,
+    /// Slots for the peer's extension payloads, behind the sink the core
+    /// fills them through. One slot is enough: QUIC reads one extension,
+    /// 0x0039. The core keeps the pointer for the handshake's life, so the
+    /// sink is the caller's to own, not this struct's to copy.
+    extension_sink: *tls.extension_type.ExtensionSink,
     /// This endpoint's transport parameters, copied from `setTransportParameters`.
     our_parameters: []u8,
     /// The peer's transport parameters, copied out of the message that carried
@@ -139,6 +141,11 @@ pub const LoadError = error{
     NoSpace,
     /// No certificate in the PEM, or one that does not decode.
     InvalidCertificate,
+    /// A certificate in the chain is signed with an algorithm this build
+    /// cannot verify, so no handshake could carry it (RFC 8446 §4.2.3). The
+    /// core refuses the credentials at load rather than failing every
+    /// connection that presents them.
+    UnsupportedCertificateSignatureAlgorithm,
     /// The PEM holds no private key this backend can sign with.
     InvalidKey,
 };
@@ -231,14 +238,24 @@ fn helloLen(limits: Limits) usize {
 /// of a server's buffer once the transport parameters are set: the
 /// EncryptedExtensions with the ALPN name and the transport parameters
 /// extension (RFC 9001 §8.2), a CertificateRequest, the Certificate, a
-/// CertificateVerify sized for an RSA-4096 signature, and the Finished.
+/// CertificateVerify at the largest signature any scheme produces, and the
+/// Finished. Term for term, so a tls that reserves more for one of them moves
+/// this number rather than leaving a server's flight a few bytes short of the
+/// buffer the core asks for.
 fn flightLen(limits: Limits, chain: u32) usize {
-    const encrypted_extensions = 4 + 2 + (4 + 2 + 1 + @as(usize, limits.alpn)) + (4 + @as(usize, limits.parameters));
-    const certificate_request = 4 + 1 + 2 + 2 + 2 + 2 + 2 * max_signature_schemes;
+    const encrypted_extensions = 4 + 2 + (4 + 2 + 1 + @as(usize, limits.alpn));
+    const transport_parameters = 4 + @as(usize, limits.parameters);
+    const certificate_request = 4 + 1 + 2 + (2 + 2 + 2 + 2 * max_signature_schemes);
     const certificate = 4 + 1 + 3 + (3 + 2) * max_certificates + @as(usize, chain);
-    const certificate_verify = 4 + 2 + 1 + 2 + 512;
-    const finished = 36;
-    return encrypted_extensions + certificate_request + certificate + certificate_verify + finished;
+    // The Certificate's spare framing, then the CertificateVerify whole. tls
+    // 0.6 signs with ML-DSA, and its largest signature is what the core's own
+    // bound sets aside for: 4,627 bytes, not RSA-4096's 512.
+    const certificate_verify = 4 + 2 + 1 + 4 + 2 + 2 +
+        tls.signature.max_certificate_verify_signature_len;
+    // A SHA-384 transcript makes the longest Finished.
+    const finished = 52;
+    return encrypted_extensions + transport_parameters + certificate_request +
+        certificate + certificate_verify + finished;
 }
 
 /// The buffers only the handshake needs, which hold its flights: where the
@@ -322,6 +339,11 @@ pub fn Fixed(comptime limits: Limits) type {
         peer_app: [limits.post_handshake]u8,
         peer_shares: [core.peer_share_storage_len]u8,
         extension_slots: [1]tls.extension_type.ExtraExtension,
+        /// What the core writes the peer's extensions into. It holds the
+        /// pointer until the handshake ends, so the sink lives here beside its
+        /// slots: `Tls` is returned by value from `init` and would move out
+        /// from under it.
+        extension_sink: tls.extension_type.ExtensionSink,
         our_parameters: [limits.parameters]u8,
         peer_parameters: [limits.parameters]u8,
         selected_alpn: [limits.alpn]u8,
@@ -380,11 +402,19 @@ pub fn Fixed(comptime limits: Limits) type {
         }
 
         /// The decoded chain and the loaded key, for a `Config.server`.
-        pub fn credentials(self: *Self) Credentials {
+        /// Parsing the chain for the signature schemes a peer must accept is
+        /// tls's `Credentials.init`, so the check happens here and not once per
+        /// connection.
+        pub fn credentials(self: *Self) LoadError!Credentials {
             assert(self.chain_count > 0);
-            return .{
-                .chain = .init(self.chain_slots[0..self.chain_count]),
-                .signer = self.key.?.signer(),
+            return Credentials.init(
+                .init(self.chain_slots[0..self.chain_count]),
+                self.key.?.signer(),
+            ) catch |err| switch (err) {
+                // `decodeChain` refuses a chain that is empty or does not
+                // decode, and this storage holds at least one certificate.
+                error.EmptyCertificateChain, error.InvalidCertificate => error.InvalidCertificate,
+                error.UnsupportedCertificateSignatureAlgorithm => error.UnsupportedCertificateSignatureAlgorithm,
             };
         }
 
@@ -404,6 +434,7 @@ pub fn Fixed(comptime limits: Limits) type {
             for (names) |name| {
                 if (name.len > limits.alpn) return error.NoSpace;
             }
+            self.extension_sink = .init(&self.extension_slots);
             self.engine = try .init(.{
                 .slots = &self.slots,
                 .out = flight.out,
@@ -413,7 +444,7 @@ pub fn Fixed(comptime limits: Limits) type {
                     .app = &self.peer_app,
                 },
                 .peer_shares = &self.peer_shares,
-                .extension_slots = &self.extension_slots,
+                .extension_sink = &self.extension_sink,
                 .our_parameters = &self.our_parameters,
                 .peer_parameters = &self.peer_parameters,
                 .alpn = &self.selected_alpn,
@@ -542,7 +573,7 @@ pub const Tls = struct {
     /// §4.1.2 forbids.
     random: [32]u8,
     server_hello: []u8,
-    extension_slots: []tls.extension_type.ExtraExtension,
+    extension_sink: *tls.extension_type.ExtensionSink,
     /// The first message is composed on the first `next()`, after the machine
     /// has handed over this endpoint's transport parameters (§8.2 of RFC 9001).
     first_composed: bool = false,
@@ -617,7 +648,7 @@ pub const Tls = struct {
             .peer_parameters = storage.peer_parameters,
             .alpn = storage.alpn,
             .server_hello = storage.server_hello,
-            .extension_slots = storage.extension_slots,
+            .extension_sink = storage.extension_sink,
             .random = random,
         };
 
@@ -626,7 +657,7 @@ pub const Tls = struct {
                 self.role = .client;
                 var client = core.Client.init(storage.slots, client_config.policy);
                 client.useKeypairs(self.keypairs);
-                client.receiveExtensions(&allowed_extensions, storage.extension_slots);
+                client.receiveExtensions(&allowed_extensions, self.extension_sink.items);
                 client.offerAlpn(client_config.alpn);
                 // A client that was given credentials answers a
                 // CertificateRequest; the core reads them at that moment.
@@ -643,7 +674,7 @@ pub const Tls = struct {
                 var server = core.Server.init(storage.slots);
                 server.useKeypairs(self.keypairs);
                 server.usePeerShareStorage(storage.peer_shares);
-                server.receiveExtensions(&allowed_extensions, storage.extension_slots);
+                server.receiveExtensions(&allowed_extensions, self.extension_sink);
                 server.supportAlpn(server_config.alpn);
                 if (server_config.client_policy) |policy| server.requireClientCertificate(policy);
                 self.credentials = server_config.credentials;
@@ -701,8 +732,8 @@ pub const Tls = struct {
     /// this driver cannot see.
     pub fn done(self: *const Tls) bool {
         return switch (self.engine) {
-            .client => |*client| client.state == .connected,
-            .server => |*server| server.state == .connected,
+            .client => |*client| client.state() == .connected,
+            .server => |*server| server.state() == .connected,
         };
     }
 
@@ -726,12 +757,12 @@ pub const Tls = struct {
 
     fn suiteReported(ctx: *anyopaque) seam.Suite {
         const self: *Tls = @ptrCast(@alignCast(ctx));
-        assert(self.role == .server or self.engine.client.selected != null);
+        assert(self.role == .server or self.engine.client.selectedSuite() != null);
         const suite = switch (self.engine) {
             // §4.1.3 of RFC 8446: the suite is the ServerHello's to choose, so
             // before it a client has none. The machine asks only where a secret
             // exists, and no secret exists before then.
-            .client => |*client| client.selected orelse .aes_128_gcm_sha256,
+            .client => |*client| client.selectedSuite() orelse .aes_128_gcm_sha256,
             .server => |*server| switch (server.suite) {
                 .buffering => unreachable,
                 .sha256 => |arm| arm.aead,
@@ -819,7 +850,7 @@ pub const Tls = struct {
         // frame, not anything TLS can see.
         return switch (self.engine) {
             .client => false,
-            .server => |*server| server.state == .connected,
+            .server => |*server| server.state() == .connected,
         };
     }
 
@@ -955,13 +986,13 @@ pub const Tls = struct {
                 // The core derives the application secrets at the end of this
                 // call (§7.1 of RFC 8446), so a caller that installs the 1-RTT
                 // space after the Finished is fed gets them.
-                if (client.state == .server_finished_verified and !self.finished_composed) {
+                if (client.state() == .server_finished_verified and !self.finished_composed) {
                     _ = try client.sendClientFinished(self.out);
                     self.finished_composed = true;
                 }
             },
             .server => |*server| {
-                if (server.state != .wait_client_hello) return;
+                if (server.state() != .wait_client_hello) return;
                 const stream = &self.in[@backingInt(seam.Level.initial)];
                 const hello = firstMessage(stream) orelse return;
                 try self.composeServerFirst(server, hello);
@@ -987,7 +1018,7 @@ pub const Tls = struct {
     }
 
     fn composeServerFirst(self: *Tls, server: *core.Server, hello: []const u8) anyerror!void {
-        const parsed = try tls.client_hello.parse(hello);
+        const parsed = try tls.client_hello.parse(hello, .{});
         const suite = preferredSuite(parsed.cipher_suites) orelse return error.HandshakeFailed;
         const share = serverShare(parsed, self.keypairs) orelse return error.HandshakeFailed;
         const server_hello = try tls.server_hello.encodeWithKeyShare(
@@ -1088,18 +1119,20 @@ const test_storage = struct {
     var app: [256]u8 = undefined;
     var peer_shares: [core.peer_share_storage_len]u8 = undefined;
     var extension_slots: [1]tls.extension_type.ExtraExtension = undefined;
+    var extension_sink: tls.extension_type.ExtensionSink = undefined;
     var our_parameters: [512]u8 = undefined;
     var peer_parameters: [512]u8 = undefined;
     var alpn: [64]u8 = undefined;
     var server_hello: [256]u8 = undefined;
 
     fn storage() Buffers {
+        extension_sink = .init(&extension_slots);
         return .{
             .slots = &slots,
             .out = &out,
             .peer_bytes = .{ .initial = &initial, .handshake = &handshake, .app = &app },
             .peer_shares = &peer_shares,
-            .extension_slots = &extension_slots,
+            .extension_sink = &extension_sink,
             .our_parameters = &our_parameters,
             .peer_parameters = &peer_parameters,
             .alpn = &alpn,
@@ -1429,14 +1462,16 @@ test "RFC 8446 §4, a handshake past its Storage limits fails with NoSpace, neve
 
 test "RFC 8446 §4.4.2, a server flight longer than the client's limits is NoSpace, and none of it is taken" {
     // Three copies of the fixture make a chain of 1,233 DER bytes, which a
-    // server whose limit is that loads, and a client whose limit is one
-    // copy cannot reassemble: the Certificate message alone is longer than the
-    // whole flight its limits allow for.
+    // server whose limit is that loads; its Certificate message is 1,256 bytes
+    // with the framing. The client reassembles the peer's flight in one buffer
+    // and gets 1,024: the Certificate does not fit, and the driver refuses it
+    // whole rather than keeping a prefix of it.
     const certificate = fixture.certificate ++ fixture.certificate ++ fixture.certificate;
     const client_limits: Limits = .{ .chain = fixture.certificate_der, .alpn = 2, .parameters = 64 };
+    const server_limits: Limits = .{ .chain = 3 * fixture.certificate_der, .alpn = 2, .parameters = 64 };
     const insecure: Trust = .insecure;
-    var client: Storage(client_limits) = undefined;
-    var server: Storage(.{ .chain = 3 * fixture.certificate_der, .alpn = 2, .parameters = 64 }) = undefined;
+    var client: Fixed(client_limits) = undefined;
+    var server: Storage(server_limits) = undefined;
     client.init();
     defer client.deinit();
     server.init();
@@ -1448,7 +1483,15 @@ test "RFC 8446 §4.4.2, a server flight longer than the client's limits is NoSpa
         .credentials = credentials,
         .alpn = &.{"h3"},
     } }, @splat(0x22));
-    const client_driver = try client.start(.{ .client = .{
+    var client_out: [helloLen(client_limits)]u8 = undefined;
+    var client_initial: [server_hello_len]u8 = undefined;
+    var client_handshake: [1024]u8 = undefined;
+    const client_driver = try client.start(.{
+        .out = &client_out,
+        .peer_initial = &client_initial,
+        .peer_handshake = &client_handshake,
+        .server_hello = &.{},
+    }, .{ .client = .{
         .policy = insecure.policy(),
         .alpn = &.{"h3"},
     } }, @splat(0x11));
@@ -1459,8 +1502,8 @@ test "RFC 8446 §4.4.2, a server flight longer than the client's limits is NoSpa
     // The handshake ends as a CRYPTO_ERROR (RFC 9001 §4.8), and the message
     // that did not fit was refused whole: not a byte of it is in the buffer.
     try testing.expectEqual(crypto_error + internal_error, client_driver.errorCode());
-    try testing.expectEqual(0, client.fixed.engine.in[@backingInt(seam.Level.handshake)].len);
-    try testing.expect(!client.fixed.engine.done());
+    try testing.expectEqual(0, client.engine.in[@backingInt(seam.Level.handshake)].len);
+    try testing.expect(!client.engine.done());
 }
 
 // RFC 8446 §4.3.2, §4.4: the flight `Flight.lengths` allows for is the flight
@@ -1472,7 +1515,10 @@ test "the flight Flight.lengths allows for bounds the core's flightBufferLen" {
     var certificates: [max_certificates][]const u8 = undefined;
     const each = limits.chain / max_certificates;
     for (&certificates, 0..) |*certificate, index| certificate.* = der[index * each ..][0..each];
-    const credentials: Credentials = .{ .chain = .init(&certificates), .signer = undefined };
+    // A synthetic chain: nothing parses it, and `flightBufferLen` is the only
+    // thing that reads these credentials, so the required-signature bitset
+    // never matters here.
+    const credentials: Credentials = .{ .chain = .init(&certificates), .signer = undefined, .required = .empty };
 
     var slots: [output_slots]tls.level.Output = undefined;
     var server: core.Server = .init(&slots);
