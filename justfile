@@ -40,7 +40,7 @@ fuzz LIMIT="10M":
     # failure has to be read out of the output. Without this, a crash in CI
     # would look like a pass.
     set -uo pipefail
-    output=$(zig build test -Doptimize=ReleaseSafe --fuzz={{ LIMIT }} 2>&1)
+    output=$(zig build test -Doptimize=safe --fuzz={{ LIMIT }} 2>&1)
     status=$?
     printf '%s\n' "$output"
     if [ "$status" -ne 0 ] || printf '%s' "$output" | grep -q "exited with code"; then
