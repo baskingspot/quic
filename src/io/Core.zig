@@ -147,9 +147,21 @@ pub const Storage = struct {
 /// the packet at 1220.
 pub const initial_payload_floor = Conn.min_initial_datagram - 34;
 
-/// The most a long header, a packet number, a tag, and a CRYPTO frame's own
-/// fields can take, so a CRYPTO chunk this much under the datagram fits.
-const crypto_overhead = 96;
+/// §17.2: the longest connection ID, which is what a destination ID may be.
+const max_peer_id_len = 20;
+
+/// The most a CRYPTO frame's own fields can take: the type byte, an eight-byte
+/// offset, and an eight-byte length, which is a varint's widest form (§16).
+const max_crypto_frame_overhead = 1 + 8 + 8;
+
+/// The most a packet's own framing can take before its payload: a long header
+/// with a 20-byte destination ID and this endpoint's own source ID, a four-byte
+/// Length varint (§16's widest form, so a packet over 16383 bytes is covered
+/// too), a four-byte packet number, and the tag. The cap the anti-amplification
+/// budget hands the machine leaves this much of the budget for everything that
+/// is not payload, so a payload that fits leaves a packet that fits. A client's
+/// Initial may carry a token on top of this, and a client is never limited.
+const packet_overhead = 1 + 4 + 1 + max_peer_id_len + 1 + id_len + 4 + 4 + quic.protection.tag_length;
 
 /// The shared socket state. The connection does not own this pointer.
 socket: *Socket,
@@ -205,7 +217,7 @@ pub fn init(self: *Core, options: Options) void {
     const storage = options.storage;
     assert(storage.records.len > 0);
     assert(options.socket.storage.scratch.len >= initial_payload_floor);
-    assert(options.socket.storage.datagram_out.len > crypto_overhead);
+    assert(options.socket.storage.datagram_out.len > packet_overhead);
     assert(storage.streams.len == storage.slots.len);
     for (storage.slots) |*slot| slot.* = .{};
     for (storage.records) |*record| record.* = .{};
@@ -875,7 +887,16 @@ fn flush(self: *Core) Io.Cancelable!void {
 /// updates, stream data, then ACKs.
 fn flushOwed(self: *Core) Failure!void {
     const now = self.clock();
-    while (try self.conn.writeHandshake(self.socket.storage.scratch, self.socket.storage.datagram_out, now)) |length| {
+    // One cap per packet, asked again every time: what one packet sends shrinks
+    // the budget the next may spend, and a loop that kept the first answer
+    // would overshoot it once for every packet after.
+    while (true) {
+        const length = (try self.conn.writeHandshake(
+            self.socket.storage.scratch,
+            self.socket.storage.datagram_out,
+            self.payloadCap(),
+            now,
+        )) orelse break;
         try self.transmit(length);
     }
     try self.sendConfirmation(now);
@@ -886,8 +907,12 @@ fn flushOwed(self: *Core) Failure!void {
     }
     var owed: [3]Conn.SpaceId = undefined;
     for (self.conn.acksOwed(&owed)) |id| {
-        const length = try self.conn.writeAck(id, self.socket.storage.datagram_out, now);
-        if (length == 0) continue;
+        const length = (try self.conn.writeAck(
+            id,
+            self.socket.storage.datagram_out,
+            self.payloadCap(),
+            now,
+        )) orelse continue;
         try self.transmit(length);
     }
 }
@@ -896,7 +921,11 @@ fn flushOwed(self: *Core) Failure!void {
 /// packet carrying it is lost (§13.3).
 fn sendConfirmation(self: *Core, now: Conn.Duration) Failure!void {
     if (!self.sentHasRoom(.app)) return;
-    const length = (try self.conn.writeConfirmation(self.socket.storage.datagram_out, now)) orelse return;
+    const length = (try self.conn.writeConfirmation(
+        self.socket.storage.datagram_out,
+        self.payloadCap(),
+        now,
+    )) orelse return;
     try self.transmit(length);
 }
 
@@ -904,23 +933,31 @@ fn sendConfirmation(self: *Core, now: Conn.Duration) Failure!void {
 fn sendControl(self: *Core, now: Conn.Duration) Failure!void {
     for (self.storage.slots, self.conn.streams) |*slot, *entry| {
         if (!entry.isOpen()) continue;
+        // The flag is cleared only once the frame has left: §8.1 can stop a
+        // packet the budget cannot afford, and a frame that never left must stay
+        // owed or the peer is never told.
         if (slot.owe_reset) {
             if (!self.appHasRoom()) return;
+            if (!try self.sendOwed(.{ .reset_stream = idOf(entry) }, now)) return;
             slot.owe_reset = false;
-            try self.sendOwed(.{ .reset_stream = idOf(entry) }, now);
         }
         if (slot.owe_stop) {
             if (!self.appHasRoom()) return;
+            if (!try self.sendOwed(.{ .stop_sending = idOf(entry) }, now)) return;
             slot.owe_stop = false;
-            try self.sendOwed(.{ .stop_sending = idOf(entry) }, now);
         }
     }
 }
 
 /// One owed frame in its own packet, unless the stream moved past needing it.
-fn sendOwed(self: *Core, owed: Entry, now: Conn.Duration) Failure!void {
+/// False means the packet it needs is bigger than the budget allows now, so the
+/// caller keeps the frame owed.
+fn sendOwed(self: *Core, owed: Entry, now: Conn.Duration) Failure!bool {
     var writer: quic.Writer = .init(self.socket.storage.scratch);
-    if (try self.rewrite(&writer, owed)) try self.sendApp(writer.written(), owed, now);
+    if (!try self.rewrite(&writer, owed)) return true;
+    if (writer.written().len > self.payloadCap()) return false;
+    try self.sendApp(writer.written(), owed, now);
+    return true;
 }
 
 /// §4.2: the window updates the application's reads made due, and the ones
@@ -929,7 +966,13 @@ fn sendFlowControl(self: *Core, now: Conn.Duration) Failure!void {
     if (!self.sentHasRoom(.app)) return;
     const storage = &self.socket.storage;
     const out = storage.datagram_out;
-    const length = (try self.conn.writeFlowControl(storage.control, storage.scratch, out, now)) orelse return;
+    const length = (try self.conn.writeFlowControl(
+        storage.control,
+        storage.scratch,
+        out,
+        self.payloadCap(),
+        now,
+    )) orelse return;
     try self.transmit(length);
 }
 
@@ -951,7 +994,7 @@ fn sendStreams(self: *Core, now: Conn.Duration) Failure!void {
             .frames = self.socket.storage.scratch,
             .out = out,
             .written = self.socket.storage.written,
-            .max_payload = @intCast(out.len),
+            .max_payload = self.payloadCap(),
             .now = now,
         })) orelse return;
         try self.transmit(packet.length);
@@ -989,6 +1032,12 @@ fn onTimers(self: *Core) Io.Cancelable!void {
     if (self.idleDeadline()) |deadline| {
         if (now >= deadline) return self.fail(error.IdleTimeout);
     }
+    // §8.1 and §6.2.2.1 of RFC 9002: a server that cannot afford the packet a
+    // deadline asks for must not spend the deadline either. Firing it without
+    // sending would push the next one out and lose the probe; the idle timer
+    // above still runs, so a blocked connection still dies of silence.
+    const due = self.recovery.deadline(self.conn.recoveryOptions());
+    if (due.kind != .none and !self.recoveryAffordable(due)) return;
     self.pollRecovery(now) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => |e| self.fail(e),
@@ -1025,8 +1074,9 @@ fn probe(self: *Core, id: Conn.SpaceId, count: u8, now: Conn.Duration) Failure!v
         if (!self.sentHasRoom(id)) return;
         var writer: quic.Writer = .init(self.socket.storage.scratch);
         try frame.write(&writer, .ping);
+        const payload = self.padded(id, &writer, self.payloadCap()) orelse return;
         const out = self.socket.storage.datagram_out;
-        const length = try self.conn.writeFrames(id, self.padded(id, &writer), out, .data(now));
+        const length = try self.conn.writeFrames(id, payload, out, .data(now));
         try self.transmit(length);
     }
 }
@@ -1035,24 +1085,41 @@ fn probe(self: *Core, id: Conn.SpaceId, count: u8, now: Conn.Duration) Failure!v
 /// chunks that fit a datagram. The peer drops what it already has (§19.6).
 fn replayCrypto(self: *Core, id: Conn.SpaceId, now: Conn.Duration) Failure!void {
     const bytes = self.conn.replayCrypto(id);
-    const chunk = self.socket.storage.datagram_out.len - crypto_overhead;
     var offset: usize = 0;
-    while (offset < bytes.len) : (offset += chunk) {
+    while (offset < bytes.len) {
         if (!self.sentHasRoom(id)) return;
+        // §8.1: the cap shrinks with every packet a replay sends, so it is asked
+        // again here rather than scaled once for the whole flight.
+        // A null budget is no bound of its own, so the buffers are: the frame is
+        // built in the scratch and the packet it becomes is sealed into the
+        // datagram, and both have to hold it. Chunking by the cap alone wrote a
+        // whole 2 KiB replay into a 1500-byte buffer.
+        const cap = self.payloadCap();
+        const out = self.socket.storage.datagram_out;
+        const packet_room: usize = out.len -| packet_overhead;
+        const bound = @min(@as(usize, cap), @min(self.socket.storage.scratch.len, packet_room));
+        const room = bound -| max_crypto_frame_overhead;
+        if (room == 0) return;
+        const chunk = @min(room, bytes.len - offset);
         var writer: quic.Writer = .init(self.socket.storage.scratch);
         try frame.write(&writer, .{ .crypto = .{
             .offset = offset,
-            .data = bytes[offset..][0..@min(chunk, bytes.len - offset)],
+            .data = bytes[offset..][0..chunk],
         } });
-        const out = self.socket.storage.datagram_out;
-        const length = try self.conn.writeFrames(id, self.padded(id, &writer), out, .data(now));
+        const payload = self.padded(id, &writer, cap) orelse return;
+        const length = try self.conn.writeFrames(id, payload, out, .data(now));
         try self.transmit(length);
+        offset += chunk;
     }
 }
 
-/// §14.1: an Initial payload grown with PADDING so its datagram reaches 1200.
-fn padded(self: *Core, id: Conn.SpaceId, writer: *const quic.Writer) []const u8 {
+/// §14.1: an Initial payload grown with PADDING so its datagram reaches 1200, or
+/// null when the packet could not be built within `cap`. A short Initial is
+/// one the peer drops, so not sending it is the only honest answer.
+fn padded(self: *Core, id: Conn.SpaceId, writer: *const quic.Writer, cap: u32) ?[]const u8 {
+    if (writer.pos > cap) return null;
     if (id != .initial or writer.pos >= initial_payload_floor) return writer.written();
+    if (cap < initial_payload_floor) return null;
     @memset(self.socket.storage.scratch[writer.pos..initial_payload_floor], 0);
     return self.socket.storage.scratch[0..initial_payload_floor];
 }
@@ -1062,15 +1129,37 @@ fn padded(self: *Core, id: Conn.SpaceId, writer: *const quic.Writer) []const u8 
 fn resend(self: *Core, number: u64, now: Conn.Duration) Failure!void {
     const index = self.findRecord(number) orelse return;
     const entry = self.storage.records[index].entry.?;
-    self.storage.records[index] = .{};
     var writer: quic.Writer = .init(self.socket.storage.scratch);
-    if (!try self.rewrite(&writer, entry)) return;
+    const needed = try self.rewrite(&writer, entry);
+    // The record is this frame's only memory of the packet that carried it, so
+    // it is cleared only once the frame is sent again or handed back below.
+    self.storage.records[index] = .{};
+    if (!needed) return;
+    // §8.1: a packet the budget cannot afford is not sent, and the frame goes
+    // back to the slot that owed it rather than to a record no flush reads.
+    if (writer.written().len > self.payloadCap()) return self.reowe(entry);
     // The lost packet left the sent table and its record is free again.
     assert(self.appHasRoom());
     const fresh = self.conn.app.?.next_packet_number;
     const length = try self.conn.writeFrames(.app, writer.written(), self.socket.storage.datagram_out, .data(now));
     self.storage.records[index] = .{ .packet_number = fresh, .entry = entry };
     try self.transmit(length);
+}
+
+/// Hand a lost frame back to the slot that owed it, when §8.1's budget could not
+/// afford its packet. The slot's flag is where a frame that has not left is
+/// remembered, and `sendControl` packs it again on the next flush.
+fn reowe(self: *Core, owed: Entry) void {
+    const id = switch (owed) {
+        .reset_stream => |value| value,
+        .stop_sending => |value| value,
+    };
+    const stream = self.conn.stream(id) orelse return;
+    const slot = &self.storage.slots[self.indexOf(stream)];
+    switch (owed) {
+        .reset_stream => slot.owe_reset = true,
+        .stop_sending => slot.owe_stop = true,
+    }
 }
 
 /// Write `entry` again if it still means something, and say whether it did.
@@ -1124,7 +1213,18 @@ pub fn fail(self: *Core, err: Failure) void {
 /// whether or not it leaves.
 fn sendClose(self: *Core, args: Conn.Close) void {
     const out = self.socket.storage.datagram_out;
-    const length = self.conn.close(args, self.socket.storage.scratch, out, self.clock()) catch return;
+    // §8.1 has no exception for CONNECTION_CLOSE: a packet the budget cannot
+    // afford is not sent, and the peer's idle timeout ends the connection
+    // instead. A peer that cannot be reached is not made reachable by one more
+    // packet.
+    const sealed = self.conn.close(
+        args,
+        self.socket.storage.scratch,
+        out,
+        self.payloadCap(),
+        self.clock(),
+    ) catch return;
+    const length = sealed orelse return;
     self.socket.socket.send(self.socket.io, &self.peer, out[0..length]) catch |err| switch (err) {
         // Not swallowed: the task's next cancelation point sees it again.
         error.Canceled => self.socket.io.recancel(),
@@ -1180,12 +1280,76 @@ fn idleDeadline(self: *const Core) ?Conn.Duration {
 fn nextTimeout(self: *Core) Io.Timeout {
     var at = self.idleDeadline();
     const due = self.recovery.deadline(self.conn.recoveryOptions());
-    if (due.kind != .none) at = if (at) |idle| @min(idle, due.at) else due.at;
+    // §6.2.2.1 of RFC 9002: a deadline this connection cannot act on must not
+    // wake it either. Without this, `turn` hands the sender an expired timer
+    // every pass and it wakes in a tight loop with nothing to send.
+    if (due.kind != .none and self.recoveryAffordable(due)) {
+        at = if (at) |idle| @min(idle, due.at) else due.at;
+    }
     const deadline = at orelse return .none;
     return .{ .deadline = .{
         .raw = self.socket.origin.addDuration(.fromNanoseconds(@intCast(deadline))),
         .clock = .awake,
     } };
+}
+
+/// §8.1: the payload bytes one more packet may carry. The output buffer bounds
+/// it, and while the peer's address is unvalidated so does the three-times
+/// budget: a packet's header, packet number, and tag are charged against the
+/// same budget, so the cap keeps `packet_overhead` for them. A budget that
+/// cannot pay for even that much is zero, which every writer refuses.
+///
+/// A null budget means §8.1 does not limit this endpoint — a client, or a
+/// server whose peer has proved it can receive — and the datagram is still the
+/// bound, less the same framing. It is never "no limit at all": a writer that
+/// read it that way built a packet larger than the buffer it had, which is a
+/// flush that fails with NoSpace and a connection that dies.
+fn payloadCap(self: *const Core) u32 {
+    return capFor(self.conn.amplificationBudget(), self.socket.storage.datagram_out.len);
+}
+
+/// The cap itself, split out so a test can pin both directions without standing
+/// up a socket. Null is "§8.1 does not apply", and the answer is the datagram
+/// less the packet's own framing — never the widest u32: the framing is charged
+/// to the packet whether or not a budget paid for it, and a cap that forgot it
+/// let a writer build a payload the seal then refused. A message larger than one
+/// datagram is chunked by whoever holds the buffers, not written whole. A budget
+/// whose framing cannot fit even an empty payload is zero, which every writer
+/// refuses.
+fn capFor(budget: ?u64, datagram: usize) u32 {
+    const allowed: u64 = budget orelse datagram;
+    const room = @min(@as(u64, datagram), allowed);
+    if (room <= packet_overhead) return 0;
+    return @intCast(room - packet_overhead);
+}
+
+/// §8.1: whether a recovery deadline's packet fits the budget. False means the
+/// deadline is not armed and not fired, because a probe that cannot leave is
+/// worse than a probe deferred: §6.2.2.1 asks a blocked server not to probe.
+///
+/// A deadline this endpoint may act on is the common case, and an unvalidated
+/// server's budget grows with every datagram the peer sends, so waiting is
+/// waiting on the peer, not a stall.
+fn recoveryAffordable(self: *const Core, due: RecoveryDriver.Deadline) bool {
+    const space: Conn.SpaceId = @fromBackingInt(@intCast(due.space));
+    return recoveryFits(self.conn.amplificationBudget(), self.socket.storage.datagram_out.len, space);
+}
+
+/// Whether a probe in `space` fits `budget`, split out for the test below.
+///
+/// The minimums are the writers' own, not an estimate: the cap is the one
+/// `capFor` hands them, an Initial needs §14.1's payload floor because a shorter
+/// packet is dropped, a Handshake probe prefers the CRYPTO replay, whose first
+/// frame needs room for its own fields, and a 1-RTT probe is a one-byte PING.
+/// A deadline that passed a looser check would be spent on a packet nobody
+/// sent, which is a PTO burned.
+fn recoveryFits(budget: ?u64, datagram: usize, space: Conn.SpaceId) bool {
+    const cap = capFor(budget, datagram);
+    return switch (space) {
+        .initial => cap >= initial_payload_floor,
+        .handshake => cap > max_crypto_frame_overhead,
+        .app => cap > 0,
+    };
 }
 
 /// Room for one more tracked 1-RTT packet carrying an owed frame: a sent-table
@@ -1481,7 +1645,7 @@ const LossFixture = struct {
         var report: Recovery.Events = .init(&acked, &lost);
         _ = try self.server.feed(datagram, &plaintext, &frames, &events, &report, 0);
         var ack: [64]u8 = undefined;
-        const length = try self.server.writeAck(.app, &ack, 0);
+        const length = (try self.server.writeAck(.app, &ack, @intCast(ack.len), 0)).?;
         self.core.onDatagram(ack[0..length]);
     }
 };
@@ -1828,7 +1992,7 @@ test "RFC 9369 §4.1, a version 2 Retry reaches a version 2 client and replays i
         .outbox = &.{.{ .level = .initial, .bytes = "ClientHello" }},
     };
     f.core.conn.tls = stub.driver();
-    _ = (try f.core.conn.writeHandshake(&f.scratch, &f.datagram_out, 0)).?;
+    _ = (try f.core.conn.writeHandshake(&f.scratch, &f.datagram_out, f.datagram_out.len, 0)).?;
     try testing.expectEqualStrings("ClientHello", f.core.conn.replayCrypto(.initial));
 
     // The Retry names the name the client invented, and its tag is version
@@ -1980,4 +2144,116 @@ test "RFC 9002 §6.1.2, a loss timer's STREAM data leaves in the same turn, with
     var carrying: usize = 0;
     for (&f.sent_streams[0]) |*record| carrying += record.written().len;
     try testing.expectEqual(@as(usize, 1), carrying);
+}
+
+test "RFC 9000 §8.1, the cap bounds the wire, not the buffer" {
+    // 4096 is the buffer that made attempt 2 send nothing: the budget was 3600,
+    // and the gate compared it to the buffer's width.
+    const datagram = 4096;
+    // A client, or a server whose peer is validated: §8.1 does not apply, and
+    // the buffer less its framing is still the bound. A cap of "the widest u32"
+    // is what wrote a 2 KiB CRYPTO frame into a 1500-byte scratch and failed the
+    // flush; a cap of the whole buffer would leave the framing unpaid for and
+    // refuse the seal in turn.
+    try testing.expectEqual(@as(u32, datagram - packet_overhead), capFor(null, datagram));
+    try testing.expectEqual(@as(u32, 1500 - packet_overhead), capFor(null, 1500));
+    // The first budget a 1200-byte ClientHello buys, less the packet's own
+    // framing: a payload that fits the cap leaves a packet that fits the budget.
+    try testing.expectEqual(@as(u32, 3600 - packet_overhead), capFor(3600, datagram));
+    // The same budget in a smaller buffer: the buffer still bounds one packet.
+    try testing.expectEqual(@as(u32, 1500 - packet_overhead), capFor(3600, 1500));
+    // A budget the framing cannot fit is no payload at all, not a negative one.
+    try testing.expectEqual(@as(u32, 0), capFor(packet_overhead, datagram));
+    try testing.expectEqual(@as(u32, 0), capFor(0, datagram));
+
+    // §6.2.2.1 of RFC 9002: a deadline is armed only when its packet fits, and
+    // the minimums are the writers': §14.1's payload floor for an Initial, and a
+    // CRYPTO frame's own fields for the spaces that replay before they ping.
+    try testing.expect(recoveryFits(null, datagram, .initial));
+    try testing.expect(recoveryFits(initial_payload_floor + packet_overhead, datagram, .initial));
+    try testing.expect(!recoveryFits(initial_payload_floor + packet_overhead - 1, datagram, .initial));
+    const handshake_first = packet_overhead + max_crypto_frame_overhead + 1;
+    try testing.expect(recoveryFits(handshake_first, datagram, .handshake));
+    try testing.expect(!recoveryFits(handshake_first - 1, datagram, .handshake));
+    // A 1-RTT probe is a PING: one payload byte is all it needs.
+    try testing.expect(recoveryFits(packet_overhead + 1, datagram, .app));
+    try testing.expect(!recoveryFits(packet_overhead, datagram, .app));
+}
+
+test "RFC 9000 §8.1, a budget under the Initial floor's cost spends no probe" {
+    // recoveryFits called an Initial affordable at §14.1's 1200 bytes, but the
+    // floor is a payload plus the packet's own framing, and 1200 buys a payload
+    // under it: the probe found nothing to send, returned, and the deadline had
+    // already moved, so the PTO was spent on no packet at all. That window is
+    // 1200 through 1224 here.
+    const datagram = 1500;
+    const first_affordable = initial_payload_floor + packet_overhead;
+    var budget: u64 = Conn.min_initial_datagram;
+    while (budget < first_affordable) : (budget += 1) {
+        try testing.expect(!recoveryFits(budget, datagram, .initial));
+        // ...and the writer says the same thing the gate does: the cap this
+        // budget buys is under the floor padded() needs.
+        try testing.expect(capFor(budget, datagram) < initial_payload_floor);
+    }
+    // The first budget that pays for the floor is where a probe may go.
+    try testing.expectEqual(@as(u32, initial_payload_floor), capFor(first_affordable, datagram));
+    try testing.expect(recoveryFits(first_affordable, datagram, .initial));
+}
+
+test "RFC 9000 §13.3, a replay larger than a datagram leaves in packets that fit" {
+    // A client has no §8.1 budget, so the cap said "no limit" and replayCrypto
+    // took the whole flight as one frame: 2 KiB into a 1500-byte scratch is
+    // error.NoSpace, and the flush turns that into a dead connection. The chunk
+    // is the buffers' size, and the cap is the datagram's less its framing.
+    const f = &loss_fixture;
+    f.* = .{};
+    try f.init();
+    defer f.deinit();
+
+    var flight: [2000]u8 = undefined;
+    for (&flight, 0..) |*byte, index| byte.* = @intCast(index % 251);
+    const id = Conn.SpaceId.handshake;
+    f.core.conn.crypto_sent[@backingInt(id)] = .{
+        .bytes = &flight,
+        .len = flight.len,
+        .sent = flight.len,
+    };
+    // §8.1 does not limit a client, and the datagram less its framing still does.
+    try testing.expectEqual(
+        @as(u32, @intCast(f.datagram_out.len - packet_overhead)),
+        f.core.payloadCap(),
+    );
+
+    try f.core.replayCrypto(id, 0);
+
+    const keys = f.core.conn.handshake.?.send_keys;
+    const io = f.threaded.io();
+    var datagram: [1500]u8 = undefined;
+    var plaintext: [1500]u8 = undefined;
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } };
+    var received: usize = 0;
+    var packets: usize = 0;
+    while (received < flight.len) {
+        const message = try f.observer.receiveTimeout(io, &datagram, timeout);
+        packets += 1;
+        // Every packet fits the datagram the socket had, and carries the next
+        // bytes of the flight at their own offset.
+        try testing.expect(message.data.len <= f.datagram_out.len);
+        const long = try quic.packet.parseLong(message.data);
+        const opened = try quic.protection.openPacket(&keys, message.data, long.body_offset, null, &plaintext);
+        try testing.expectEqual(@as(u8, 0x06), opened.payload[0]);
+        var cursor: quic.Cursor = .init(opened.payload[1..]);
+        const at = try quic.varint.decode(&cursor);
+        const count = try quic.varint.decode(&cursor);
+        try testing.expectEqual(@as(u64, received), at);
+        try testing.expectEqualSlices(
+            u8,
+            flight[received..][0..@intCast(count)],
+            opened.payload[1 + cursor.pos ..][0..@intCast(count)],
+        );
+        received += @intCast(count);
+    }
+    // The whole flight, in more than one packet.
+    try testing.expectEqual(@as(usize, flight.len), received);
+    try testing.expect(packets > 1);
 }

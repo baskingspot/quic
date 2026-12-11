@@ -32,6 +32,13 @@
 //! peer's flow control allows), the server side of Version Negotiation and Retry
 //! (a client handles both, a server answers neither), connection migration,
 //! PATH_CHALLENGE, NEW_TOKEN, and new connection IDs (all dropped).
+//!
+//! §8.1's anti-amplification limit is enforced here rather than in the machine:
+//! `Conn.amplificationBudget` reports what a server may send before the peer's
+//! address is validated, and every packet is built under a payload cap of that
+//! budget less the packet's own framing. A packet the cap cannot hold is not
+//! sent, and nothing that would have gone in it is consumed, so the budget
+//! bounds the bytes on the wire and never the caller's buffer.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -1438,12 +1445,12 @@ test "RFC 9000 §17.2.5, a client endpoint reserves room for a Retry" {
 test "SizingLimits.connections reserves four connections" {
     const one = Sizing(.{});
     const four = Sizing(.{ .connections = 4 });
-    try testing.expectEqual(58416, @sizeOf(Endpoint(one)));
+    try testing.expectEqual(58432, @sizeOf(Endpoint(one)));
     try testing.expectEqual(34312, one.listenBytes(411));
     try testing.expectEqual(31152, one.connect_bytes);
     try testing.expectEqual(41680, one.allocation_bytes);
 
-    try testing.expectEqual(179424, @sizeOf(Endpoint(four)));
+    try testing.expectEqual(179488, @sizeOf(Endpoint(four)));
     try testing.expectEqual(143920, four.listenBytes(411));
     try testing.expectEqual(132528, four.connect_bytes);
     try testing.expectEqual(162344, four.allocation_bytes);
@@ -1709,6 +1716,222 @@ test "RFC 9000 §5.1, two first Initials open two cores on one endpoint" {
     for (&pair_endpoint.cores) |*core| try testing.expect(!mem.eql(u8, core.initial_id, &third_id));
 }
 
+// -- Anti-amplification -------------------------------------------------------
+//
+// §8.1 is the one policy in this shell that counts bytes: a server that has not
+// validated the peer's address may send three times what it received, and not
+// one byte more. `Conn.amplificationBudget` reports it and `payloadCap` turns it
+// into a per-packet payload cap, so the budget bounds the bytes on the wire
+// rather than the caller's buffer.
+
+/// The ALPN the server offers and the client asks for.
+const budget_alpn = "h3";
+
+/// File scope: an endpoint and a client's handshake storage are tens of
+/// kilobytes and must not move.
+///
+/// The datagram buffer is 4096, four times an Initial, because that is the
+/// sizing attempt 2 measured sending zero bytes with: the budget was compared
+/// against the buffer, and 3600 is less than 4096.
+const budget_sizing = Sizing(.{ .datagram = 4096 });
+const BudgetEndpoint = Endpoint(budget_sizing);
+var budget_endpoint: BudgetEndpoint = undefined;
+var budget_client_tls: driver.Storage(.{}) = undefined;
+
+/// §7.2: the name a client invents for the server, and its own.
+const budget_dcid = [_]u8{ 0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8 };
+const budget_scid = [_]u8{ 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8 };
+
+/// §8.2: what the client carries in its ClientHello. The numbers are the
+/// machine's own (`receive_limit`, `max_streams_*` below), because `Conn.init`
+/// refuses a pair that disagrees, and a server adopts them as the peer's limits.
+/// A function rather than a global: the bytes are built at comptime, and a
+/// global may not point into a comptime var.
+fn budgetParameters() []const u8 {
+    const bytes = comptime blk: {
+        var buffer: [128]u8 = undefined;
+        var writer: quic.Writer = .init(&buffer);
+        TransportParameters.encode(&writer, .{
+            .initial_max_data = 2048,
+            .initial_max_stream_data_bidi_local = 1024,
+            .initial_max_stream_data_bidi_remote = 1024,
+            .initial_max_stream_data_uni = 1024,
+            .initial_max_streams_bidi = 1,
+            .initial_max_streams_uni = 1,
+            .initial_source_connection_id = &budget_scid,
+        }, .client) catch unreachable;
+        break :blk buffer[0..writer.written().len].*;
+    };
+    return &bytes;
+}
+
+var budget_client_recovery: Recovery = .{};
+var budget_client_spaces: [3]Recovery.Space = undefined;
+var budget_client_sent_initial: [16]Recovery.SentPacket = undefined;
+var budget_client_sent_handshake: [16]Recovery.SentPacket = undefined;
+var budget_client_sent_app: [16]Recovery.SentPacket = undefined;
+var budget_client_sent_streams: [16]Conn.SentStreams = undefined;
+var budget_client_adopted: [20]u8 = undefined;
+var budget_client_crypto_initial: [2048]u8 = undefined;
+var budget_client_crypto_handshake: [4096]u8 = undefined;
+var budget_client_sent_crypto_initial: [2048]u8 = undefined;
+var budget_client_sent_crypto_handshake: [4096]u8 = undefined;
+var budget_client_slots: [2]StreamTable.Slot = undefined;
+var budget_client_send: [2][1024]u8 = undefined;
+var budget_client_recv: [2][1024]u8 = undefined;
+var budget_client_streams: [2]Conn.Stream = .{
+    .{ .send_buffer = &budget_client_send[0], .recv_buffer = &budget_client_recv[0], .recv_limit_bytes = 1024 },
+    .{ .send_buffer = &budget_client_send[1], .recv_buffer = &budget_client_recv[1], .recv_limit_bytes = 1024 },
+};
+var budget_out: [1500]u8 = undefined;
+var budget_frames: [1400]u8 = undefined;
+var budget_in: [1500]u8 = undefined;
+var budget_plaintext: [1500]u8 = undefined;
+var budget_dropped: [16]frame.Frame = undefined;
+var budget_stream_events: [16]Conn.StreamEvent = undefined;
+var budget_acked: [32]Recovery.SentPacket = undefined;
+var budget_lost: [32]Recovery.SentPacket = undefined;
+
+test "RFC 9000 §8.1, a real ClientHello is answered within three times what arrived" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const here: IpAddress = .{ .ip4 = .loopback(0) };
+
+    try budget_endpoint.listen(testing.allocator, .{
+        .io = io,
+        .socket = try here.bind(io, .{ .mode = .dgram, .protocol = .udp }),
+        .certificate = test_certificate,
+        .key = test_key,
+        .alpn = &.{budget_alpn},
+        .parameters = .{ .max_idle_timeout = 3000 },
+    });
+    defer budget_endpoint.deinit(io);
+    // No tasks: this test advances the sender itself, so every packet the
+    // server writes is counted at a point the test chose, and a spin is
+    // visible as a deadline in the past rather than as load on a core.
+    budget_endpoint.socket.stop(io);
+
+    // The client's socket is where the server's packets go, and where the test
+    // collects them for the client to read.
+    const client_socket = try here.bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer client_socket.close(io);
+
+    // A real client: a real ClientHello, real key schedule, real AEAD.
+    budget_client_tls.init();
+    defer budget_client_tls.deinit();
+    // The fixture is self-signed, and this test is about bytes, not trust.
+    const policy = (Trust{ .insecure = {} }).policy();
+    const handshake = try budget_client_tls.start(.{ .client = .{
+        .policy = policy,
+        .server_name = "localhost",
+        .alpn = &.{budget_alpn},
+    } }, @splat(0x11));
+
+    var report: Recovery.Events = .init(&budget_acked, &budget_lost);
+    var client: Conn = .init(.{
+        .role = .client,
+        .loss = .{
+            .shared = &budget_client_recovery,
+            .spaces = &budget_client_spaces,
+            .sent_initial = &budget_client_sent_initial,
+            .sent_handshake = &budget_client_sent_handshake,
+            .sent_app = &budget_client_sent_app,
+            .sent_streams = &budget_client_sent_streams,
+        },
+        .original_destination_connection_id = &budget_dcid,
+        .destination_connection_id = &budget_dcid,
+        .source_connection_id = &budget_scid,
+        .connection_id_storage = &budget_client_adopted,
+        .tls = handshake,
+        .transport_parameters = budgetParameters(),
+        .crypto = .{
+            .initial = &budget_client_crypto_initial,
+            .handshake = &budget_client_crypto_handshake,
+        },
+        .crypto_sent = .{
+            .initial = &budget_client_sent_crypto_initial,
+            .handshake = &budget_client_sent_crypto_handshake,
+        },
+        .stream_slots = &budget_client_slots,
+        .streams = &budget_client_streams,
+        .receive_limit = 2048,
+        .max_streams_bidi = 1,
+        .max_streams_uni = 1,
+    });
+
+    // §14.1: the ClientHello rides a datagram padded to 1200 bytes, which is
+    // what a server is allowed to answer with three times.
+    const hello = (try client.writeHandshake(&budget_frames, &budget_out, @intCast(budget_out.len), 0)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(Conn.min_initial_datagram, hello);
+
+    // The endpoint claims a core and walks the Initial, exactly as its receive
+    // task would.
+    BudgetEndpoint.acceptDatagram(&budget_endpoint, &client_socket.address, budget_out[0..hello]);
+    const core = &budget_endpoint.cores[0];
+    try testing.expectEqual(Core.Phase.handshaking, core.phase);
+    try testing.expectEqual(@as(u64, hello), core.conn.bytes_received);
+
+    var rounds: usize = 0;
+    var flushed = false;
+    while (rounds < 8) : (rounds += 1) {
+        const wait = try core.turn();
+        // §8.1, after every pass: the server has never written more than three
+        // times what it received, not even mid-flight.
+        try testing.expect(core.conn.bytes_sent <= 3 * core.conn.bytes_received);
+        if (!flushed) {
+            // One flush wrote more than one packet: the padded Initial, then a
+            // chunk of the handshake CRYPTO data. With a 4096-byte datagram
+            // buffer a gate on the buffer's width sends nothing here, which is
+            // the measurement that closed attempt 2.
+            try testing.expect(core.conn.bytes_sent > Conn.min_initial_datagram);
+            flushed = true;
+        }
+        // §6.2.2.1 of RFC 9002: a sender with nothing it may send must be
+        // asleep. A deadline already in the past is a task waking in a loop.
+        if (wait) |timeout| {
+            const now = Io.Timestamp.now(io, .awake);
+            try testing.expect(timeout.deadline.raw.nanoseconds > now.nanoseconds);
+        }
+
+        // Give the server's packets to the client, and the client's handshake
+        // bytes back to the server.
+        var moved = false;
+        while (true) {
+            const message = client_socket.receiveTimeout(io, &budget_in, .{
+                .duration = .{ .raw = .fromMilliseconds(5), .clock = .awake },
+            }) catch break;
+            var walk: Conn.Datagram = .init(message.data);
+            while (try walk.next(&client, &budget_plaintext, &budget_dropped, &budget_stream_events, &report, 0)) |_| {}
+            moved = true;
+        }
+        while (true) {
+            const length = (try client.writeHandshake(
+                &budget_frames,
+                &budget_out,
+                @intCast(budget_out.len),
+                0,
+            )) orelse break;
+            core.onDatagram(budget_out[0..length]);
+            moved = true;
+        }
+        if (!moved) break;
+        if (core.phase == .established and client.app != null) break;
+    }
+
+    // The handshake finished, which is the forward progress: a server that wrote
+    // nothing, or stopped for good, never gets here.
+    try testing.expect(flushed);
+    try testing.expectEqual(Core.Phase.established, core.phase);
+    try testing.expect(core.conn.handshakeConfirmed());
+    try testing.expect(client.app != null);
+    // §8.1: the client's Finished was a Handshake packet, so the address is
+    // validated and the budget no longer applies.
+    try testing.expect(core.conn.peer_address_validated);
+    try testing.expect(core.conn.amplificationBudget() == null);
+    try testing.expect(core.conn.bytes_sent <= 3 * core.conn.bytes_received);
+}
 // -- The handshake's buffers -------------------------------------------------
 //
 // What `listen` and `connect` take from the allocator for TLS, and when they
@@ -1866,7 +2089,12 @@ fn testHandshake() !void {
         .initial_source_connection_id = &client.own_id[0],
     }, .client);
     test_client = .init(client_config);
-    const first = (try test_client.writeHandshake(&client.scratch, &client.datagram_out, 0)).?;
+    const first = (try test_client.writeHandshake(
+        &client.scratch,
+        &client.datagram_out,
+        @intCast(client.datagram_out.len),
+        0,
+    )).?;
 
     server.own_id[0] = @splat(0x5e);
     const opening = try Conn.Opening.fromDatagram(client.datagram_out[0..first], &server.connection_ids[0], false);
@@ -1906,7 +2134,12 @@ fn testParameters(
 /// Every handshake datagram `from` owes, fed to `to`. Whether there was one.
 fn testCarry(from: *Conn, from_sizing: *TestSizing, to: *Conn, to_sizing: *TestSizing) !bool {
     var moved = false;
-    while (try from.writeHandshake(&from_sizing.scratch, &from_sizing.datagram_out, 0)) |length| {
+    while (try from.writeHandshake(
+        &from_sizing.scratch,
+        &from_sizing.datagram_out,
+        @intCast(from_sizing.datagram_out.len),
+        0,
+    )) |length| {
         try testFeed(to, to_sizing, from_sizing.datagram_out[0..length]);
         moved = true;
     }
@@ -1963,7 +2196,12 @@ test "RFC 8446 §4.6, a post-handshake message of tls.post_handshake bytes arriv
     const app_sent = test_client.app.?.next_packet_number;
     try testing.expectError(
         error.NoSpace,
-        test_client.writeHandshake(&test_client_sizing.scratch, &test_client_sizing.datagram_out, 0),
+        test_client.writeHandshake(
+            &test_client_sizing.scratch,
+            &test_client_sizing.datagram_out,
+            @intCast(test_client_sizing.datagram_out.len),
+            0,
+        ),
     );
     try testing.expectEqual(app_sent, test_client.app.?.next_packet_number);
     try testing.expectEqual(0, test_client.replayCrypto(.app).len);
