@@ -8,12 +8,21 @@
 //! bullet that was added, and the tests passed, because the library had not
 //! changed at all.
 //!
-//! So this reads the file as text and counts four shapes as failures:
+//! So this reads the file as text and counts five shapes as failures:
 //!
 //! - a known section heading that does not own its line,
 //! - a `###` heading with no blank line before it,
 //! - a `###` heading this file does not use,
-//! - the same section twice in one release.
+//! - the same section twice in one release,
+//! - inside Unreleased, a bullet that changes a subject the same block adds.
+//!
+//! The last is not structural but a contradiction. Nothing in that block has
+//! been released, so nothing in it can have changed: a `Changed` entry for a
+//! subject the same block's `Added` entry introduces is two descriptions of
+//! one unreleased feature, and a reader has to work out which one is true. The
+//! subject is the root of each backticked identifier a bullet names, so
+//! `dotenv.Entry` and `dotenv` are one subject and `expand(*Doc)` is
+//! `expand`.
 //!
 //! `just lint` runs `--self-test` first, over the fixtures below, and then the
 //! real file. A validator that is itself unvalidated is not a gate: the fixtures
@@ -42,12 +51,123 @@ const sections = [_][]const u8{
 
 /// Room for the messages one check can produce. A file with more problems than
 /// this still fails; only the tail of the report is cut.
-const log_capacity = 4096;
+const log_capacity = 8192;
+
+/// Room for the subjects one section of an Unreleased block can name. A block
+/// with more bullets than this stops collecting instead of crashing: the rule
+/// is a gate, not a parser, and an unreleased release with 256 added subjects
+/// has other problems.
+const subject_capacity = 256;
+
+/// Roots that name a type or a language constant rather than a feature, where
+/// `added` and `changed` can both be true and neither one is news.
+const stoplist = [_][]const u8{
+    "std", "true",      "false", "null",  "void", "none",
+    "any", "undefined", "u8",    "u16",   "u32",  "u64",
+    "i32", "i64",       "usize", "isize", "f32",  "f64",
+};
+
+/// The two lines the Unreleased rule prints: the contradiction, then the one
+/// line that says where the change's content belongs. Named and folded so that
+/// neither is a statement a reader has to scroll sideways through.
+const contradiction_message = "changelog: {d}: '{s}' is {s}, but it was added at line {d}" ++
+    " and this block is unreleased\n";
+const fold_message = "changelog: a feature this release introduces is described by its Added entry; " ++
+    "fold the change into it\n";
 
 const Report = struct {
     failures: u32,
     /// The messages, borrowed from the caller's buffer.
     log: []const u8,
+};
+
+/// What one Unreleased block contributes to the report: the failures it counts
+/// and the bytes it wrote into the caller's log.
+const Finding = struct {
+    failures: u32,
+    used: usize,
+};
+
+/// One subject a bullet names, and where: the line that names it, and the
+/// section the bullet sits under, because the report says which kind of change
+/// contradicts the addition. An `Added` entry carries its section too, and
+/// nothing reads it.
+const Subject = struct {
+    root: []const u8,
+    line: u32,
+    section: []const u8,
+};
+
+/// The Unreleased block while it is open: the subjects its `Added` bullets
+/// name, and the subjects its other five sections name. Nothing outside the
+/// block is kept, because nothing outside it can contradict an addition.
+const Block = struct {
+    /// Set by a `## [Unreleased]` heading, cleared by any other release
+    /// heading.
+    open: bool = false,
+    /// The section the last `###` heading named, or null before the first.
+    section: ?usize = null,
+    added: [subject_capacity]Subject = undefined,
+    added_count: usize = 0,
+    changed: [subject_capacity]Subject = undefined,
+    changed_count: usize = 0,
+
+    /// Record the subjects `bullet` names under the section it sits in.
+    /// `Added` is what a contradiction is measured against; the other five
+    /// are what it is measured from.
+    fn record(self: *Block, bullet: []const u8, number: u32) void {
+        if (!self.open) return;
+        const index = self.section orelse return;
+        const into = if (index == 0) &self.added else &self.changed;
+        const count = if (index == 0) &self.added_count else &self.changed_count;
+
+        var rest = bullet;
+        while (mem.findScalar(u8, rest, '`')) |open| {
+            rest = rest[open + 1 ..];
+            const stop = mem.findScalar(u8, rest, '`') orelse return;
+            const root = subject(rest[0..stop]);
+            rest = rest[stop + 1 ..];
+            if (root.len == 0) continue;
+            // Full: stop collecting and keep checking. The rule is a gate, not
+            // a parser.
+            if (count.* == into.len) return;
+            into[count.*] = .{ .root = root, .line = number, .section = sections[index] };
+            count.* += 1;
+        }
+    }
+
+    /// Report the contradictions collected here, once, at the end of the block.
+    /// Nothing is collected outside Unreleased, so a released block has nothing
+    /// to say: what a release adds is what the next release may change, which is
+    /// the process and not a contradiction.
+    fn close(self: *const Block, log: []u8) Finding {
+        var failures: u32 = 0;
+        var used: usize = 0;
+        for (self.changed[0..self.changed_count]) |change| {
+            const added_line = for (self.added[0..self.added_count]) |addition| {
+                if (mem.eql(u8, addition.root, change.root)) break addition.line;
+            } else continue;
+
+            // The six section names are shorter than this, and `Changed`
+            // heads a list while the sentence needs `changed`.
+            var name_buffer: [32]u8 = undefined;
+            failures += 1;
+            used += append(log[used..], contradiction_message, .{
+                change.line,
+                change.root,
+                std.ascii.lowerString(&name_buffer, change.section),
+                added_line,
+            });
+        }
+
+        // Once, after the failures and not once per failure: deleting the
+        // change is the fix, and this says where its content belongs.
+        if (failures != 0) {
+            used += append(log[used..], fold_message, .{});
+        }
+
+        return .{ .failures = failures, .used = used };
+    }
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -76,6 +196,7 @@ fn check(text: []const u8, log: []u8) Report {
     var used: usize = 0;
     var seen: [sections.len]bool = @splat(false);
     var release: u32 = 1;
+    var block: Block = .{};
 
     var lines = mem.splitScalar(u8, text, '\n');
     var previous: []const u8 = "";
@@ -84,10 +205,17 @@ fn check(text: []const u8, log: []u8) Report {
         number += 1;
         const trimmed = mem.trimEnd(u8, line, " \r");
 
-        // A new release starts a new set of sections.
+        // A new release starts a new set of sections, and ends the Unreleased
+        // block: what it collected is due before the next heading's bullets
+        // mean anything.
         if (mem.startsWith(u8, trimmed, "## ")) {
+            const closed = block.close(log[used..]);
+            failures += closed.failures;
+            used += closed.used;
+
             seen = @splat(false);
             release += 1;
+            block = .{ .open = mem.eql(u8, trimmed, "## [Unreleased]") };
         }
 
         // A known heading has to be the whole line. This is the glued case, and
@@ -128,6 +256,11 @@ fn check(text: []const u8, log: []u8) Report {
                 used += append(log[used..], "changelog: Added, Changed, Deprecated, Removed, Fixed, Security\n", .{});
             }
 
+            // The bullets under it belong to the section it named, unknown or
+            // not: an unknown one collects nothing, since it can be none of
+            // the five a change can be.
+            block.section = known;
+
             // A heading starts a block, so the line above it is blank.
             if (previous.len != 0) {
                 failures += 1;
@@ -138,8 +271,19 @@ fn check(text: []const u8, log: []u8) Report {
             }
         }
 
+        // A bullet names subjects. Inside Unreleased they are what the block
+        // compares when it ends.
+        const bullet = mem.trimStart(u8, trimmed, " ");
+        if (mem.startsWith(u8, bullet, "- ")) block.record(bullet, number);
+
         previous = trimmed;
     }
+
+    // A file that ends inside Unreleased owes the report its heading would
+    // have given; one that ended the block earlier has already given it.
+    const ended = block.close(log[used..]);
+    failures += ended.failures;
+    used += ended.used;
 
     return .{ .failures = failures, .log = log[0..used] };
 }
@@ -149,6 +293,30 @@ fn check(text: []const u8, log: []u8) Report {
 fn append(log: []u8, comptime format: []const u8, args: anytype) usize {
     const written = mem.print(log, format, args) catch return 0;
     return written.len;
+}
+
+/// The subject of one backticked identifier: its root, up to the first
+/// character that is not a letter, a digit, an underscore, or a hyphen, so
+/// `dotenv.Entry` is `dotenv`, `expand(*Doc)` is `expand`, and
+/// `quic-io` is `quic-io`. A root under three characters, or one on the
+/// stoplist, names a type or a language constant rather than a feature, and
+/// comes back empty.
+fn subject(identifier: []const u8) []const u8 {
+    var end: usize = 0;
+    while (end < identifier.len) : (end += 1) {
+        const character = identifier[end];
+        if (std.ascii.isAlphanumeric(character)) continue;
+        if (character == '_') continue;
+        if (character == '-') continue;
+        break;
+    }
+
+    const root = identifier[0..end];
+    if (root.len < 3) return "";
+    for (stoplist) |stop| {
+        if (mem.eql(u8, root, stop)) return "";
+    }
+    return root;
 }
 
 /// Run the fixtures and fail when a rule stops rejecting, or a good file starts
@@ -161,12 +329,17 @@ fn selfTest() void {
     const Case = struct { name: []const u8, text: []const u8, failures: u32 };
     const cases = [_]Case{
         // The known-good file. Two releases, each with a section of the same
-        // name, because the duplicate rule is per release and must reset.
+        // name, because the duplicate rule is per release and must reset, and
+        // an Unreleased block whose Added and Fixed name different subjects,
+        // because the contradiction rule must not fire on them.
         .{ .name = "a correct changelog", .text = good, .failures = 0 },
         .{ .name = "a heading that does not own its line", .text = glued, .failures = 1 },
         .{ .name = "a heading with no blank line above it", .text = tight, .failures = 1 },
         .{ .name = "a section this file does not use", .text = unknown, .failures = 1 },
         .{ .name = "one section twice in a release", .text = duplicate, .failures = 1 },
+        .{ .name = "a change to something this block adds", .text = contradiction, .failures = 1 },
+        .{ .name = "different subjects across Added and Changed", .text = apart, .failures = 0 },
+        .{ .name = "a released section is not checked", .text = released, .failures = 0 },
     };
 
     var failed: u32 = 0;
@@ -195,7 +368,11 @@ const good =
     \\
     \\### Added
     \\
-    \\- something new.
+    \\- `expand`: substitution into a document.
+    \\
+    \\### Fixed
+    \\
+    \\- `Conn` no longer acknowledges a packet before its frames parse.
     \\
     \\## [0.1.0] - 2026-11-01
     \\
@@ -251,5 +428,50 @@ const duplicate =
     \\### Added
     \\
     \\- two
+    \\
+;
+
+const contradiction =
+    \\## [Unreleased]
+    \\
+    \\### Added
+    \\
+    \\- `dotenv`: a parser.
+    \\
+    \\### Changed
+    \\
+    \\- `dotenv.Entry` gains a field.
+    \\
+;
+
+const apart =
+    \\## [Unreleased]
+    \\
+    \\### Added
+    \\
+    \\- `expand`: substitution.
+    \\
+    \\### Changed
+    \\
+    \\- `dotenv` takes a document.
+    \\
+;
+
+const released =
+    \\## [Unreleased]
+    \\
+    \\### Added
+    \\
+    \\- `expand`: substitution.
+    \\
+    \\## [0.2.0] - 2026-12-01
+    \\
+    \\### Added
+    \\
+    \\- `quic-io`: the socket shell.
+    \\
+    \\### Changed
+    \\
+    \\- `quic-io` builds the handshake from a certificate and key.
     \\
 ;
