@@ -32,6 +32,13 @@
 //! peer's flow control allows), the server side of Version Negotiation and Retry
 //! (a client handles both, a server answers neither), connection migration,
 //! PATH_CHALLENGE, NEW_TOKEN, and new connection IDs (all dropped).
+//!
+//! §8.1's anti-amplification limit is enforced here rather than in the machine:
+//! `Conn.amplificationBudget` reports what a server may send before the peer's
+//! address is validated, and every packet is built under a payload cap of that
+//! budget less the packet's own framing. A packet the cap cannot hold is not
+//! sent, and nothing that would have gone in it is consumed, so the budget
+//! bounds the bytes on the wire and never the caller's buffer.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -1438,12 +1445,12 @@ test "RFC 9000 §17.2.5, a client endpoint reserves room for a Retry" {
 test "SizingLimits.connections reserves four connections" {
     const one = Sizing(.{});
     const four = Sizing(.{ .connections = 4 });
-    try testing.expectEqual(58416, @sizeOf(Endpoint(one)));
+    try testing.expectEqual(58432, @sizeOf(Endpoint(one)));
     try testing.expectEqual(34312, one.listenBytes(411));
     try testing.expectEqual(31152, one.connect_bytes);
     try testing.expectEqual(41680, one.allocation_bytes);
 
-    try testing.expectEqual(179424, @sizeOf(Endpoint(four)));
+    try testing.expectEqual(179488, @sizeOf(Endpoint(four)));
     try testing.expectEqual(143920, four.listenBytes(411));
     try testing.expectEqual(132528, four.connect_bytes);
     try testing.expectEqual(162344, four.allocation_bytes);
@@ -1709,7 +1716,6 @@ test "RFC 9000 §5.1, two first Initials open two cores on one endpoint" {
     for (&pair_endpoint.cores) |*core| try testing.expect(!mem.eql(u8, core.initial_id, &third_id));
 }
 
-
 // -- Anti-amplification -------------------------------------------------------
 //
 // §8.1 is the one policy in this shell that counts bytes: a server that has not
@@ -1743,17 +1749,17 @@ const budget_scid = [_]u8{ 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8 };
 /// global may not point into a comptime var.
 fn budgetParameters() []const u8 {
     const bytes = comptime blk: {
-    var buffer: [128]u8 = undefined;
-    var writer: quic.Writer = .init(&buffer);
-    TransportParameters.encode(&writer, .{
-        .initial_max_data = 2048,
-        .initial_max_stream_data_bidi_local = 1024,
-        .initial_max_stream_data_bidi_remote = 1024,
-        .initial_max_stream_data_uni = 1024,
-        .initial_max_streams_bidi = 1,
-        .initial_max_streams_uni = 1,
-        .initial_source_connection_id = &budget_scid,
-    }, .client) catch unreachable;
+        var buffer: [128]u8 = undefined;
+        var writer: quic.Writer = .init(&buffer);
+        TransportParameters.encode(&writer, .{
+            .initial_max_data = 2048,
+            .initial_max_stream_data_bidi_local = 1024,
+            .initial_max_stream_data_bidi_remote = 1024,
+            .initial_max_stream_data_uni = 1024,
+            .initial_max_streams_bidi = 1,
+            .initial_max_streams_uni = 1,
+            .initial_source_connection_id = &budget_scid,
+        }, .client) catch unreachable;
         break :blk buffer[0..writer.written().len].*;
     };
     return &bytes;
@@ -1770,7 +1776,7 @@ var budget_client_crypto_initial: [2048]u8 = undefined;
 var budget_client_crypto_handshake: [4096]u8 = undefined;
 var budget_client_sent_crypto_initial: [2048]u8 = undefined;
 var budget_client_sent_crypto_handshake: [4096]u8 = undefined;
-var budget_client_slots: [2]quic.StreamTable.Slot = undefined;
+var budget_client_slots: [2]StreamTable.Slot = undefined;
 var budget_client_send: [2][1024]u8 = undefined;
 var budget_client_recv: [2][1024]u8 = undefined;
 var budget_client_streams: [2]Conn.Stream = .{
@@ -1779,8 +1785,9 @@ var budget_client_streams: [2]Conn.Stream = .{
 };
 var budget_out: [1500]u8 = undefined;
 var budget_frames: [1400]u8 = undefined;
+var budget_in: [1500]u8 = undefined;
 var budget_plaintext: [1500]u8 = undefined;
-var budget_dropped: [16]quic.frame.Frame = undefined;
+var budget_dropped: [16]frame.Frame = undefined;
 var budget_stream_events: [16]Conn.StreamEvent = undefined;
 var budget_acked: [32]Recovery.SentPacket = undefined;
 var budget_lost: [32]Recovery.SentPacket = undefined;
@@ -1892,7 +1899,7 @@ test "RFC 9000 §8.1, a real ClientHello is answered within three times what arr
         // bytes back to the server.
         var moved = false;
         while (true) {
-            const message = client_socket.receiveTimeout(io, &budget_plaintext, .{
+            const message = client_socket.receiveTimeout(io, &budget_in, .{
                 .duration = .{ .raw = .fromMilliseconds(5), .clock = .awake },
             }) catch break;
             var walk: Conn.Datagram = .init(message.data);
@@ -2082,7 +2089,12 @@ fn testHandshake() !void {
         .initial_source_connection_id = &client.own_id[0],
     }, .client);
     test_client = .init(client_config);
-    const first = (try test_client.writeHandshake(&client.scratch, &client.datagram_out, @intCast(client.datagram_out.len), 0)).?;
+    const first = (try test_client.writeHandshake(
+        &client.scratch,
+        &client.datagram_out,
+        @intCast(client.datagram_out.len),
+        0,
+    )).?;
 
     server.own_id[0] = @splat(0x5e);
     const opening = try Conn.Opening.fromDatagram(client.datagram_out[0..first], &server.connection_ids[0], false);
@@ -2122,7 +2134,12 @@ fn testParameters(
 /// Every handshake datagram `from` owes, fed to `to`. Whether there was one.
 fn testCarry(from: *Conn, from_sizing: *TestSizing, to: *Conn, to_sizing: *TestSizing) !bool {
     var moved = false;
-    while (try from.writeHandshake(&from_sizing.scratch, &from_sizing.datagram_out, @intCast(from_sizing.datagram_out.len), 0)) |length| {
+    while (try from.writeHandshake(
+        &from_sizing.scratch,
+        &from_sizing.datagram_out,
+        @intCast(from_sizing.datagram_out.len),
+        0,
+    )) |length| {
         try testFeed(to, to_sizing, from_sizing.datagram_out[0..length]);
         moved = true;
     }
@@ -2179,7 +2196,12 @@ test "RFC 8446 §4.6, a post-handshake message of tls.post_handshake bytes arriv
     const app_sent = test_client.app.?.next_packet_number;
     try testing.expectError(
         error.NoSpace,
-        test_client.writeHandshake(&test_client_sizing.scratch, &test_client_sizing.datagram_out, @intCast(test_client_sizing.datagram_out.len), 0),
+        test_client.writeHandshake(
+            &test_client_sizing.scratch,
+            &test_client_sizing.datagram_out,
+            @intCast(test_client_sizing.datagram_out.len),
+            0,
+        ),
     );
     try testing.expectEqual(app_sent, test_client.app.?.next_packet_number);
     try testing.expectEqual(0, test_client.replayCrypto(.app).len);

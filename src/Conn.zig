@@ -1198,6 +1198,8 @@ fn clear(self: *Conn, id: SpaceId) void {
             self.forgetSent();
         },
     }
+    // The storage is the caller's; what goes is both cursors, so a level that
+    // comes back — a rebuilt Initial after a Retry — starts at offset zero.
     self.crypto_sent[@backingInt(id)] = .{ .bytes = self.crypto_sent[@backingInt(id)].bytes };
 }
 
@@ -4060,7 +4062,12 @@ test "RFC 9000 §13.3, sent CRYPTO bytes are kept and the replay is idempotent" 
 
     var frames: [1400]u8 = undefined;
     var datagram: [1400]u8 = undefined;
-    _ = (try client.writeHandshake(&frames, &datagram, @intCast(datagram.len), 0)) orelse return error.TestUnexpectedResult;
+    _ = (try client.writeHandshake(
+        &frames,
+        &datagram,
+        @intCast(datagram.len),
+        0,
+    )) orelse return error.TestUnexpectedResult;
 
     // §13.3: the bytes are kept where they went out, from offset zero, because
     // the driver will not offer them a second time.
@@ -4074,10 +4081,330 @@ test "RFC 9000 §13.3, sent CRYPTO bytes are kept and the replay is idempotent" 
     // The second message is Handshake-level, and sending it takes the client's
     // Initial keys (§17.2.2.1). The Initial bytes go with them: a discarded
     // space hands back nothing rather than a flight nobody can read.
-    _ = (try client.writeHandshake(&frames, &datagram, @intCast(datagram.len), 0)) orelse return error.TestUnexpectedResult;
+    _ = (try client.writeHandshake(
+        &frames,
+        &datagram,
+        @intCast(datagram.len),
+        0,
+    )) orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings(finished, client.replayCrypto(.handshake));
     try testing.expect(client.initial == null);
     try testing.expectEqual(@as(usize, 0), client.replayCrypto(.initial).len);
+}
+
+test "RFC 9000 §8.1, the sending budget is a server's until the peer proves it can receive" {
+    const dcid = [_]u8{ 0xe1, 0xe2 };
+    const peer_cid = [_]u8{0xe3};
+    const secret: [protection.secret_length]u8 = @splat(0x29);
+    const keys = protection.deriveKeys(&secret, .aes_128_gcm, .v1) catch unreachable;
+
+    var server_loss: LossTables = .{};
+    var server: Conn = .init(.{
+        .role = .server,
+        .loss = server_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &peer_cid,
+        .source_connection_id = &dcid,
+        // What `serverConfig` gives a server: §8.1 has validated nothing yet.
+        .peer_address_validated = false,
+    });
+    plantSpace(&server, .handshake, keys, keys);
+
+    // Nothing received, nothing may be sent. This is the reflection case the
+    // budget exists to close.
+    try testing.expectEqual(@as(?u64, 0), server.amplificationBudget());
+
+    // A 1200-byte client Initial buys 3600 bytes, and what leaves is charged.
+    server.bytes_received = 1200;
+    try testing.expectEqual(@as(?u64, 3600), server.amplificationBudget());
+
+    var datagram: [1400]u8 = undefined;
+    var payload: [16]u8 = undefined;
+    var writer: Writer = .init(&payload);
+    try frame.write(&writer, .{ .ping = {} });
+    const untracked: Write = .{ .now = 0, .ack_eliciting = false, .in_flight = false };
+    const sent = try server.writeFrames(.handshake, writer.written(), &datagram, untracked);
+    try testing.expectEqual(@as(u64, sent), server.bytes_sent);
+    try testing.expectEqual(@as(?u64, 3600 - sent), server.amplificationBudget());
+
+    // §8.1: "Once an endpoint has successfully processed a Handshake packet from
+    // the peer, it can consider the peer address to have been validated." The
+    // machine sees that for itself, so a budget ends and does not have to be
+    // lifted by the caller.
+    try server.commitPacket(.handshake, 1, false);
+    try testing.expect(server.amplificationBudget() == null);
+
+    // §21.1.1.1: a client establishing a connection is never limited this way,
+    // which matters because its first Initial is what starts the exchange and a
+    // caller may have set the flag for the RFC 9002 PTO rule.
+    var client_loss: LossTables = .{};
+    const client: Conn = .init(.{
+        .role = .client,
+        .loss = client_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &peer_cid,
+        .peer_address_validated = false,
+    });
+    try testing.expect(client.amplificationBudget() == null);
+}
+
+test "RFC 9000 §8.1, a datagram that opens nothing still buys budget" {
+    const dcid = [_]u8{ 0xe4, 0xe5 };
+    var loss: LossTables = .{};
+    var server: Conn = .init(.{
+        .role = .server,
+        .loss = loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &.{0xe6},
+        .source_connection_id = &dcid,
+        .peer_address_validated = false,
+    });
+
+    var acked: [8]Recovery.SentPacket = undefined;
+    var lost: [8]Recovery.SentPacket = undefined;
+    var report: Recovery.Events = .init(&acked, &lost);
+    var stream_events: [8]StreamEvent = undefined;
+    var plaintext: [1400]u8 = undefined;
+    var frames: [8]frame.Frame = undefined;
+
+    // "This includes ... datagrams that contain packets that are all
+    // discarded." This one has a short header and no keys behind it, so it opens
+    // nothing at all — and the client still paid for every byte of it.
+    var junk: [64]u8 = @splat(0xaa);
+    junk[0] = 0x40;
+    try testing.expectError(error.NoKeys, server.feed(
+        &junk,
+        &plaintext,
+        &frames,
+        &stream_events,
+        &report,
+        0,
+    ));
+    try testing.expectEqual(@as(u64, junk.len), server.bytes_received);
+    try testing.expectEqual(@as(?u64, junk.len * 3), server.amplificationBudget());
+
+    // A datagram the locator refuses outright counts too, because it arrived.
+    var short: [8]u8 = @splat(0);
+    try testing.expectError(error.FixedBitZero, server.feed(
+        &short,
+        &plaintext,
+        &frames,
+        &stream_events,
+        &report,
+        0,
+    ));
+    try testing.expectEqual(@as(u64, junk.len + short.len), server.bytes_received);
+}
+
+test "RFC 9000 §13.3, a handshake message is sent in chunks the cap allows" {
+    const dcid = [_]u8{ 0xa5, 0xa6 };
+    var message: [2500]u8 = undefined;
+    for (&message, 0..) |*byte, index| byte.* = @intCast(index % 251);
+    const client_secret: [protection.secret_length]u8 = @splat(0x73);
+    const server_secret: [protection.secret_length]u8 = @splat(0x74);
+    var stub: seam.Stub = .{
+        .outbox = &.{
+            .{ .level = .handshake, .bytes = &message },
+            .{ .level = .handshake, .bytes = "after" },
+        },
+        .handshake_secrets = .{ .client = &client_secret, .server = &server_secret },
+    };
+    var sent: [4096]u8 = undefined;
+    var loss: LossTables = .{};
+    var client: Conn = .init(.{
+        .role = .client,
+        .loss = loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &.{0xa7},
+        .tls = stub.driver(),
+        .transport_parameters = identityParameters(.client, &dcid, &.{0xa7}),
+        .crypto_sent = .{ .handshake = &sent },
+    });
+
+    var frames: [1400]u8 = undefined;
+    var datagram: [1400]u8 = undefined;
+    var plain: [1400]u8 = undefined;
+    const keys = protection.deriveKeys(&client_secret, .aes_128_gcm, .v1) catch unreachable;
+    const cap: u32 = 300;
+
+    // One message at a time: the driver is not asked again while any of the
+    // one before it is unsent.
+    var offset: usize = 0;
+    var packets: usize = 0;
+    while (offset < message.len) {
+        const length = (try client.writeHandshake(&frames, &datagram, cap, 0)) orelse
+            return error.TestUnexpectedResult;
+        packets += 1;
+        try testing.expectEqual(@as(usize, 1), stub.outbox_at);
+
+        // What went on the wire: a CRYPTO frame whose offset is where the last
+        // packet stopped, and whose bytes are the next ones of the message.
+        const long = try packet.parseLong(datagram[0..length]);
+        const opened = try protection.openPacket(&keys, datagram[0..length], long.body_offset, null, &plain);
+        try testing.expect(opened.payload.len <= cap);
+        try testing.expectEqual(@as(u8, 0x06), opened.payload[0]);
+        var cursor: Cursor = .init(opened.payload[1..]);
+        const at = try varint.decode(&cursor);
+        const count = try varint.decode(&cursor);
+        try testing.expectEqual(@as(u64, offset), at);
+        try testing.expectEqualSlices(
+            u8,
+            message[offset..][0..@intCast(count)],
+            opened.payload[1 + cursor.pos ..][0..@intCast(count)],
+        );
+
+        offset += @intCast(count);
+        // The cursor follows the seal and nothing else.
+        try testing.expectEqual(@as(u32, @intCast(offset)), client.crypto_sent[@backingInt(SpaceId.handshake)].sent);
+    }
+
+    // §13.3: the buffer holds the whole message, the replay covers exactly what
+    // was sent, and the packet count is more than one.
+    try testing.expect(packets > 1);
+    const kept = client.crypto_sent[@backingInt(SpaceId.handshake)];
+    try testing.expectEqual(@as(u32, message.len), kept.len);
+    try testing.expectEqual(@as(u32, message.len), kept.sent);
+    try testing.expectEqualSlices(u8, &message, client.replayCrypto(.handshake));
+
+    // The message after it waits its turn: only now is the driver asked again.
+    _ = (try client.writeHandshake(&frames, &datagram, cap, 0)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 2), stub.outbox_at);
+}
+
+test "RFC 9000 §13.3, a chunk that cannot be sealed leaves the cursor where it was" {
+    const dcid = [_]u8{ 0xb5, 0xb6 };
+    var message: [600]u8 = @splat(0x5a);
+    const client_secret: [protection.secret_length]u8 = @splat(0x75);
+    const server_secret: [protection.secret_length]u8 = @splat(0x76);
+    var stub: seam.Stub = .{
+        .outbox = &.{.{ .level = .handshake, .bytes = &message }},
+        .handshake_secrets = .{ .client = &client_secret, .server = &server_secret },
+    };
+    var sent: [1024]u8 = undefined;
+    var loss: LossTables = .{};
+    var client: Conn = .init(.{
+        .role = .client,
+        .loss = loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &.{0xb7},
+        .tls = stub.driver(),
+        .transport_parameters = identityParameters(.client, &dcid, &.{0xb7}),
+        .crypto_sent = .{ .handshake = &sent },
+    });
+
+    var frames: [1400]u8 = undefined;
+    var datagram: [1400]u8 = undefined;
+    var tiny: [40]u8 = undefined;
+
+    // The cap is generous and the datagram is not: the seal refuses, and the
+    // cursor stays at zero because no packet left.
+    try testing.expectError(error.NoSpace, client.writeHandshake(&frames, &tiny, 1000, 0));
+    try testing.expectEqual(@as(u32, 0), client.crypto_sent[@backingInt(SpaceId.handshake)].sent);
+    try testing.expectEqual(@as(usize, 0), client.replayCrypto(.handshake).len);
+
+    // Nothing was lost: the same message goes from offset zero.
+    const first = (try client.writeHandshake(&frames, &datagram, 1000, 0)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(first > 0);
+    try testing.expectEqual(@as(u32, message.len), client.crypto_sent[@backingInt(SpaceId.handshake)].sent);
+}
+
+test "RFC 9000 §14.1, a cap that cannot pay for an Initial sends nothing" {
+    const dcid = [_]u8{ 0xc5, 0xc6 };
+    var stub: seam.Stub = .{
+        .outbox = &.{.{ .level = .initial, .bytes = "ClientHello" }},
+    };
+    var sent: [64]u8 = undefined;
+    var loss: LossTables = .{};
+    var client: Conn = .init(.{
+        .role = .client,
+        .loss = loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &.{0xc7},
+        .tls = stub.driver(),
+        .transport_parameters = identityParameters(.client, &dcid, &.{0xc7}),
+        .crypto_sent = .{ .initial = &sent },
+    });
+
+    var frames: [1400]u8 = undefined;
+    var datagram: [1400]u8 = undefined;
+
+    // A datagram under 1200 bytes is one a server drops (§14.1), so a cap that
+    // cannot pay for the floor sends nothing at all rather than a packet nobody
+    // reads.
+    try testing.expectEqual(
+        @as(?u32, null),
+        try client.writeHandshake(&frames, &datagram, Conn.min_initial_datagram - 100, 0),
+    );
+    try testing.expectEqual(@as(u32, 0), client.crypto_sent[@backingInt(SpaceId.initial)].sent);
+
+    // The bytes are still due, and go the moment the cap can afford them.
+    const length = (try client.writeHandshake(&frames, &datagram, @intCast(datagram.len), 0)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(Conn.min_initial_datagram, length);
+}
+
+test "RFC 9000 §8.1, a cap that cannot hold a packet's frames leaves them owed" {
+    const dcid = [_]u8{ 0xd5, 0xd6 };
+    var client_loss: LossTables = .{};
+    var client: Conn = .init(.{
+        .role = .client,
+        .loss = client_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &.{0xd7},
+    });
+    var server_loss: LossTables = .{};
+    var server: Conn = .init(.{
+        .role = .server,
+        .loss = server_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &.{0xd7},
+        .source_connection_id = &dcid,
+    });
+    installApp(&client, &server, @splat(0x7d), @splat(0x7e));
+
+    var datagram: [512]u8 = undefined;
+    var plaintext: [512]u8 = undefined;
+    var frames: [8]frame.Frame = undefined;
+    var stream_events: [4]StreamEvent = undefined;
+    var acked: [8]Recovery.SentPacket = undefined;
+    var lost: [8]Recovery.SentPacket = undefined;
+    var report: Recovery.Events = .init(&acked, &lost);
+    var close_frames: [64]u8 = undefined;
+
+    // A PING leaves the server owing an acknowledgment.
+    const ping = try client.writeFrames(.app, &pings(1), &datagram, .data(0));
+    _ = try server.feed(datagram[0..ping], &plaintext, &frames, &stream_events, &report, 0);
+    try testing.expect(server.ackOwed(.app));
+
+    // A cap of one byte cannot hold an ACK, and an ACK is never retransmitted:
+    // not sending it has to leave it owed, not drop it.
+    try testing.expectEqual(@as(?u32, null), try server.writeAck(.app, &datagram, 1, 0));
+    try testing.expect(server.ackOwed(.app));
+    try testing.expect((try server.writeAck(.app, &datagram, @intCast(datagram.len), 0)) != null);
+    try testing.expect(!server.ackOwed(.app));
+
+    // §8.1 has no exception for CONNECTION_CLOSE: a cap that cannot hold it
+    // sends nothing and leaves the connection open, which is the caller's to
+    // end either way.
+    try testing.expectEqual(
+        @as(?u32, null),
+        try client.close(.{ .error_code = 0 }, &close_frames, &datagram, 1, 0),
+    );
+    try testing.expectEqual(State.open, client.state);
+    try testing.expect((try client.close(
+        .{ .error_code = 0 },
+        &close_frames,
+        &datagram,
+        @intCast(datagram.len),
+        0,
+    )) != null);
+    try testing.expectEqual(State.closing, client.state);
 }
 
 test "RFC 9000 §14.1, an Initial datagram is expanded to 1200 bytes" {
@@ -4242,7 +4569,12 @@ test "RFC 9000 §17.2.5.3, a Retry rekeys the Initial space and keeps its packet
 
     var frames: [1400]u8 = undefined;
     var datagram: [1400]u8 = undefined;
-    _ = (try client.writeHandshake(&frames, &datagram, @intCast(datagram.len), 0)) orelse return error.TestUnexpectedResult;
+    _ = (try client.writeHandshake(
+        &frames,
+        &datagram,
+        @intCast(datagram.len),
+        0,
+    )) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u64, 1), client.initial.?.next_packet_number);
 
     // The server challenges (§17.2.5), naming its own connection ID and a token.
@@ -5156,7 +5488,10 @@ test "RFC 9001 §5.2, two machines exchange an Initial and one acknowledges" {
     var plaintext: [1400]u8 = undefined;
 
     // Nothing has arrived yet, so there is nothing to acknowledge.
-    try testing.expectError(error.NothingToAcknowledge, server.writeAck(.initial, &datagram, @intCast(datagram.len), 0));
+    try testing.expectError(
+        error.NothingToAcknowledge,
+        server.writeAck(.initial, &datagram, @intCast(datagram.len), 0),
+    );
 
     const payload = pings(4);
     var frames: [8]frame.Frame = undefined;
@@ -5593,6 +5928,7 @@ test "RFC 9000 §13.2.1, the acknowledgment summary lists the spaces in order" {
     installApp(&client, &server, client_secret, server_secret);
 
     var datagram: [512]u8 = undefined;
+    var close_frames: [64]u8 = undefined;
     var plaintext: [1400]u8 = undefined;
     var frames: [8]frame.Frame = undefined;
 
@@ -5618,7 +5954,6 @@ test "RFC 9000 §13.2.1, the acknowledgment summary lists the spaces in order" {
     try testing.expectEqualSlices(SpaceId, &.{.app}, server.acksOwed(&due));
 
     // §10.2.2: a connection that has closed owes nothing at all.
-    var close_frames: [64]u8 = undefined;
     _ = try server.close(.{ .error_code = 0, .reason = "done" }, &close_frames, &datagram, @intCast(datagram.len), 0);
     try testing.expectEqual(@as(usize, 0), server.acksOwed(&due).len);
     try testing.expect(!server.ackOwed(.app));
@@ -6752,7 +7087,8 @@ test "RFC 9000 §13.3, a server sends HANDSHAKE_DONE once its handshake is confi
     // client the frame that says so.
     stub.confirmed = true;
     try testing.expect(server.handshakeConfirmed());
-    const sent = (try server.writeConfirmation(&datagram, @intCast(datagram.len), 0)) orelse return error.TestUnexpectedResult;
+    const sent = (try server.writeConfirmation(&datagram, @intCast(datagram.len), 0)) orelse
+        return error.TestUnexpectedResult;
 
     // The client reads it as HANDSHAKE_DONE, which is what confirms its side.
     try testing.expect(!client.handshakeConfirmed());
@@ -7296,7 +7632,10 @@ test "RFC 9000 §20.1, a driver failure carries the CRYPTO_ERROR to close with" 
     var frames: [1400]u8 = undefined;
     // The alert is one error, and the code the caller closes with is the
     // CRYPTO_ERROR value the driver named, not a table of alerts here.
-    try testing.expectError(error.HandshakeFailed, client.writeHandshake(&frames, &datagram, @intCast(datagram.len), 0));
+    try testing.expectError(
+        error.HandshakeFailed,
+        client.writeHandshake(&frames, &datagram, @intCast(datagram.len), 0),
+    );
     try testing.expectEqual(@as(u64, 0x150), client.tls.?.errorCode());
 }
 
@@ -9909,7 +10248,13 @@ test "RFC 9000 §19.19, an application close carries the application's code" {
 
     // 1-RTT keys exist, so the close goes there and the peer reads it in the
     // application space (§10.2.1).
-    const length = (try client.close(.{ .application = true, .error_code = 0x42 }, &scratch, &datagram, @intCast(datagram.len), 0)).?;
+    const length = (try client.close(
+        .{ .application = true, .error_code = 0x42 },
+        &scratch,
+        &datagram,
+        @intCast(datagram.len),
+        0,
+    )).?;
     const opened = try server.feed(datagram[0..length], &plaintext, &frames, &stream_events, &report, 0);
     try testing.expectEqual(.app, opened.space);
     const received = opened.frames[0].connection_close;
@@ -10384,7 +10729,13 @@ test "RFC 9000 §13.3, a lost MAX_DATA and MAX_STREAM_DATA go again with the cur
     try testing.expectEqual(@as(u64, 0), due[1].max_stream_data.stream_id);
     try testing.expectEqual(@as(u64, 104), due[1].max_stream_data.maximum);
 
-    const second = (try f.server.writeFlowControl(&owed, &control_bytes, &f.datagram, @intCast(f.datagram.len), 0)) orelse
+    const second = (try f.server.writeFlowControl(
+        &owed,
+        &control_bytes,
+        &f.datagram,
+        @intCast(f.datagram.len),
+        0,
+    )) orelse
         return error.TestUnexpectedResult;
     try testing.expectEqual(@as(usize, 0), f.server.flowControlOwed(&owed).len);
     _ = try f.client.feed(f.datagram[0..second], &plaintext, &frames, &stream_events, &f.report, 0);
@@ -10507,7 +10858,8 @@ test "RFC 9000 §13.3, a lost HANDSHAKE_DONE is sent once more, not twice" {
 
     // §13.3: "The HANDSHAKE_DONE frame MUST be retransmitted until it is
     // acknowledged." Once for the one loss, and then it is in flight again.
-    const again = (try server.writeConfirmation(&datagram, @intCast(datagram.len), 0)) orelse return error.TestUnexpectedResult;
+    const again = (try server.writeConfirmation(&datagram, @intCast(datagram.len), 0)) orelse
+        return error.TestUnexpectedResult;
     try testing.expectEqual(@as(?u32, null), try server.writeConfirmation(&datagram, @intCast(datagram.len), 0));
 
     var plaintext: [1400]u8 = undefined;

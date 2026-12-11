@@ -438,6 +438,22 @@ All notable changes to quic are recorded here. The format follows
 
 ### Changed
 
+- A server now respects RFC 9000 §8.1's anti-amplification limit.
+  `Conn.serverConfig` starts it unvalidated, `Conn.amplificationBudget`
+  reports how many more bytes it may send — three times what it has received,
+  and null once the peer proves it can receive by sending a Handshake packet
+  — and `quic-io` builds every packet under a payload cap of that budget, so
+  the bytes on the wire are bounded and never the caller's buffer. A packet
+  the cap cannot hold is not sent: a handshake message is now copied into
+  `Config.crypto_sent` whole and sent in chunks, so one larger than a datagram
+  goes out over several instead of being refused, and an ACK, window update,
+  HANDSHAKE_DONE, or CONNECTION_CLOSE that does not fit stays owed. Every
+  machine writer that builds its own frames (`writeHandshake`, `writeAck`,
+  `writeConfirmation`, `writeFlowControl`, `close`) now takes the payload cap
+  the caller allows, and `writeAck` and `close` return null when the cap
+  cannot hold the packet. A client is never limited this way (§21.1.1.1), and
+  a caller that validated an address by a token reports it with
+  `Conn.onPeerAddressValidated`.
 - `baskingspot/tls` v0.6.1 replaces the 0.4.6 commit pin. The handshake is the
   same on the wire; the driver moved to the release's surface. Three things a
   caller can notice. `driver.Fixed.credentials` is now fallible: tls parses the

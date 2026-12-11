@@ -157,11 +157,12 @@ const max_crypto_frame_overhead = 1 + 8 + 8;
 
 /// The most a packet's own framing can take before its payload: a long header
 /// with a 20-byte destination ID and this endpoint's own source ID, a four-byte
-/// packet number, a two-byte Length varint, and the tag. The cap the
-/// anti-amplification budget hands the machine leaves this much of the budget
-/// for everything that is not payload, so a payload that fits leaves a packet
-/// that fits.
-const packet_overhead = 1 + 4 + 1 + max_peer_id_len + 1 + id_len + 2 + 4 + quic.protection.tag_length;
+/// Length varint (§16's widest form, so a packet over 16383 bytes is covered
+/// too), a four-byte packet number, and the tag. The cap the anti-amplification
+/// budget hands the machine leaves this much of the budget for everything that
+/// is not payload, so a payload that fits leaves a packet that fits. A client's
+/// Initial may carry a token on top of this, and a client is never limited.
+const packet_overhead = 1 + 4 + 1 + max_peer_id_len + 1 + id_len + 4 + 4 + quic.protection.tag_length;
 
 /// The shared socket state. The connection does not own this pointer.
 socket: *Socket,
@@ -1297,9 +1298,16 @@ fn nextTimeout(self: *Core) Io.Timeout {
 /// server whose peer has proved it can receive — and then the writers bound
 /// themselves by `out` as they always did.
 fn payloadCap(self: *const Core) u32 {
-    const out = self.socket.storage.datagram_out;
-    const budget = self.conn.amplificationBudget() orelse return math.maxInt(u32);
-    const room = @min(@as(u64, out.len), budget);
+    return capFor(self.conn.amplificationBudget(), self.socket.storage.datagram_out.len);
+}
+
+/// The cap itself, split out so a test can pin both directions without standing
+/// up a socket. Null is "the limit does not apply" and lets the machine bound
+/// itself by the output buffer, as it always did; a budget whose framing cannot
+/// fit even an empty payload is zero, which every writer refuses.
+fn capFor(budget: ?u64, datagram: usize) u32 {
+    const allowed = budget orelse return math.maxInt(u32);
+    const room = @min(@as(u64, datagram), allowed);
     if (room <= packet_overhead) return 0;
     return @intCast(room - packet_overhead);
 }
@@ -1314,9 +1322,21 @@ fn payloadCap(self: *const Core) u32 {
 /// may act on is the common case, and an unvalidated server's budget grows with
 /// every datagram the peer sends, so waiting is waiting on the peer, not a stall.
 fn recoveryAffordable(self: *const Core, due: RecoveryDriver.Deadline) bool {
-    const budget = self.conn.amplificationBudget() orelse return true;
-    if (due.space == @intFromEnum(Conn.SpaceId.initial)) return budget >= Conn.min_initial_datagram;
-    return budget > packet_overhead;
+    if (due.space == @backingInt(Conn.SpaceId.initial)) {
+        return recoveryFits(self.conn.amplificationBudget(), .initial);
+    }
+    return recoveryFits(self.conn.amplificationBudget(), .handshake);
+}
+
+/// Whether a probe in `space` fits `budget`, split out for the test below. Null
+/// is "the limit does not apply"; an Initial pays §14.1's 1200 bytes whatever it
+/// carries, and every other space needs a payload byte and the framing.
+fn recoveryFits(budget: ?u64, space: Conn.SpaceId) bool {
+    const allowed = budget orelse return true;
+    return switch (space) {
+        .initial => allowed >= Conn.min_initial_datagram,
+        .handshake, .app => allowed > packet_overhead,
+    };
 }
 
 /// Room for one more tracked 1-RTT packet carrying an owed frame: a sent-table
@@ -2111,4 +2131,32 @@ test "RFC 9002 §6.1.2, a loss timer's STREAM data leaves in the same turn, with
     var carrying: usize = 0;
     for (&f.sent_streams[0]) |*record| carrying += record.written().len;
     try testing.expectEqual(@as(usize, 1), carrying);
+}
+
+test "RFC 9000 §8.1, the cap bounds the wire, not the buffer" {
+    // 4096 is the buffer that made attempt 2 send nothing: the budget was 3600,
+    // and the gate compared it to the buffer's width.
+    const datagram = 4096;
+    // A client, or a server whose peer is validated: no limit, so the machine
+    // bounds a packet by the buffer exactly as it did before this existed.
+    try testing.expectEqual(math.maxInt(u32), capFor(null, datagram));
+    // The first budget a 1200-byte ClientHello buys, less the packet's own
+    // framing: a payload that fits the cap leaves a packet that fits the budget.
+    try testing.expectEqual(@as(u32, 3600 - packet_overhead), capFor(3600, datagram));
+    // The same budget in a smaller buffer: the buffer still bounds one packet.
+    try testing.expectEqual(@as(u32, 1500 - packet_overhead), capFor(3600, 1500));
+    // A budget the framing cannot fit is no payload at all, not a negative one.
+    try testing.expectEqual(@as(u32, 0), capFor(packet_overhead, datagram));
+    try testing.expectEqual(@as(u32, 0), capFor(0, datagram));
+
+    // §6.2.2.1 of RFC 9002: a deadline is armed only when its packet fits. An
+    // Initial pays §14.1's 1200 bytes whatever it carries, and every other
+    // space needs a payload byte and the framing.
+    try testing.expect(recoveryFits(null, .initial));
+    try testing.expect(recoveryFits(Conn.min_initial_datagram, .initial));
+    try testing.expect(!recoveryFits(Conn.min_initial_datagram - 1, .initial));
+    try testing.expect(recoveryFits(packet_overhead + 1, .handshake));
+    try testing.expect(!recoveryFits(packet_overhead, .handshake));
+    try testing.expect(recoveryFits(packet_overhead + 1, .app));
+    try testing.expect(!recoveryFits(packet_overhead, .app));
 }

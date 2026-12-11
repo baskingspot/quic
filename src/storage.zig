@@ -353,7 +353,12 @@ test "RFC 9000 §13.3, a Conn over Storage handshakes, resends a lost packet, an
     _ = try testFeed(&server, &test_server, first);
     server_stub.confirmed = true;
     try server.installSpaces();
-    const hello = (try server.writeHandshake(&test_server.scratch, &test_server.datagram, @intCast(test_server.datagram.len), 0)).?;
+    const hello = (try server.writeHandshake(
+        &test_server.scratch,
+        &test_server.datagram,
+        @intCast(test_server.datagram.len),
+        0,
+    )).?;
     _ = try testFeed(&client, &test_client, test_server.datagram[0..hello]);
     try testing.expectEqualSlices(u8, &server_id, client.destination_connection_id);
 
