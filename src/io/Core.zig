@@ -301,16 +301,22 @@ pub fn stop(self: *Core, io: Io) void {
 ///
 /// Cleanup, like a `defer`: a canceled caller still sends the close, so the
 /// whole of it runs with cancelation blocked.
+///
+/// A single-connection endpoint stops its tasks even when the connection has
+/// already failed. A `connect` that timed out is closed before its caller sees
+/// the error, and the receive task would otherwise sit in the socket forever.
 pub fn close(self: *Core, io: Io, code: u64, generation: u64) void {
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
     self.socket.mutex.lockUncancelable(io);
-    const current = self.generation == generation and self.phase != .listening and self.phase != .closed;
+    const ours = self.generation == generation;
+    const current = ours and self.phase != .listening and self.phase != .closed;
     self.socket.mutex.unlock(io);
-    if (!current) return;
-    // A single-connection endpoint keeps its old stop-before-close behavior.
+    // A single-connection endpoint keeps its old stop-before-close behavior,
+    // and the tasks are its one core's whether the connection is open or not.
     // A pool keeps the other connections' tasks running.
-    if (self.socket.capacity == 1) self.stop(io);
+    if (ours and self.socket.capacity == 1) self.stop(io);
+    if (!current) return;
     self.socket.mutex.lockUncancelable(io);
     defer self.socket.mutex.unlock(io);
     if (self.generation != generation) return;

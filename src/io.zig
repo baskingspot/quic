@@ -1793,6 +1793,33 @@ test "the handshake's buffers come from the allocator at listen and connect, siz
     try testing.expectEqual(client_counted.allocations, client_counted.deallocations);
 }
 
+test "RFC 9000 §10.1, a connect that times out stops the endpoint's tasks" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const any: IpAddress = .{ .ip4 = .loopback(0) };
+
+    // A bound socket that never answers: every Initial goes into a hole, so the
+    // handshake can only end on the idle timeout.
+    const silent = try any.bind(io, .{ .mode = .dgram });
+    defer silent.close(io);
+
+    var endpoint: Endpoint(Sizing(.{})) = undefined;
+    defer endpoint.deinit(io);
+    try testing.expectError(error.IdleTimeout, endpoint.connect(testing.allocator, .{
+        .io = io,
+        .socket = try any.bind(io, .{ .mode = .dgram }),
+        .peer = silent.address,
+        .trust = .insecure,
+        .parameters = .{ .max_idle_timeout = 50 },
+    }));
+
+    // The endpoint owns the socket from `connect` on, including a failed one.
+    // If the receive task is still parked in `receive`, the `threaded.deinit`
+    // below waits for it forever: a dropped handshake has to fail, not hang.
+    try testing.expect(!endpoint.socket.started);
+}
+
 // -- The application level's CRYPTO buffers ----------------------------------
 //
 // Two machines over two `Sizing`s, wired as `Endpoint.machine` wires one, with
