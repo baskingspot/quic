@@ -1476,6 +1476,21 @@ const LossFixture = struct {
 var loss_fixture: LossFixture = .{};
 var reclaim_fixture: LossFixture = .{};
 
+test "the loss fixture owns the connection IDs its machines borrow" {
+    const f = &loss_fixture;
+    f.* = .{};
+    try f.init();
+    defer f.deinit();
+
+    // `Conn` borrows these for the life of the connection, so they must be
+    // storage the fixture owns: both machines' destination and source IDs
+    // point at these fields, not at anything with a shorter lifetime.
+    try testing.expectEqual(@intFromPtr(&f.server_id[0]), @intFromPtr(f.core.conn.destination_connection_id.ptr));
+    try testing.expectEqual(@intFromPtr(&f.client_id[0]), @intFromPtr(f.core.conn.source_connection_id.ptr));
+    try testing.expectEqual(@intFromPtr(&f.client_id[0]), @intFromPtr(f.server.destination_connection_id.ptr));
+    try testing.expectEqual(@intFromPtr(&f.server_id[0]), @intFromPtr(f.server.source_connection_id.ptr));
+}
+
 /// The handle above the core. These tests drive `Stream.write`, because that is
 /// what registers on the condition in production; the core alone cannot show
 /// the call site they pin.
