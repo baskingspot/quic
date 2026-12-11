@@ -330,7 +330,12 @@ test "RFC 9000 §13.3, a Conn over Storage handshakes, resends a lost packet, an
         .connection_id = &.{ 0xc1, 0xc2 },
         .tls = client_stub.driver(),
     }));
-    const flight = (try client.writeHandshake(&test_client.scratch, &test_client.datagram, 0)).?;
+    const flight = (try client.writeHandshake(
+        &test_client.scratch,
+        &test_client.datagram,
+        @intCast(test_client.datagram.len),
+        0,
+    )).?;
     const first = test_client.datagram[0..flight];
 
     var server_stub: handshake.Stub = .{
@@ -348,7 +353,7 @@ test "RFC 9000 §13.3, a Conn over Storage handshakes, resends a lost packet, an
     _ = try testFeed(&server, &test_server, first);
     server_stub.confirmed = true;
     try server.installSpaces();
-    const hello = (try server.writeHandshake(&test_server.scratch, &test_server.datagram, 0)).?;
+    const hello = (try server.writeHandshake(&test_server.scratch, &test_server.datagram, @intCast(test_server.datagram.len), 0)).?;
     _ = try testFeed(&client, &test_client, test_server.datagram[0..hello]);
     try testing.expectEqualSlices(u8, &server_id, client.destination_connection_id);
 
@@ -356,7 +361,7 @@ test "RFC 9000 §13.3, a Conn over Storage handshakes, resends a lost packet, an
     client_stub.app_secrets = secrets;
     try client.installSpaces();
     try testing.expectEqual(Small.receive_limit, client.peer.?.max_data);
-    const done = (try server.writeConfirmation(&test_server.datagram, 0)).?;
+    const done = (try server.writeConfirmation(&test_server.datagram, @intCast(test_server.datagram.len), 0)).?;
     _ = try testFeed(&client, &test_client, test_server.datagram[0..done]);
     try testing.expect(client.handshakeConfirmed());
 
@@ -367,7 +372,7 @@ test "RFC 9000 §13.3, a Conn over Storage handshakes, resends a lost packet, an
     // Never delivered. A PING that is, and its ACK, arm the loss timer.
     const later = try client.writeFrames(.app, &.{0x01}, &test_client.datagram, .data(0));
     _ = try testFeed(&server, &test_server, test_client.datagram[0..later]);
-    const ack = try server.writeAck(.app, &test_server.datagram, 0);
+    const ack = (try server.writeAck(.app, &test_server.datagram, @intCast(test_server.datagram.len), 0)).?;
     _ = try testFeed(&client, &test_client, test_server.datagram[0..ack]);
     var timers = test_client.recoveryDriver();
     const options = client.recoveryOptions();

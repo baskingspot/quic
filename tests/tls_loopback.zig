@@ -155,11 +155,11 @@ test "RFC 9001 §4, a client and a server complete a TLS handshake through Conn"
     var rounds: usize = 0;
     while (rounds < 8) : (rounds += 1) {
         var moved = false;
-        while (try client.writeHandshake(&payload, &datagram, 0)) |sent| {
+        while (try client.writeHandshake(&payload, &datagram, @intCast(datagram.len), 0)) |sent| {
             _ = try server.feed(datagram[0..sent], &plaintext, &frames, &stream_events, &report, 0);
             moved = true;
         }
-        while (try server.writeHandshake(&payload, &datagram, 0)) |sent| {
+        while (try server.writeHandshake(&payload, &datagram, @intCast(datagram.len), 0)) |sent| {
             _ = try client.feed(datagram[0..sent], &plaintext, &frames, &stream_events, &report, 0);
             moved = true;
         }
