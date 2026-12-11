@@ -887,8 +887,10 @@ pub const Space = struct {
 role: Role,
 /// The version this connection speaks: the one its long headers carry and the
 /// one that selects the Initial salt, the HKDF labels, and the Retry key
-/// (`version.properties`). One per connection: a switch between compatible
-/// versions is a new connection, not a second field (RFC 9368 §2.4).
+/// (`version.properties`). One per connection. RFC 9368's compatible
+/// negotiation, which changes versions inside one connection (§2.3), is not
+/// implemented; the Version Negotiation packet path is §2.1's incompatible
+/// negotiation, and §2.4 makes that a second connection.
 version: packet.Version = .v1,
 /// RFC 9368 §4: this attempt exists because of a Version Negotiation packet.
 version_negotiated: bool = false,
@@ -3268,8 +3270,9 @@ fn onFlowControlSent(self: *Conn, number: u64, frames: []const frame.Frame) void
 /// that makes the answer `.ignore`.
 ///
 /// `.negotiate` names the version of a new attempt, not a switch inside this
-/// one: §2.4 keeps the two first flights in different connections, and `Conn`
-/// speaks one version. A caller that takes it builds a fresh `Conn` with that
+/// one: this is §2.1's incompatible negotiation, which §2.4 treats as two
+/// connections, and `Conn` speaks one version. A compatible switch (§2.3) is
+/// not implemented. A caller that takes it builds a fresh `Conn` with that
 /// `Config.version` and `Config.version_negotiated` set, which is what makes its
 /// own `version_information` part of the new attempt (§4).
 pub fn onVersionNegotiation(

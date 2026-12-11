@@ -67,8 +67,10 @@ pub const VersionNegotiation = struct {
     /// that is the order the version_information it sends will use and the two
     /// must agree (§4's downgrade check re-runs this choice).
     ///
-    /// The attempt's version is still never switched in place: the answer is a
-    /// different connection, which §2.4 says is the conceptual model anyway.
+    /// The attempt's version is still never switched in place. This is §2.1's
+    /// incompatible negotiation, and §2.4 makes its second first flight a
+    /// second connection; compatible negotiation (§2.3) is a different
+    /// mechanism whose switch this package does not implement.
     pub fn handle(
         response: *const packet.VersionNegotiation,
         attempted: packet.Version,
@@ -108,6 +110,11 @@ pub const VersionNegotiation = struct {
     /// only if this server accepts it and it is compatible with the version the
     /// client chose (§2.2: nothing is assumed compatible unless a document says
     /// so, and RFC 9369 §4 says so for versions 1 and 2).
+    ///
+    /// The conversion of a first flight that would follow a choice (§2.3) is
+    /// not implemented: `Conn` speaks one version for the life of a
+    /// connection. A caller uses this to decide whether it can accept the
+    /// first flight as it stands, not to change versions mid-connection.
     pub fn choose(
         client: TransportParameters.VersionInformation,
         accepted: []const packet.Version,
