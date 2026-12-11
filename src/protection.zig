@@ -5,6 +5,11 @@
 //! packet before any handshake exists. That is the whole reason this module can
 //! be written and tested before the handshake work lands.
 //!
+//! The salt and the labels are the version's, not the protocol's: RFC 9369 §3
+//! gives version 2 its own, and ~version.properties~ is the one place that
+//! picks them. Everything in this module above that selection is identical for
+//! both versions, which is the point of the exercise.
+//!
 //! The AEAD is AES-128-GCM for Initial packets (§5.3, and §5.5 says AES header
 //! protection applies until TLS picks a suite). TLS_AES_256_GCM_SHA384 is a
 //! later addition, not a missing primitive: std has the SHA-384 HMAC and
@@ -34,6 +39,7 @@ const ChaCha20Poly1305 = crypto.aead.chacha_poly.ChaCha20Poly1305;
 const hkdf = @import("hkdf.zig");
 pub const secret_length = hkdf.secret_length;
 const packet_number = @import("packet_number.zig");
+const version = @import("version.zig");
 
 /// The AEADs this package protects packets with today. TLS_AES_256_GCM_SHA384
 /// is not wired up; its parts are in std.
@@ -63,12 +69,6 @@ pub const tag_length = 16;
 pub const sample_length = 16;
 pub const mask_length = 5;
 pub const nonce_length = 12;
-/// RFC 9001 §5.2: the version 1 Initial salt.
-pub const initial_salt = [_]u8{
-    0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3,
-    0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad,
-    0xcc, 0xbb, 0x7f, 0x0a,
-};
 
 pub const Error = error{
     /// §5.4.2: the packet is too short to hold a complete header protection
@@ -110,9 +110,12 @@ pub const InitialSecrets = struct {
 /// §5.2: both Initial secrets from the client's Destination Connection ID.
 ///
 /// The ID is the one in the client's first Initial packet, which after a Retry
-/// is the one the server chose.
-pub fn initialSecrets(destination_connection_id: []const u8) InitialSecrets {
-    const initial = hkdf.HkdfSha256.extract(&initial_salt, destination_connection_id);
+/// is the one the server chose. The salt is the version's (RFC 9369 §3.3.1);
+/// the two secret labels are not, because §3.3.2 changes only the labels that
+/// take "quic" as their prefix, and these are "client in" and "server in".
+pub fn initialSecrets(wire_version: version.Version, destination_connection_id: []const u8) InitialSecrets {
+    const salt = version.properties(wire_version).initial_salt;
+    const initial = hkdf.HkdfSha256.extract(&salt, destination_connection_id);
     return .{
         .client = hkdf.expandLabel(secret_length, initial, "client in", ""),
         .server = hkdf.expandLabel(secret_length, initial, "server in", ""),
@@ -124,7 +127,11 @@ pub fn initialSecrets(destination_connection_id: []const u8) InitialSecrets {
 /// The secret is a slice because its length is the suite's, not ours: TLS 1.3
 /// hands out 32-byte secrets for SHA-256 suites and 48-byte ones for SHA-384,
 /// and a 48-byte secret is refused here instead of being truncated to 32.
-pub fn deriveKeys(secret: []const u8, suite: Suite) Error!Keys {
+///
+/// The four labels are the version's (RFC 9369 §3.3.2): "quic key" for version
+/// 1, "quicv2 key" for version 2. A key derived for the wrong version is a
+/// packet nobody can open, so the version is a parameter and not a default.
+pub fn deriveKeys(secret: []const u8, suite: Suite, wire_version: version.Version) Error!Keys {
     if (secret.len != suite.secretLength()) return error.SecretLengthMismatch;
 
     var keys: Keys = .{
@@ -133,18 +140,19 @@ pub fn deriveKeys(secret: []const u8, suite: Suite) Error!Keys {
         .iv = @splat(0),
         .hp = @splat(0),
     };
+    const labels = version.properties(wire_version);
     const sha256_secret: [secret_length]u8 = secret[0..secret_length].*;
-    keys.iv = hkdf.expandLabel(nonce_length, sha256_secret, "quic iv", "");
+    keys.iv = hkdf.expandLabel(nonce_length, sha256_secret, labels.iv_label, "");
     switch (suite) {
         .aes_128_gcm => {
-            const key = hkdf.expandLabel(16, sha256_secret, "quic key", "");
-            const hp = hkdf.expandLabel(16, sha256_secret, "quic hp", "");
+            const key = hkdf.expandLabel(16, sha256_secret, labels.key_label, "");
+            const hp = hkdf.expandLabel(16, sha256_secret, labels.hp_label, "");
             @memcpy(keys.key[0..16], &key);
             @memcpy(keys.hp[0..16], &hp);
         },
         .chacha20_poly1305 => {
-            keys.key = hkdf.expandLabel(32, sha256_secret, "quic key", "");
-            keys.hp = hkdf.expandLabel(32, sha256_secret, "quic hp", "");
+            keys.key = hkdf.expandLabel(32, sha256_secret, labels.key_label, "");
+            keys.hp = hkdf.expandLabel(32, sha256_secret, labels.hp_label, "");
         },
     }
     return keys;
@@ -379,9 +387,9 @@ fn readTruncated(bytes: []const u8) u64 {
 
 test "RFC 9001 Appendix A.1, the client and server keys from the Initial secret" {
     const dcid = [_]u8{ 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08 };
-    const secrets = initialSecrets(&dcid);
+    const secrets = initialSecrets(.v1, &dcid);
 
-    const client = try deriveKeys(&secrets.client, .aes_128_gcm);
+    const client = try deriveKeys(&secrets.client, .aes_128_gcm, .v1);
     try testing.expectEqualSlices(u8, &.{
         0x1f, 0x36, 0x96, 0x13, 0xdd, 0x76, 0xd5, 0x46,
         0x77, 0x30, 0xef, 0xcb, 0xe3, 0xb1, 0xa2, 0x2d,
@@ -394,7 +402,7 @@ test "RFC 9001 Appendix A.1, the client and server keys from the Initial secret"
         0x28, 0x3a, 0x1e, 0x99, 0x33, 0xad, 0xed, 0xd2,
     }, client.headerKeyBytes());
 
-    const server = try deriveKeys(&secrets.server, .aes_128_gcm);
+    const server = try deriveKeys(&secrets.server, .aes_128_gcm, .v1);
     try testing.expectEqualSlices(u8, &.{
         0xcf, 0x3a, 0x53, 0x31, 0x65, 0x3c, 0x36, 0x4c,
         0x88, 0xf0, 0xf3, 0x79, 0xb6, 0x06, 0x7e, 0x37,
@@ -410,13 +418,13 @@ test "RFC 9001 Appendix A.1, the client and server keys from the Initial secret"
 
 test "RFC 9001 Appendix A.2 and A.3, the header protection masks" {
     const dcid = [_]u8{ 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08 };
-    const secrets = initialSecrets(&dcid);
+    const secrets = initialSecrets(.v1, &dcid);
 
     const sample = [_]u8{
         0xd1, 0xb1, 0xc9, 0x8d, 0xd7, 0x68, 0x9f, 0xb8,
         0xec, 0x11, 0xd2, 0x42, 0xb1, 0x23, 0xdc, 0x9b,
     };
-    const client_keys = try deriveKeys(&secrets.client, .aes_128_gcm);
+    const client_keys = try deriveKeys(&secrets.client, .aes_128_gcm, .v1);
     const client_mask = mask(&client_keys, sample);
     try testing.expectEqualSlices(u8, &.{ 0x43, 0x7b, 0x9a, 0xec, 0x36 }, &client_mask);
 
@@ -424,7 +432,7 @@ test "RFC 9001 Appendix A.2 and A.3, the header protection masks" {
         0x2c, 0xd0, 0x99, 0x1c, 0xd2, 0x5b, 0x0a, 0xac,
         0x40, 0x6a, 0x58, 0x16, 0xb6, 0x39, 0x41, 0x00,
     };
-    const server_keys = try deriveKeys(&secrets.server, .aes_128_gcm);
+    const server_keys = try deriveKeys(&secrets.server, .aes_128_gcm, .v1);
     const server_mask = mask(&server_keys, server_sample);
     try testing.expectEqualSlices(u8, &.{ 0x2e, 0xc0, 0xd8, 0x35, 0x6a }, &server_mask);
 }
@@ -436,7 +444,7 @@ test "RFC 9001 Appendix A.5, the ChaCha20 header protection mask and the nonce" 
         0x54, 0x43, 0xf1, 0x82, 0x03, 0xa0, 0x7d, 0x60,
         0x60, 0xf6, 0x88, 0xf3, 0x0f, 0x21, 0x63, 0x2b,
     };
-    const keys = try deriveKeys(&secret, .chacha20_poly1305);
+    const keys = try deriveKeys(&secret, .chacha20_poly1305, .v1);
 
     try testing.expectEqualSlices(u8, &.{
         0xc6, 0xd9, 0x8f, 0xf3, 0x44, 0x1c, 0x3f, 0xe1,
@@ -457,6 +465,177 @@ test "RFC 9001 Appendix A.5, the ChaCha20 header protection mask and the nonce" 
     try testing.expectEqualSlices(u8, &.{ 0xae, 0xfe, 0xfe, 0x7d, 0x03 }, &mask(&keys, sample));
 }
 
+test "RFC 9369 A.1, the version 2 Initial keys from the same connection ID" {
+    const dcid = [_]u8{ 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08 };
+    const secrets = initialSecrets(.v2, &dcid);
+
+    // The salt of §3.3.1 over the same connection ID leaves different secrets.
+    try testing.expectEqualSlices(u8, &.{
+        0x14, 0xec, 0x9d, 0x6e, 0xb9, 0xfd, 0x7a, 0xf8, 0x3b, 0xf5, 0xa6, 0x68, 0xbc, 0x17, 0xa7, 0xe2,
+        0x83, 0x76, 0x6a, 0xad, 0xe7, 0xec, 0xd0, 0x89, 0x1f, 0x70, 0xf9, 0xff, 0x7f, 0x4b, 0xf4, 0x7b,
+    }, &secrets.client);
+    try testing.expectEqualSlices(u8, &.{
+        0x02, 0x63, 0xdb, 0x17, 0x82, 0x73, 0x1b, 0xf4, 0x58, 0x8e, 0x7e, 0x4d, 0x93, 0xb7, 0x46, 0x39,
+        0x07, 0xcb, 0x8c, 0xd8, 0x20, 0x0b, 0x5d, 0xa5, 0x5a, 0x8b, 0xd4, 0x88, 0xea, 0xfc, 0x37, 0xc1,
+    }, &secrets.server);
+
+    // And the labels of §3.3.2 turn them into the printed keys.
+    const client = try deriveKeys(&secrets.client, .aes_128_gcm, .v2);
+    try testing.expectEqualSlices(u8, &.{
+        0x8b, 0x1a, 0x0b, 0xc1, 0x21, 0x28, 0x42, 0x90, 0xa2, 0x9e, 0x09, 0x71, 0xb5, 0xcd, 0x04, 0x5d,
+    }, client.keyBytes());
+    try testing.expectEqualSlices(u8, &.{
+        0x91, 0xf7, 0x3e, 0x23, 0x51, 0xd8, 0xfa, 0x91, 0x66, 0x0e, 0x90, 0x9f,
+    }, &client.iv);
+    try testing.expectEqualSlices(u8, &.{
+        0x45, 0xb9, 0x5e, 0x15, 0x23, 0x5d, 0x6f, 0x45, 0xa6, 0xb1, 0x9c, 0xbc, 0xb0, 0x29, 0x4b, 0xa9,
+    }, client.headerKeyBytes());
+
+    const server = try deriveKeys(&secrets.server, .aes_128_gcm, .v2);
+    try testing.expectEqualSlices(u8, &.{
+        0x82, 0xdb, 0x63, 0x78, 0x61, 0xd5, 0x5e, 0x1d, 0x01, 0x1f, 0x19, 0xea, 0x71, 0xd5, 0xd2, 0xa7,
+    }, server.keyBytes());
+    try testing.expectEqualSlices(u8, &.{
+        0xdd, 0x13, 0xc2, 0x76, 0x49, 0x9c, 0x02, 0x49, 0xd3, 0x31, 0x06, 0x52,
+    }, &server.iv);
+    try testing.expectEqualSlices(u8, &.{
+        0xed, 0xf6, 0xd0, 0x5c, 0x83, 0x12, 0x12, 0x01, 0xb4, 0x36, 0xe1, 0x68, 0x77, 0x59, 0x3c, 0x3a,
+    }, server.headerKeyBytes());
+
+    // The same connection ID under version 1 is still the RFC 9001 A.1 key:
+    // the new row did not move the old one.
+    const v1_secrets = initialSecrets(.v1, &dcid);
+    const v1 = try deriveKeys(&v1_secrets.client, .aes_128_gcm, .v1);
+    try testing.expectEqualSlices(u8, &.{
+        0x1f, 0x36, 0x96, 0x13, 0xdd, 0x76, 0xd5, 0x46,
+        0x77, 0x30, 0xef, 0xcb, 0xe3, 0xb1, 0xa2, 0x2d,
+    }, v1.keyBytes());
+}
+
+test "RFC 9369 A.2, the version 2 client Initial's header protection sample" {
+    const dcid = [_]u8{ 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08 };
+    const secrets = initialSecrets(.v2, &dcid);
+    const keys = try deriveKeys(&secrets.client, .aes_128_gcm, .v2);
+
+    // A.2 prints the sample taken from the protected payload and the mask it
+    // produces; the packet's own first byte becomes d3 -> d7 under it.
+    const sample = [_]u8{
+        0xff, 0xe6, 0x7b, 0x6a, 0xbc, 0xdb, 0x42, 0x98,
+        0xb4, 0x85, 0xdd, 0x04, 0xde, 0x80, 0x60, 0x71,
+    };
+    try testing.expectEqualSlices(u8, &.{ 0x94, 0xa0, 0xc9, 0x5e, 0x80 }, &mask(&keys, sample));
+}
+
+test "RFC 9369 A.3, the version 2 server Initial protects to the printed packet" {
+    // The unprotected header: Initial (type bits 0b01), version 2, an empty
+    // destination connection ID, the server's source connection ID, no token,
+    // a two-byte length of 117, and packet number 1.
+    var packet: [256]u8 = undefined;
+    const header = [_]u8{
+        0xd1, 0x6b, 0x33, 0x43, 0xcf, 0x00, 0x08, 0xf0,
+        0x67, 0xa5, 0x50, 0x2a, 0x42, 0x62, 0xb5, 0x00,
+        0x40, 0x75, 0x00, 0x01,
+    };
+    @memcpy(packet[0..header.len], &header);
+
+    // An ACK, a CRYPTO frame carrying the ServerHello, and no padding.
+    const payload = [_]u8{
+        0x02, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x40,
+        0x5a, 0x02, 0x00, 0x00, 0x56, 0x03, 0x03, 0xee,
+        0xfc, 0xe7, 0xf7, 0xb3, 0x7b, 0xa1, 0xd1, 0x63,
+        0x2e, 0x96, 0x67, 0x78, 0x25, 0xdd, 0xf7, 0x39,
+        0x88, 0xcf, 0xc7, 0x98, 0x25, 0xdf, 0x56, 0x6d,
+        0xc5, 0x43, 0x0b, 0x9a, 0x04, 0x5a, 0x12, 0x00,
+        0x13, 0x01, 0x00, 0x00, 0x2e, 0x00, 0x33, 0x00,
+        0x24, 0x00, 0x1d, 0x00, 0x20, 0x9d, 0x3c, 0x94,
+        0x0d, 0x89, 0x69, 0x0b, 0x84, 0xd0, 0x8a, 0x60,
+        0x99, 0x3c, 0x14, 0x4e, 0xca, 0x68, 0x4d, 0x10,
+        0x81, 0x28, 0x7c, 0x83, 0x4d, 0x53, 0x11, 0xbc,
+        0xf3, 0x2b, 0xb9, 0xda, 0x1a, 0x00, 0x2b, 0x00,
+        0x02, 0x03, 0x04,
+    };
+
+    // The server's Initial keys come from the client's chosen destination
+    // connection ID, not the empty one in its own header.
+    const dcid = [_]u8{ 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08 };
+    const secrets = initialSecrets(.v2, &dcid);
+    const keys = try deriveKeys(&secrets.server, .aes_128_gcm, .v2);
+
+    const total = try sealPacket(&keys, 1, 18, 2, &payload, &packet);
+    try testing.expectEqual(@as(u32, 135), total);
+
+    try testing.expectEqualSlices(u8, &.{
+        0xdc, 0x6b, 0x33, 0x43, 0xcf, 0x00, 0x08, 0xf0, 0x67, 0xa5, 0x50, 0x2a, 0x42, 0x62, 0xb5, 0x00,
+        0x40, 0x75, 0xd9, 0x2f, 0xaa, 0xf1, 0x6f, 0x05, 0xd8, 0xa4, 0x39, 0x8c, 0x47, 0x08, 0x96, 0x98,
+        0xba, 0xee, 0xa2, 0x6b, 0x91, 0xeb, 0x76, 0x1d, 0x9b, 0x89, 0x23, 0x7b, 0xbf, 0x87, 0x26, 0x30,
+        0x17, 0x91, 0x53, 0x58, 0x23, 0x00, 0x35, 0xf7, 0xfd, 0x39, 0x45, 0xd8, 0x89, 0x65, 0xcf, 0x17,
+        0xf9, 0xaf, 0x6e, 0x16, 0x88, 0x6c, 0x61, 0xbf, 0xc7, 0x03, 0x10, 0x6f, 0xba, 0xf3, 0xcb, 0x4c,
+        0xfa, 0x52, 0x38, 0x2d, 0xd1, 0x6a, 0x39, 0x3e, 0x42, 0x75, 0x75, 0x07, 0x69, 0x80, 0x75, 0xb2,
+        0xc9, 0x84, 0xc7, 0x07, 0xf0, 0xa0, 0x81, 0x2d, 0x8c, 0xd5, 0xa6, 0x88, 0x1e, 0xaf, 0x21, 0xce,
+        0xda, 0x98, 0xf4, 0xbd, 0x23, 0xf6, 0xfe, 0x1a, 0x3e, 0x2c, 0x43, 0xed, 0xd9, 0xce, 0x7c, 0xa8,
+        0x4b, 0xed, 0x85, 0x21, 0xe2, 0xe1, 0x40,
+    }, packet[0..total]);
+
+    // And it opens back to the payload it was made from.
+    var opened: [payload.len]u8 = undefined;
+    const result = try openPacket(&keys, packet[0..total], 18, null, &opened);
+    try testing.expectEqual(@as(u64, 1), result.packet_number);
+    try testing.expectEqualSlices(u8, &payload, result.payload);
+}
+
+test "RFC 9369 A.5, a version 2 ChaCha20-Poly1305 short header packet" {
+    // A traffic secret from TLS, not an Initial one, and the four values the
+    // version 2 labels produce from it.
+    const secret = [_]u8{
+        0x9a, 0xc3, 0x12, 0xa7, 0xf8, 0x77, 0x46, 0x8e,
+        0xbe, 0x69, 0x42, 0x27, 0x48, 0xad, 0x00, 0xa1,
+        0x54, 0x43, 0xf1, 0x82, 0x03, 0xa0, 0x7d, 0x60,
+        0x60, 0xf6, 0x88, 0xf3, 0x0f, 0x21, 0x63, 0x2b,
+    };
+    const keys = try deriveKeys(&secret, .chacha20_poly1305, .v2);
+    try testing.expectEqualSlices(u8, &.{
+        0x3b, 0xfc, 0xdd, 0xd7, 0x2b, 0xcf, 0x02, 0x54,
+        0x1d, 0x7f, 0xa0, 0xdd, 0x1f, 0x5f, 0x9e, 0xee,
+        0xa8, 0x17, 0xe0, 0x9a, 0x69, 0x63, 0xa0, 0xe6,
+        0xc7, 0xdf, 0x0f, 0x9a, 0x1b, 0xab, 0x90, 0xf2,
+    }, keys.keyBytes());
+    try testing.expectEqualSlices(u8, &.{
+        0xa6, 0xb5, 0xbc, 0x6a, 0xb7, 0xda, 0xfc, 0xe3, 0x0f, 0xff, 0xf5, 0xdd,
+    }, &keys.iv);
+    try testing.expectEqualSlices(u8, &.{
+        0xd6, 0x59, 0x76, 0x0d, 0x2b, 0xa4, 0x34, 0xa2,
+        0x26, 0xfd, 0x37, 0xb3, 0x5c, 0x69, 0xe2, 0xda,
+        0x82, 0x11, 0xd1, 0x0c, 0x4f, 0x12, 0x53, 0x87,
+        0x87, 0xd6, 0x56, 0x45, 0xd5, 0xd1, 0xb8, 0xe2,
+    }, keys.headerKeyBytes());
+
+    // The key update label moves too, though this package does not update keys
+    // yet: it is one of the four §3.3.2 names.
+    const ku = hkdf.expandLabel(32, secret, version.properties(.v2).ku_label, "");
+    try testing.expectEqualSlices(u8, &.{
+        0xc6, 0x93, 0x74, 0xc4, 0x9e, 0x3d, 0x2a, 0x94,
+        0x66, 0xfa, 0x68, 0x9e, 0x49, 0xd4, 0x76, 0xdb,
+        0x5d, 0x0d, 0xfb, 0xc8, 0x7d, 0x32, 0xce, 0xea,
+        0xa6, 0x34, 0x3f, 0xd0, 0xae, 0x4c, 0x7d, 0x88,
+    }, &ku);
+
+    // One PING, packet number 654360564, three bytes of it, and an empty
+    // destination connection ID.
+    const pn: u64 = 654360564;
+    try testing.expectEqualSlices(u8, &.{
+        0xa6, 0xb5, 0xbc, 0x6a, 0xb7, 0xda, 0xfc, 0xe3, 0x28, 0xff, 0x4a, 0x29,
+    }, &nonce(&keys, pn));
+
+    var packet: [64]u8 = undefined;
+    packet[0..4].* = .{ 0x42, 0x00, 0xbf, 0xf4 };
+    const total = try sealPacket(&keys, pn, 1, 3, &[_]u8{0x01}, &packet);
+    try testing.expectEqual(@as(u32, 21), total);
+    try testing.expectEqualSlices(u8, &.{
+        0x55, 0x58, 0xb1, 0xc6, 0x0a, 0xe7, 0xb6, 0xb9, 0x32, 0xbc, 0x27, 0xd7,
+        0x86, 0xf4, 0xbc, 0x2b, 0xb2, 0x0f, 0x21, 0x62, 0xba,
+    }, packet[0..total]);
+}
+
 test "RFC 9001 §5.1, a secret of the wrong length is refused, not truncated" {
     // A SHA-384 suite hands out a 48-byte secret. This package implements the
     // two SHA-256 suites, so the answer is an error that says so, not the first
@@ -464,21 +643,21 @@ test "RFC 9001 §5.1, a secret of the wrong length is refused, not truncated" {
     const sha384_secret: [48]u8 = @splat(0x5a);
     try testing.expectError(
         error.SecretLengthMismatch,
-        deriveKeys(&sha384_secret, .aes_128_gcm),
+        deriveKeys(&sha384_secret, .aes_128_gcm, .v1),
     );
     try testing.expectError(
         error.SecretLengthMismatch,
-        deriveKeys(&sha384_secret, .chacha20_poly1305),
+        deriveKeys(&sha384_secret, .chacha20_poly1305, .v1),
     );
 
     // And one byte short is the same mistake.
     const short: [31]u8 = @splat(0);
-    try testing.expectError(error.SecretLengthMismatch, deriveKeys(&short, .aes_128_gcm));
+    try testing.expectError(error.SecretLengthMismatch, deriveKeys(&short, .aes_128_gcm, .v1));
 }
 
 test "RFC 9001 §5.4.2, a packet too short for a sample is discarded" {
     const zero: [secret_length]u8 = @splat(0);
-    const keys = try deriveKeys(&zero, .aes_128_gcm);
+    const keys = try deriveKeys(&zero, .aes_128_gcm, .v1);
     // A sample is 16 bytes from four past the packet number, so a packet with
     // fewer than 20 bytes after `pn_offset` has no complete sample.
     var packet = [_]u8{0xc0} ++ @as([18]u8, @splat(0));
@@ -488,7 +667,7 @@ test "RFC 9001 §5.4.2, a packet too short for a sample is discarded" {
 
 test "RFC 9001 §5.3, a flipped tag fails to verify" {
     const seven: [secret_length]u8 = @splat(7);
-    const keys = try deriveKeys(&seven, .aes_128_gcm);
+    const keys = try deriveKeys(&seven, .aes_128_gcm, .v1);
     var plaintext = [_]u8{ 1, 2, 3, 4 };
     var sealed: [plaintext.len + tag_length]u8 = undefined;
     const header = [_]u8{ 0xc3, 0, 0, 0, 1 };
@@ -517,7 +696,7 @@ test "RFC 9001 §5.3, a flipped tag fails to verify" {
 test "a sealed packet opens back to what it held" {
     inline for (.{ .aes_128_gcm, .chacha20_poly1305 }) |suite| {
         const secret: [secret_length]u8 = @splat(0x2a);
-        const keys = try deriveKeys(&secret, suite);
+        const keys = try deriveKeys(&secret, suite, .v1);
         const payload = "a payload long enough for the sample";
         const pn: u64 = 42;
 
@@ -553,11 +732,11 @@ test "fuzz the unprotect path" {
             const dcid_len: u32 = smith.valueRangeAtMost(u32, 0, 20);
             var dcid_buf: [20]u8 = undefined;
             smith.bytes(dcid_buf[0..dcid_len]);
-            const secrets = initialSecrets(dcid_buf[0..dcid_len]);
+            const secrets = initialSecrets(.v1, dcid_buf[0..dcid_len]);
 
-            var keys = try deriveKeys(&secrets.client, .aes_128_gcm);
+            var keys = try deriveKeys(&secrets.client, .aes_128_gcm, .v1);
             // Half the time, use whatever key a peer would have.
-            if (smith.value(bool)) keys = try deriveKeys(&secrets.server, .aes_128_gcm);
+            if (smith.value(bool)) keys = try deriveKeys(&secrets.server, .aes_128_gcm, .v1);
 
             var packet_buf: [512]u8 = undefined;
             const len = smith.slice(&packet_buf);

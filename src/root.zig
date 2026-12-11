@@ -37,6 +37,7 @@ pub const packet = @import("packet.zig");
 pub const packet_number = @import("packet_number.zig");
 pub const TransportParameters = @import("TransportParameters.zig");
 pub const varint = @import("varint.zig");
+pub const version = @import("version.zig");
 
 pub const SendStream = @import("SendStream.zig");
 pub const ReceiveStream = @import("ReceiveStream.zig");
@@ -68,6 +69,7 @@ test {
     _ = packet_number;
     _ = TransportParameters;
     _ = varint;
+    _ = version;
     _ = SendStream;
     _ = ReceiveStream;
     _ = FlowControl;

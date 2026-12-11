@@ -10,7 +10,9 @@
 //! pseudo-packet that prepends the client's original Destination Connection ID
 //! to the Retry as sent. The tag is what stops an attacker who never saw the
 //! Initial from injecting a Retry, and it is why the client must check it before
-//! it spends a token.
+//! it spends a token. The key and the nonce are the version's (RFC 9369 §3.3.3),
+//! so the tag is computed through `version.properties` and never from a constant
+//! at the call site.
 
 const std = @import("std");
 const testing = std.testing;
@@ -18,6 +20,7 @@ const mem = std.mem;
 const assert = std.debug.assert;
 
 const packet = @import("packet.zig");
+const version = @import("version.zig");
 const Writer = @import("Writer.zig");
 
 pub const VersionNegotiation = struct {
@@ -71,16 +74,6 @@ pub const VersionNegotiation = struct {
 };
 
 pub const Retry = struct {
-    /// RFC 9001 §5.8: the key.
-    pub const key = [_]u8{
-        0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a,
-        0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e,
-    };
-    /// RFC 9001 §5.8: the nonce.
-    pub const nonce = [_]u8{
-        0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb,
-    };
-
     pub const Error = packet.Error || error{
         /// RFC 9001 §5.8: the tag did not match the pseudo-packet. §17.2.5.2:
         /// a client must discard the packet.
@@ -95,7 +88,15 @@ pub const Retry = struct {
 
     /// RFC 9001 §5.8: the tag over the pseudo-packet, which is the original
     /// Destination Connection ID and the Retry as sent without its tag.
-    pub fn integrityTag(original_destination_connection_id: []const u8, retry_without_tag: []const u8) [16]u8 {
+    ///
+    /// The key and the nonce come from the version (RFC 9369 §3.3.3): a Retry
+    /// is one of the two things a client must not accept under another
+    /// version, so the version is what selects them and not a caller's taste.
+    pub fn integrityTag(
+        wire_version: version.Version,
+        original_destination_connection_id: []const u8,
+        retry_without_tag: []const u8,
+    ) [16]u8 {
         var pseudo: [max_pseudo_packet]u8 = undefined;
         const length = 1 + original_destination_connection_id.len + retry_without_tag.len;
         assert(length <= pseudo.len);
@@ -107,14 +108,15 @@ pub const Retry = struct {
             retry_without_tag,
         );
 
+        const properties = version.properties(wire_version);
         var tag: [16]u8 = undefined;
         std.crypto.aead.aes_gcm.Aes128Gcm.encrypt(
             &.{},
             &tag,
             &.{},
             pseudo[0..length],
-            nonce,
-            key,
+            properties.retry_nonce,
+            properties.retry_key,
         );
         return tag;
     }
@@ -127,7 +129,7 @@ pub const Retry = struct {
     ) Error!u32 {
         var writer: Writer = .init(out);
         const offsets = try packet.writeRetry(&writer, retry);
-        const tag = integrityTag(original_destination_connection_id, out[0..offsets.integrity_tag]);
+        const tag = integrityTag(retry.version, original_destination_connection_id, out[0..offsets.integrity_tag]);
         writer.patch(offsets.integrity_tag, &tag);
         return writer.pos;
     }
@@ -136,11 +138,15 @@ pub const Retry = struct {
     ///
     /// The tag is computed from public bytes with a published key, so an
     /// ordinary comparison leaks nothing: there is no secret to be timed.
-    pub fn validate(raw: []const u8, original_destination_connection_id: []const u8) Error!void {
+    pub fn validate(
+        raw: []const u8,
+        original_destination_connection_id: []const u8,
+        wire_version: version.Version,
+    ) Error!void {
         if (raw.len < packet.retry_integrity_tag_len) return error.Truncated;
         const body = raw[0 .. raw.len - packet.retry_integrity_tag_len];
         const sent = raw[raw.len - packet.retry_integrity_tag_len ..];
-        const expected = integrityTag(original_destination_connection_id, body);
+        const expected = integrityTag(wire_version, original_destination_connection_id, body);
         if (!mem.eql(u8, &expected, sent)) return error.IntegrityCheckFailed;
     }
 };
@@ -205,7 +211,10 @@ pub const Client = struct {
         // too; this is the client's own guard for a caller that built the
         // struct itself.
         if (retry.token.len == 0) return error.EmptyToken;
-        try Retry.validate(raw, self.original_destination_connection_id);
+        // The tag is computed under the version the packet names: a Retry
+        // under some other version is one the caller's version check has
+        // already dropped.
+        try Retry.validate(raw, self.original_destination_connection_id, retry.version);
         self.retried = true;
         return .accepted;
     }
@@ -222,11 +231,11 @@ test "RFC 9001 Appendix A.4, the worked Retry example validates" {
     };
     const odcid = [_]u8{ 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08 };
 
-    try Retry.validate(&raw, &odcid);
+    try Retry.validate(&raw, &odcid, .v1);
 
     // A different original connection ID changes the pseudo-packet.
     const other = [_]u8{ 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x09 };
-    try testing.expectError(error.IntegrityCheckFailed, Retry.validate(&raw, &other));
+    try testing.expectError(error.IntegrityCheckFailed, Retry.validate(&raw, &other, .v1));
 }
 
 test "RFC 9001 §5.8, a server building the same Retry produces the printed bytes" {
@@ -248,6 +257,39 @@ test "RFC 9001 §5.8, a server building the same Retry produces the printed byte
     });
     try testing.expectEqual(expected.len, length);
     try testing.expectEqualSlices(u8, &expected, out[0..length]);
+}
+
+test "RFC 9369 A.4, a version 2 Retry validates and rebuilds to the printed bytes" {
+    const odcid = [_]u8{ 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08 };
+    const expected = [_]u8{
+        0xcf, 0x6b, 0x33, 0x43, 0xcf, 0x00, 0x08, 0xf0,
+        0x67, 0xa5, 0x50, 0x2a, 0x42, 0x62, 0xb5, 0x74,
+        0x6f, 0x6b, 0x65, 0x6e, 0xc8, 0x64, 0x6c, 0xe8,
+        0xbf, 0xe3, 0x39, 0x52, 0xd9, 0x55, 0x54, 0x36,
+        0x65, 0xdc, 0xc7, 0xb6,
+    };
+
+    // §3.3.3's key and nonce over the same pseudo-packet.
+    try Retry.validate(&expected, &odcid, .v2);
+
+    // The same bytes under version 1's key are not this packet.
+    try testing.expectError(error.IntegrityCheckFailed, Retry.validate(&expected, &odcid, .v1));
+
+    var out: [128]u8 = undefined;
+    const length = try Retry.write(&out, &odcid, .{
+        .version = .v2,
+        .destination_connection_id = &.{},
+        .source_connection_id = &.{ 0xf0, 0x67, 0xa5, 0x50, 0x2a, 0x42, 0x62, 0xb5 },
+        .token = "token",
+        .unused = 0x0f,
+    });
+    try testing.expectEqual(expected.len, length);
+    try testing.expectEqualSlices(u8, &expected, out[0..length]);
+
+    // The parser reads version 2's Retry bits (0b00, where version 1 has
+    // 0b11), and the version is what says which key the tag belongs to.
+    const parsed = (try packet.parse(&expected, 0)).retry;
+    try testing.expectEqual(version.Version.v2, parsed.version);
 }
 
 test "RFC 9000 §17.2.5.2, a Retry with a broken tag is refused, not retried" {
@@ -424,7 +466,7 @@ test "RFC 9000 §17.2.5.2, a Retry with an empty token is discarded" {
     out[5] = 0;
     out[6] = 0;
     const body_length = 7;
-    const tag = Retry.integrityTag(&odcid, out[0..body_length]);
+    const tag = Retry.integrityTag(.v1, &odcid, out[0..body_length]);
     @memcpy(out[body_length..][0..16], &tag);
 
     const empty: packet.Retry = .{

@@ -311,12 +311,16 @@ fn route(self: *Socket, from: *const Io.net.IpAddress, data: []const u8) Routed 
 /// before the endpoint claims a core.
 fn isInitial(data: []const u8) bool {
     if (data.len < Conn.min_initial_datagram) return false;
-    // A long header of type Initial. The QUIC bit (0x40) is deliberately not
+    if (data.len < 5 or data[0] & 0x80 == 0) return false;
+    // A long header of type Initial, read under the version the header names:
+    // version 2 puts Initial at 0b01 where version 1 has 0b00 (RFC 9369 §3.2),
+    // so the bits alone do not answer. The QUIC bit (0x40) is deliberately not
     // required: RFC 9287 lets a peer clear it, and `Conn` judges the bit
     // against the parameter the peer advertised, which is not known until the
     // handshake. Filtering on it here would drop a greasing peer's first
     // Initial before anything could judge it.
-    return data[0] & 0x80 != 0 and data[0] & 0x30 == 0x00;
+    const wire: quic.packet.Version = @fromBackingInt(@intCast(std.mem.readInt(u32, data[1..5], .big)));
+    return quic.packet.kindFromWire(wire, @intCast((data[0] >> 4) & 0x03)) == .initial;
 }
 
 /// A long header's destination ID at its actual width, for duplicate-Initial

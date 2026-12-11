@@ -7,6 +7,20 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- QUIC version 2 (RFC 9369): `packet.Version.v2` is `0x6b3343cf`, with its own
+  Initial salt, its own HKDF labels, its own Retry integrity key and nonce, and
+  its own long-header type bits, all selected by version in the new `version`
+  module. `Conn.Config.version` says which version a connection speaks,
+  `Conn.Opening` carries the one the client's first Initial named, and the
+  default is version 1, whose bytes are unchanged. A server built from
+  `Conn.Opening` therefore answers a version 2 first flight in version 2;
+  `quic-io` clients still start in version 1.
+- `protection.initialSecrets`, `protection.deriveKeys`, and
+  `connection_setup.Retry.integrityTag` take the `Version` they are for, and
+  `Retry.validate` takes the Retry's version. The version 1 constants moved from
+  `protection.initial_salt` and `connection_setup.Retry.key`/`nonce` into
+  `version.version_1`.
+
 - `quic-io` handles the two datagrams that answer a connection attempt rather
   than join it. A Retry (§17.2.5) rekeys the Initial space and sends the
   ClientHello again under the token and the new name; a Version Negotiation

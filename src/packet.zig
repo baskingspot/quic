@@ -1,10 +1,12 @@
 //! QUIC packet headers, RFC 9000 §17.
 //!
 //! A packet is a first byte, then fields whose meaning depends on two bits of
-//! that byte and on the version. The long header carries a version, so an
-//! observer that does not speak it can still read the connection IDs and answer
-//! with version negotiation; the short header carries no version and no
-//! connection ID length, so reading one needs the length from the connection.
+//! that byte and on the version: version 2 numbers those four long header types
+//! differently (RFC 9369 §3.2), and `version.zig` is the one place that knows
+//! it. The long header carries a version, so an observer that does not speak it
+//! can still read the connection IDs and answer with version negotiation; the
+//! short header carries no version and no connection ID length, so reading one
+//! needs the length from the connection.
 //!
 //! Packet protection and header protection are RFC 9001 and are not here. The
 //! reserved bits and the packet number length in byte 0 stay masked until
@@ -21,14 +23,17 @@ const assert = std.debug.assert;
 
 const Cursor = @import("Cursor.zig");
 const varint = @import("varint.zig");
+const version = @import("version.zig");
 const Writer = @import("Writer.zig");
 
 /// The longest connection ID version 1 allows (§17.2). Another version may
 /// allow more, and version negotiation has to be able to echo it.
 pub const connection_id_max: u32 = 20;
 
-/// The version this package speaks.
-pub const version_1: u32 = 0x00000001;
+/// The version numbers this package speaks. The enum that carries one is
+/// `Version`; these are the numbers as the registry prints them.
+pub const version_1: u32 = @backingInt(Version.v1);
+pub const version_2: u32 = @backingInt(Version.v2);
 
 /// The Retry Integrity Tag is 16 bytes, from RFC 9001 §5.8.
 pub const retry_integrity_tag_len: u32 = 16;
@@ -36,19 +41,22 @@ pub const retry_integrity_tag_len: u32 = 16;
 /// A QUIC version. The registry is open (RFC 9000 §22.3), so this is a
 /// non-exhaustive enum: a version this build has never heard of is still a
 /// value, and version negotiation exists to deal with exactly that.
-pub const Version = enum(u32) {
-    negotiation = 0x00000000,
-    v1 = 0x00000001,
-    _,
-};
+pub const Version = @import("version.zig").Version;
 
-/// The two bits at 0x30 of byte 0, for a long header (§17.2, Table 5).
-pub const Kind = enum(u2) {
-    initial = 0x00,
-    zero_rtt = 0x01,
-    handshake = 0x02,
-    retry = 0x03,
-};
+/// The two bits at 0x30 of byte 0, for a long header (§17.2, Table 5). Their
+/// value is the version's: `kindFromWire` and `kindToWire` are the only
+/// translations.
+pub const Kind = @import("version.zig").Kind;
+
+/// Whether this build implements `wire`, for a caller holding bytes rather than
+/// a connection. The answer an unknown version gets is version negotiation, and
+/// `Conn.Opening` turns it into `error.UnsupportedVersion`.
+pub const supportedVersion = version.supported;
+
+/// The `Kind` at `bits` for `wire`, and the reverse: re-exported so a packet
+/// reader does not import two modules to read one byte.
+pub const kindFromWire = version.kindFromWire;
+pub const kindToWire = version.kindToWire;
 
 pub const Error = error{
     /// The buffer ended inside a field.
@@ -226,7 +234,7 @@ pub fn parse(bytes: []const u8, short_dcid_len: u32) Error!Packet {
         return .{ .version_negotiation = try parseVersionNegotiation(invariant) };
     }
 
-    const kind: Kind = @fromBackingInt(@intCast((bytes[0] >> 4) & 0x03));
+    const kind = kindFromWire(invariant.version, @intCast((bytes[0] >> 4) & 0x03));
     if (kind == .retry) return .{ .retry = try parseRetry(invariant) };
     return .{ .long = try parseLong(bytes) };
 }
@@ -239,7 +247,7 @@ pub fn parseInvariant(bytes: []const u8) Error!Invariant {
     if (first[0] & 0x80 == 0) return error.NotLongHeader;
 
     const version_bytes = cursor.take(4) orelse return error.Truncated;
-    const version: Version = @fromBackingInt(@intCast(mem.readInt(u32, version_bytes[0..4], .big)));
+    const wire: Version = @fromBackingInt(@intCast(mem.readInt(u32, version_bytes[0..4], .big)));
 
     // The fixed bit (0x40) is read and reported, not judged. §17.2 says a packet
     // with it clear is invalid in version 1, and RFC 9287 §3 says a peer that
@@ -248,12 +256,12 @@ pub fn parseInvariant(bytes: []const u8) Error!Invariant {
     // above both header protection masks (0x0f and 0x1f), so this reading is
     // valid before unprotection.
 
-    const destination_connection_id = try takeConnectionId(&cursor, version);
-    const source_connection_id = try takeConnectionId(&cursor, version);
+    const destination_connection_id = try takeConnectionId(&cursor, wire);
+    const source_connection_id = try takeConnectionId(&cursor, wire);
 
     return .{
         .first = first[0],
-        .version = version,
+        .version = wire,
         .destination_connection_id = destination_connection_id,
         .source_connection_id = source_connection_id,
         .rest = cursor.rest(),
@@ -266,7 +274,7 @@ pub fn parseLong(bytes: []const u8) Error!Long {
     const invariant = try parseInvariant(bytes);
     if (invariant.version == .negotiation) return error.WrongPacketType;
 
-    const kind: Kind = @fromBackingInt(@intCast((invariant.first >> 4) & 0x03));
+    const kind = kindFromWire(invariant.version, @intCast((invariant.first >> 4) & 0x03));
     if (kind == .retry) return error.WrongPacketType;
 
     var cursor: Cursor = .init(bytes);
@@ -313,7 +321,7 @@ pub fn parseVersionNegotiation(invariant: Invariant) Error!VersionNegotiation {
 
 /// Read a Retry packet from bytes whose invariant part is already decoded.
 pub fn parseRetry(invariant: Invariant) Error!Retry {
-    const kind: Kind = @fromBackingInt(@intCast((invariant.first >> 4) & 0x03));
+    const kind = kindFromWire(invariant.version, @intCast((invariant.first >> 4) & 0x03));
     if (kind != .retry or invariant.version == .negotiation) return error.WrongPacketType;
 
     const rest = invariant.rest;
@@ -411,7 +419,7 @@ pub fn writeLong(writer: *Writer, header: LongToWrite) Error!LongOffsets {
     // cleared toward a peer that advertised `grease_quic_bit`, and it sits above
     // the header protection mask, so it is written plainly here.
     const quic_bit: u8 = if (header.clear_quic_bit) 0x00 else 0x40;
-    const first: u8 = 0x80 | quic_bit | (@as(u8, @backingInt(header.kind)) << 4);
+    const first: u8 = 0x80 | quic_bit | (@as(u8, kindToWire(header.version, header.kind)) << 4);
     // §17.2: the reserved bits are zero before header protection, and the low
     // two bits are one less than the packet number length.
     try writer.putByte(first | @as(u8, header.packet_number_len - 1));
@@ -453,7 +461,8 @@ pub fn writeRetry(writer: *Writer, retry: RetryToWrite) Error!RetryOffsets {
 
     // §17.2.5: the unused bits are arbitrary; zero keeps them out of the way of
     // the tag the caller computes over these bytes.
-    try writer.putByte(0x80 | 0x40 | (@as(u8, @backingInt(Kind.retry)) << 4) | @as(u8, retry.unused));
+    const kind = kindToWire(retry.version, .retry);
+    try writer.putByte(0x80 | 0x40 | (@as(u8, kind) << 4) | @as(u8, retry.unused));
     try writeVersion(writer, retry.version);
     try writeConnectionId(writer, retry.destination_connection_id);
     try writeConnectionId(writer, retry.source_connection_id);
@@ -482,7 +491,7 @@ pub fn writeVersionNegotiation(writer: *Writer, negotiation: VersionNegotiationT
     try writer.put(&.{ 0, 0, 0, 0 });
     try writeConnectionId(writer, negotiation.destination_connection_id);
     try writeConnectionId(writer, negotiation.source_connection_id);
-    for (negotiation.versions) |version| try writeVersion(writer, version);
+    for (negotiation.versions) |wire| try writeVersion(writer, wire);
 }
 
 pub const ShortToWrite = struct {
@@ -520,17 +529,18 @@ pub fn writeShort(writer: *Writer, header: ShortToWrite) Error!ShortOffsets {
     return .{ .packet_number = writer.pos };
 }
 
-fn takeConnectionId(cursor: *Cursor, version: Version) Error![]const u8 {
+fn takeConnectionId(cursor: *Cursor, wire: Version) Error![]const u8 {
     const len = cursor.next() orelse return error.Truncated;
-    // §17.2: in version 1 a long header carries at most 20 bytes. Other
-    // versions may carry more, and a server answering with version negotiation
+    // §17.2: in version 1 a long header carries at most 20 bytes, and RFC 9369
+    // §3 makes version 2 identical there. A version this build does not
+    // implement may carry more, and a server answering with version negotiation
     // has to be able to read what it echoes.
-    if (version == .v1 and len > connection_id_max) return error.ConnectionIdTooLong;
+    if (supportedVersion(wire) and len > connection_id_max) return error.ConnectionIdTooLong;
     return cursor.take(len) orelse error.Truncated;
 }
 
-fn checkConnectionId(bytes: []const u8, version: Version) Error!void {
-    if (version == .v1 and bytes.len > connection_id_max) return error.ConnectionIdTooLong;
+fn checkConnectionId(bytes: []const u8, wire: Version) Error!void {
+    if (supportedVersion(wire) and bytes.len > connection_id_max) return error.ConnectionIdTooLong;
     if (bytes.len > std.math.maxInt(u8)) return error.ConnectionIdTooLong;
 }
 
@@ -539,9 +549,9 @@ fn writeConnectionId(writer: *Writer, bytes: []const u8) Error!void {
     try writer.put(bytes);
 }
 
-fn writeVersion(writer: *Writer, version: Version) Error!void {
+fn writeVersion(writer: *Writer, wire: Version) Error!void {
     var buf: [4]u8 = undefined;
-    mem.writeInt(u32, &buf, @backingInt(version), .big);
+    mem.writeInt(u32, &buf, @backingInt(wire), .big);
     try writer.put(&buf);
 }
 
@@ -606,6 +616,75 @@ test "RFC 9000 §17.2.1, version negotiation ignores the fixed bit and long conn
     try expectEqual(@as(u32, 2), negotiation.count());
     try expectEqual(Version.v1, negotiation.at(0));
     try expectEqual(@as(Version, @fromBackingInt(@intCast(0x0a0a0a0a))), negotiation.at(1));
+}
+
+test "RFC 9369 §3.2, a version 2 Retry and Initial carry version 2's type bits" {
+    // Version 1 puts Initial at 0b00 and Retry at 0b11; version 2 swaps them
+    // for 0b01 and 0b00, so the same byte 0 means a different packet.
+    var bytes: [128]u8 = undefined;
+    var writer: Writer = .init(&bytes);
+    _ = try writeRetry(&writer, .{
+        .version = .v2,
+        .destination_connection_id = &.{},
+        .source_connection_id = &.{ 0xf0, 0x67 },
+        .token = "token",
+        .unused = 0x0f,
+    });
+    try expectEqual(@as(u8, 0xcf), writer.written()[0]);
+
+    var out: [128]u8 = undefined;
+    var out_writer: Writer = .init(&out);
+    _ = try writeLong(&out_writer, .{
+        .kind = .initial,
+        .version = .v2,
+        .destination_connection_id = &.{ 1, 2, 3 },
+        .source_connection_id = &.{ 9, 9 },
+        .body_len = 32,
+        .packet_number_len = 1,
+    });
+    try expectEqual(@as(u8, 0xd0), out_writer.written()[0] & 0xf0);
+    try testing.expectEqualSlices(u8, &.{ 0x6b, 0x33, 0x43, 0xcf }, out_writer.written()[1..5]);
+    // The body the Length field counts, which parseLong insists is present.
+    @memset(out[out_writer.pos..][0..32], 0);
+    const v2_packet = out[0 .. out_writer.pos + 32];
+
+    // Reading it back gives the version 2 type, which version 1 would have
+    // called 0-RTT.
+    const long = try parseLong(v2_packet);
+    try expectEqual(Kind.initial, long.kind);
+    try expectEqual(Version.v2, long.version);
+    try expectEqual(Kind.zero_rtt, kindFromWire(.v1, @intCast((out_writer.written()[0] >> 4) & 0x03)));
+
+    // The version is what decides: the same bits under version 1 say 0-RTT,
+    // which carries no token field, so the two versions cannot be read alike.
+    var v1_writer: Writer = .init(&out);
+    _ = try writeLong(&v1_writer, .{
+        .kind = .zero_rtt,
+        .version = .v1,
+        .destination_connection_id = &.{ 1, 2, 3 },
+        .source_connection_id = &.{ 9, 9 },
+        .body_len = 32,
+        .packet_number_len = 1,
+    });
+    @memset(out[v1_writer.pos..][0..32], 0);
+    try expectEqual(out_writer.written()[0], v1_writer.written()[0]);
+    try expectEqual(Kind.zero_rtt, (try parseLong(out[0 .. v1_writer.pos + 32])).kind);
+}
+
+test "RFC 9369 §3, version 2 keeps the version 1 connection ID limit" {
+    // RFC 9369 §3 makes version 2 identical to version 1 outside §3.1 to
+    // §3.3, so §17.2's 20-byte limit is version 2's too. A version nothing is
+    // known about stays readable, because version negotiation has to echo it.
+    var bytes: [64]u8 = undefined;
+    bytes[0] = 0xd0;
+    bytes[1..5].* = .{ 0x6b, 0x33, 0x43, 0xcf };
+    bytes[5] = 21;
+    @memset(bytes[6..27], 0xaa);
+    bytes[27] = 0;
+    try testing.expectError(error.ConnectionIdTooLong, parseInvariant(&bytes));
+
+    bytes[1..5].* = .{ 0x0a, 0x0a, 0x0a, 0x0a };
+    _ = try parseInvariant(&bytes);
 }
 
 test "RFC 9000 §17.2, the version 1 connection ID limit" {

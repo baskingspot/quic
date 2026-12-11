@@ -391,6 +391,12 @@ pub const PeerParameters = struct {
 
 pub const Config = struct {
     role: Role,
+    /// The version this connection speaks (RFC 9369). It selects the Initial
+    /// salt and the HKDF labels of RFC 9001 §5.1 and §5.2, and the Retry key of
+    /// §5.8, through `version.properties`; version 1 is the default so that a
+    /// caller who never heard of version 2 gets the bytes they always did.
+    /// `Opening.serverConfig` fills it from the client's first Initial.
+    version: packet.Version = .v1,
     /// The client's Destination Connection ID: the Initial keys come from it,
     /// and both endpoints derive the same ones (§5.2 of RFC 9001).
     original_destination_connection_id: []const u8,
@@ -510,6 +516,10 @@ pub const Config = struct {
 /// a Retry has to mint a name before the next packet overwrites the one it
 /// answered.
 pub const Opening = struct {
+    /// The version the client's first Initial carries (RFC 9369). It selects
+    /// the Initial salt and labels, so it is part of the identity `Opening`
+    /// hands on: `serverConfig` puts it on the `Conn`.
+    version: packet.Version,
     /// The client's Destination Connection ID: this endpoint as the client
     /// names it, the seed of both directions' Initial keys, and the value the
     /// original_destination_connection_id transport parameter must echo (§7.3).
@@ -551,9 +561,11 @@ pub const Opening = struct {
         // after unprotection.
         if (!grease_quic_bit and invariant.first & 0x40 == 0) return error.FixedBitZero;
 
-        if (invariant.version != .v1) return error.UnsupportedVersion;
+        // A version this build does not speak is the caller's cue to answer
+        // with version negotiation (`connection_setup`).
+        if (!packet.supportedVersion(invariant.version)) return error.UnsupportedVersion;
 
-        const kind: packet.Kind = @fromBackingInt(@intCast((invariant.first >> 4) & 0x03));
+        const kind = packet.kindFromWire(invariant.version, @intCast((invariant.first >> 4) & 0x03));
         if (kind != .initial) return error.NotInitial;
 
         // §7.2: a client MUST name at least eight bytes in its first Initial.
@@ -572,7 +584,11 @@ pub const Opening = struct {
         const source = storage[destination_length..][0..source_length];
         @memcpy(source, invariant.source_connection_id);
 
-        return .{ .destination_connection_id = destination, .source_connection_id = source };
+        return .{
+            .version = invariant.version,
+            .destination_connection_id = destination,
+            .source_connection_id = source,
+        };
     }
 
     /// Prove that `datagram`'s first packet opens under the Initial keys this
@@ -593,7 +609,7 @@ pub const Opening = struct {
         const long = try packet.parseLong(datagram);
         // Pairing the keys with another datagram is a packet that never opens.
         assert(long.kind == .initial);
-        assert(long.version == .v1);
+        assert(long.version == self.version);
         assert(mem.eql(u8, long.destination_connection_id, self.destination_connection_id));
 
         const length = @as(usize, long.body_offset) + long.length;
@@ -602,8 +618,8 @@ pub const Opening = struct {
         @memcpy(first, datagram[0..length]);
 
         // The same keys `init` gives a server to receive with.
-        const secrets = protection.initialSecrets(self.destination_connection_id);
-        const keys = protection.deriveKeys(&secrets.client, .aes_128_gcm) catch unreachable;
+        const secrets = protection.initialSecrets(self.version, self.destination_connection_id);
+        const keys = protection.deriveKeys(&secrets.client, .aes_128_gcm, self.version) catch unreachable;
         _ = try protection.openPacket(&keys, first, long.body_offset, null, plaintext);
     }
 
@@ -619,6 +635,7 @@ pub const Opening = struct {
     pub fn serverConfig(self: Opening, connection_id: []const u8, loss: Loss) Config {
         return .{
             .role = .server,
+            .version = self.version,
             .loss = loss,
             .original_destination_connection_id = self.destination_connection_id,
             .destination_connection_id = self.source_connection_id,
@@ -857,6 +874,11 @@ pub const Space = struct {
 };
 
 role: Role,
+/// The version this connection speaks: the one its long headers carry and the
+/// one that selects the Initial salt, the HKDF labels, and the Retry key
+/// (`version.properties`). One per connection: a switch between compatible
+/// versions is a new connection, not a second field (RFC 9368 §2.4).
+version: packet.Version = .v1,
 /// §10.2: where this connection is in its life. A packet that arrives after the
 /// close is `error.Closed`, processed no further.
 state: State = .open,
@@ -1018,13 +1040,14 @@ pub fn init(config: Config) Conn {
     assert(config.crypto_sent.handshake.len <= math.maxInt(u32));
     assert(config.crypto_sent.app.len <= math.maxInt(u32));
 
-    const secrets = protection.initialSecrets(config.original_destination_connection_id);
+    const secrets = protection.initialSecrets(config.version, config.original_destination_connection_id);
     const suite = protection.Suite.aes_128_gcm;
-    const client = protection.deriveKeys(&secrets.client, suite) catch unreachable;
-    const server = protection.deriveKeys(&secrets.server, suite) catch unreachable;
+    const client = protection.deriveKeys(&secrets.client, suite, config.version) catch unreachable;
+    const server = protection.deriveKeys(&secrets.server, suite, config.version) catch unreachable;
 
     var conn: Conn = .{
         .role = config.role,
+        .version = config.version,
         // §6.2: the attempt is built around the Destination Connection ID the
         // first Initial carried, because that is what a Retry's tag covers
         // (§5.8 of RFC 9001). A server never needs it.
@@ -1255,7 +1278,9 @@ fn locate(self: *const Conn, bytes: []u8) Error!Located {
     }
 
     const long = try packet.parseLong(bytes);
-    if (long.version != .v1) return error.UnsupportedVersion;
+    // A packet of another version is not this connection's, and answering it
+    // is version negotiation's job, not the machine's (§6.3).
+    if (long.version != self.version) return error.UnsupportedVersion;
     const id: SpaceId = switch (long.kind) {
         .initial => .initial,
         .handshake => .handshake,
@@ -2098,8 +2123,8 @@ fn installSpace(
     suite: protection.Suite,
 ) Error!void {
     assert(id != .initial);
-    const client = try protection.deriveKeys(secrets.client, suite);
-    const server = try protection.deriveKeys(secrets.server, suite);
+    const client = try protection.deriveKeys(secrets.client, suite, self.version);
+    const server = try protection.deriveKeys(secrets.server, suite, self.version);
     const space: Space = .{
         .send_keys = if (self.role == .client) client else server,
         .receive_keys = if (self.role == .client) server else client,
@@ -3190,8 +3215,7 @@ pub fn onVersionNegotiation(
 ) Error!setup.VersionNegotiation.Action {
     self.pin();
     const attempt = if (self.attempt) |*attempt| attempt else return error.WrongRole;
-    // The version this machine speaks, which is the only one it is built for.
-    return attempt.onVersionNegotiation(response, .v1);
+    return attempt.onVersionNegotiation(response, self.version);
 }
 
 /// §17.2.5.2: what a client does with a Retry packet.
@@ -3208,6 +3232,11 @@ pub fn onVersionNegotiation(
 pub fn onRetry(self: *Conn, retry: *const packet.Retry, raw: []const u8) Error!setup.Client.Outcome {
     self.pin();
     const attempt = if (self.attempt) |*attempt| attempt else return error.WrongRole;
+
+    // RFC 9369 §4.1: "The client ignores Retry packets using other versions."
+    // The tag is computed under the Retry's version, so a Retry of another
+    // version is one this connection cannot even authenticate.
+    if (retry.version != self.version) return .ignored;
 
     // §17.2.5.2: a Retry that does not name this endpoint's own connection ID is
     // discarded. Checked before the integrity tag, like the state checks in
@@ -3258,10 +3287,10 @@ pub fn onRetry(self: *Conn, retry: *const packet.Retry, raw: []const u8) Error!s
 /// Connection ID, so a Retry means new keys, and the packet number does not
 /// restart.
 fn rekeyInitial(self: *Conn, destination_connection_id: []const u8) void {
-    const secrets = protection.initialSecrets(destination_connection_id);
+    const secrets = protection.initialSecrets(self.version, destination_connection_id);
     const suite = protection.Suite.aes_128_gcm;
-    const client = protection.deriveKeys(&secrets.client, suite) catch unreachable;
-    const server = protection.deriveKeys(&secrets.server, suite) catch unreachable;
+    const client = protection.deriveKeys(&secrets.client, suite, self.version) catch unreachable;
+    const server = protection.deriveKeys(&secrets.server, suite, self.version) catch unreachable;
 
     // §17.2.5.2 lets a client accept a Retry only before anything arrived from
     // the server, and its Initial keys only go once it has sent a Handshake
@@ -3409,6 +3438,7 @@ fn sealFrames(self: *Conn, id: SpaceId, frames: []const u8, out: []u8, write: Wr
     const pn_offset = switch (id) {
         .initial, .handshake => (try packet.writeLong(&writer, .{
             .kind = if (id == .initial) .initial else .handshake,
+            .version = self.version,
             .destination_connection_id = self.destination_connection_id,
             .source_connection_id = self.source_connection_id,
             .packet_number_len = pn_len,
@@ -3926,7 +3956,7 @@ test "RFC 9000 §8.1.2, every Initial a client sends carries the token" {
     // §17.2.2: no other packet type has a token field, and `writeLong` refuses
     // one, so a machine that ever set this for another space would fail loudly.
     const secret: [protection.secret_length]u8 = @splat(0x55);
-    const keys = protection.deriveKeys(&secret, .aes_128_gcm) catch unreachable;
+    const keys = protection.deriveKeys(&secret, .aes_128_gcm, .v1) catch unreachable;
     plantSpace(&client, .handshake, keys, keys);
     var other: [256]u8 = undefined;
     const handshake = try client.writeFrames(.handshake, &pings(1), &other, .data(0));
@@ -4045,7 +4075,7 @@ test "RFC 9287 §3, a clear QUIC bit on a Retry is ignored unless we advertised"
     // the policy, so the tag is recomputed over the modified header: this is a
     // well-formed, correctly tagged Retry whose only fault is the QUIC bit.
     retry_bytes[0] &= ~@as(u8, 0x40);
-    const tag = setup.Retry.integrityTag(&dcid, retry_bytes[0 .. retry_length - protection.tag_length]);
+    const tag = setup.Retry.integrityTag(.v1, &dcid, retry_bytes[0 .. retry_length - protection.tag_length]);
     @memcpy(retry_bytes[retry_length - protection.tag_length ..][0..protection.tag_length], &tag);
     const retry = try packet.parseRetry(try packet.parseInvariant(retry_bytes[0..retry_length]));
 
@@ -5038,6 +5068,65 @@ test "RFC 9000 §7.2, a server is built from the datagram that called it" {
     try testing.expectError(error.NoSpace, Opening.fromDatagram(datagram[0..sent], &tight, false));
     const untouched: [9]u8 = @splat(0xff);
     try testing.expectEqualSlices(u8, &untouched, &tight);
+}
+
+test "RFC 9369 §3, a version 2 connection writes and opens version 2 Initials" {
+    // The same first flight as the test above, under the other version: the
+    // header carries 0x6b3343cf, the type bits are version 2's, and the keys
+    // come from the version 2 salt and labels.
+    const named_server = [_]u8{ 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08 };
+    var client_loss: LossTables = .{};
+    var client: Conn = .init(.{
+        .role = .client,
+        .version = .v2,
+        .loss = client_loss.value(),
+        .original_destination_connection_id = &named_server,
+        .destination_connection_id = &named_server,
+        .source_connection_id = &.{ 0x41, 0x42 },
+    });
+
+    const payload = pings(4);
+    var datagram: [512]u8 = undefined;
+    const sent = try client.writeFrames(.initial, &payload, &datagram, .data(0));
+
+    // The version is in the bytes, and the type bits are 0b01 rather than
+    // version 1's 0b00.
+    try testing.expectEqualSlices(u8, &.{ 0x6b, 0x33, 0x43, 0xcf }, datagram[1..5]);
+    try testing.expectEqual(@as(u8, 0x01), (datagram[0] >> 4) & 0x03);
+
+    var id_storage: [40]u8 = undefined;
+    const opening = try Opening.fromDatagram(datagram[0..sent], &id_storage, false);
+    try testing.expectEqual(packet.Version.v2, opening.version);
+
+    const own_name = [_]u8{ 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08 };
+    var server_loss: LossTables = .{};
+    var server: Conn = .init(opening.serverConfig(&own_name, server_loss.value()));
+    try testing.expectEqual(packet.Version.v2, server.version);
+
+    var plaintext: [1400]u8 = undefined;
+    var frames: [8]frame.Frame = undefined;
+    var stream_events: [4]StreamEvent = undefined;
+    var acked: [4]Recovery.SentPacket = undefined;
+    var lost: [4]Recovery.SentPacket = undefined;
+    var report: Recovery.Events = .init(&acked, &lost);
+    const at_server = try server.feed(
+        datagram[0..sent],
+        &plaintext,
+        &frames,
+        &stream_events,
+        &report,
+        0,
+    );
+    try testing.expectEqual(.initial, at_server.space);
+
+    // A version 2 machine refuses a version 1 packet, because answering it is
+    // version negotiation's job and not a second set of Initial keys.
+    var version_1: Conn = .init(opening.serverConfig(&own_name, server_loss.value()));
+    version_1.version = .v1;
+    try testing.expectError(
+        error.UnsupportedVersion,
+        version_1.feed(datagram[0..sent], &plaintext, &frames, &stream_events, &report, 0),
+    );
 }
 
 test "RFC 9000 §13.2.1, the acknowledgment summary lists the spaces in order" {
@@ -6442,7 +6531,7 @@ test "RFC 9287 §3.1, the gate holds on the wire in both spaces and both roles" 
     const dcid = [_]u8{ 0xd1, 0xd2 };
     const peer_cid = [_]u8{0xd3};
     const secret: [protection.secret_length]u8 = @splat(0x17);
-    const keys = protection.deriveKeys(&secret, .aes_128_gcm) catch unreachable;
+    const keys = protection.deriveKeys(&secret, .aes_128_gcm, .v1) catch unreachable;
     var stub: seam.Stub = .{};
 
     var payload: [16]u8 = undefined;
@@ -9473,6 +9562,7 @@ fn sealWithReservedBit(sender: *Conn, id: SpaceId, payload: []const u8, out: []u
     const pn_offset = switch (id) {
         .initial, .handshake => (try packet.writeLong(&writer, .{
             .kind = if (id == .initial) .initial else .handshake,
+            .version = sender.version,
             .destination_connection_id = sender.destination_connection_id,
             .source_connection_id = sender.source_connection_id,
             .packet_number_len = pn_len,
@@ -9507,8 +9597,8 @@ fn installPaired(
     client_secret: [protection.secret_length]u8,
     server_secret: [protection.secret_length]u8,
 ) void {
-    const client_keys = protection.deriveKeys(&client_secret, .aes_128_gcm) catch unreachable;
-    const server_keys = protection.deriveKeys(&server_secret, .aes_128_gcm) catch unreachable;
+    const client_keys = protection.deriveKeys(&client_secret, .aes_128_gcm, .v1) catch unreachable;
+    const server_keys = protection.deriveKeys(&server_secret, .aes_128_gcm, .v1) catch unreachable;
     plantSpace(client, id, client_keys, server_keys);
     plantSpace(server, id, server_keys, client_keys);
 }

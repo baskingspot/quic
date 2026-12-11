@@ -1569,8 +1569,8 @@ fn clientInitial(out: *[Conn.min_initial_datagram]u8, dcid: *const [8]u8) void {
     out[pn_offset..][0..pn_len].* = @splat(0); // Packet number 0.
     var payload: [payload_len]u8 = @splat(0);
     payload[0] = 0x01; // PING; the rest is PADDING.
-    const secrets = quic.protection.initialSecrets(dcid);
-    const keys = quic.protection.deriveKeys(&secrets.client, .aes_128_gcm) catch unreachable;
+    const secrets = quic.protection.initialSecrets(.v1, dcid);
+    const keys = quic.protection.deriveKeys(&secrets.client, .aes_128_gcm, .v1) catch unreachable;
     const sealed = quic.protection.sealPacket(&keys, 0, pn_offset, pn_len, &payload, out) catch unreachable;
     assert(sealed == out.len);
 }
