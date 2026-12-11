@@ -1,5 +1,6 @@
 //! QUIC transport parameters, RFC 9000 §18, RFC 9221 §3's
-//! `max_datagram_frame_size`, and RFC 9287 §3's `grease_quic_bit`.
+//! `max_datagram_frame_size`, RFC 9287 §3's `grease_quic_bit`, and RFC 9368
+//! §3's `version_information`.
 //!
 //! These are the contents of the `quic_transport_parameters` TLS extension
 //! (0x0039, §18). The extension carries a sequence of id, length, and value
@@ -23,7 +24,10 @@ const mem = std.mem;
 
 const Cursor = @import("Cursor.zig");
 const varint = @import("varint.zig");
+const version = @import("version.zig");
 const Writer = @import("Writer.zig");
+
+const Version = version.Version;
 
 const TransportParameters = @This();
 
@@ -108,6 +112,10 @@ pub const Id = enum(u64) {
     active_connection_id_limit = 0x0e,
     initial_source_connection_id = 0x0f,
     retry_source_connection_id = 0x10,
+    /// RFC 9368 §10.1. Both roles send it: the client's list is what enables
+    /// compatible version negotiation, and the server's answer is what makes it
+    /// safe.
+    version_information = 0x11,
     /// §3 of RFC 9221. Not server-only: either endpoint may advertise it.
     max_datagram_frame_size = 0x20,
     /// RFC 9287 §3. Ignored by §18.2's rule for unknown ids only if this build
@@ -126,6 +134,38 @@ pub const Id = enum(u64) {
             => true,
             else => false,
         };
+    }
+};
+
+/// RFC 9368 §3, Figure 2: the `version_information` value.
+///
+/// The Chosen Version is the version the sender uses for this connection. The
+/// Available Versions are four-byte entries, borrowed from the extension bytes
+/// when read: the client's are the versions its first flight is compatible
+/// with, in descending preference, and the server's are its deployed versions
+/// with no ordering. The two lists are not the same kind of thing even though
+/// they share an encoding, which is why the rules below depend on the role.
+pub const VersionInformation = struct {
+    chosen: Version,
+    /// Four bytes each, network byte order. Use `count` and `at`.
+    available: []const u8,
+
+    pub fn count(self: *const VersionInformation) u32 {
+        return @intCast(self.available.len / 4);
+    }
+
+    pub fn at(self: *const VersionInformation, index: u32) Version {
+        std.debug.assert(index < self.count());
+        const start = @as(usize, index) * 4;
+        return @fromBackingInt(@intCast(mem.readInt(u32, self.available[start..][0..4], .big)));
+    }
+
+    pub fn contains(self: *const VersionInformation, wire: Version) bool {
+        var index: u32 = 0;
+        while (index < self.count()) : (index += 1) {
+            if (self.at(index) == wire) return true;
+        }
+        return false;
     }
 };
 
@@ -148,6 +188,10 @@ preferred_address: ?PreferredAddress = null,
 active_connection_id_limit: ?u64 = null,
 initial_source_connection_id: ?[]const u8 = null,
 retry_source_connection_id: ?[]const u8 = null,
+/// RFC 9368 §3. Null means the peer sent no version information: for a server
+/// that is allowed, and for a client it is allowed unless the attempt followed
+/// a Version Negotiation packet (§4).
+version_information: ?VersionInformation = null,
 /// §3 of RFC 9221. Null means absent; zero means present without support.
 max_datagram_frame_size: ?u64 = null,
 /// RFC 9287 §3: sent empty, and its presence is the whole signal. Both roles
@@ -257,6 +301,9 @@ fn apply(id: Id, value: []const u8, role: Role, out: *TransportParameters) Error
         .retry_source_connection_id => {
             out.retry_source_connection_id = try readOpaque(value);
         },
+        .version_information => {
+            out.version_information = try readVersionInformation(value, role);
+        },
         .max_datagram_frame_size => out.max_datagram_frame_size = try readInt(value),
         // RFC 9287 §3: "an endpoint that understands this transport parameter
         // MUST treat receipt of a non-empty value of the transport parameter as
@@ -331,12 +378,62 @@ pub fn encode(writer: *Writer, parameters: TransportParameters, role: Role) Erro
         try requireServer(role);
         try writeConnectionId(writer, .retry_source_connection_id, id);
     }
+    if (parameters.version_information) |info| {
+        try writeVersionInformation(writer, info, role);
+    }
     if (parameters.max_datagram_frame_size) |value| {
         try writeInt(writer, .max_datagram_frame_size, value);
     }
     if (parameters.grease_quic_bit) {
         try writeParam(writer, .grease_quic_bit, &.{});
     }
+}
+
+/// RFC 9368 §3 and §4: read the value, refusing what the peer must not send.
+///
+/// The length is the first rule: a Chosen Version is four bytes and the list is
+/// four bytes each, so anything shorter or not a multiple of four is a parsing
+/// failure, which §4 makes TRANSPORT_PARAMETER_ERROR. Zero is not a version, and
+/// §4 says so for both fields. The membership rule is the server's alone: a
+/// client must include its Chosen Version in its own list, and a server's list
+/// need not contain the version it chose, because it may be removing support for
+/// it (§3).
+fn readVersionInformation(value: []const u8, role: Role) Error!VersionInformation {
+    if (value.len < 4 or value.len % 4 != 0) return error.InvalidValue;
+    const chosen: Version = @fromBackingInt(@intCast(mem.readInt(u32, value[0..4], .big)));
+    if (chosen == .negotiation) return error.InvalidValue;
+
+    var entry = value[4..];
+    while (entry.len >= 4) : (entry = entry[4..]) {
+        const available: Version = @fromBackingInt(@intCast(mem.readInt(u32, entry[0..4], .big)));
+        if (available == .negotiation) return error.InvalidValue;
+    }
+
+    const info: VersionInformation = .{ .chosen = chosen, .available = value[4..] };
+    if (role == .server and !info.contains(chosen)) return error.InvalidValue;
+    return info;
+}
+
+/// RFC 9368 §3: the encoder refuses what the peer would have to refuse, and it
+/// refuses before anything is written. A client's Chosen Version has to be in
+/// its list; a server's need not be (§3, and §10.1's two different meanings).
+fn writeVersionInformation(writer: *Writer, info: VersionInformation, role: Role) Error!void {
+    if (info.chosen == .negotiation) return error.InvalidValue;
+    if (info.available.len % 4 != 0) return error.InvalidValue;
+    if (role == .client and !info.contains(info.chosen)) return error.InvalidValue;
+
+    var entry = info.available;
+    while (entry.len >= 4) : (entry = entry[4..]) {
+        const available: Version = @fromBackingInt(@intCast(mem.readInt(u32, entry[0..4], .big)));
+        if (available == .negotiation) return error.InvalidValue;
+    }
+
+    try writeVarint(writer, @backingInt(Id.version_information));
+    try writeVarint(writer, 4 + info.available.len);
+    var chosen: [4]u8 = undefined;
+    mem.writeInt(u32, &chosen, @backingInt(info.chosen), .big);
+    try writer.put(&chosen);
+    try writer.put(info.available);
 }
 
 fn requireServer(role: Role) Error!void {
@@ -565,6 +662,108 @@ test "RFC 9287 §3, grease_quic_bit is empty and a value is refused" {
     // 0x2ab2 is a two-byte varint, then a one-byte length of 1 and its value.
     const with_value = [_]u8{ 0x6a, 0xb2, 0x01, 0x00 };
     try testing.expectError(error.InvalidValue, decode(&with_value, .server, &decoded));
+}
+
+test "RFC 9368 §3, version_information round trips and carries both roles' rules" {
+    // A client's list: the versions its first flight is compatible with, in
+    // descending preference, with the Chosen Version included (§3). Version 2
+    // is preferred; version 1 is the one on the wire (§2.5).
+    const available = [_]u8{
+        0x6b, 0x33, 0x43, 0xcf,
+        0x00, 0x00, 0x00, 0x01,
+    };
+    const source: TransportParameters = .{
+        .version_information = .{ .chosen = .v1, .available = &available },
+    };
+    var buf: [64]u8 = undefined;
+    var writer: Writer = .init(&buf);
+    try encode(&writer, source, .client);
+    // 0x11, a length of 12, the Chosen Version, then the two entries.
+    try testing.expectEqualSlices(u8, &.{
+        0x11, 0x0c,
+        0x00, 0x00,
+        0x00, 0x01,
+        0x6b, 0x33,
+        0x43, 0xcf,
+        0x00, 0x00,
+        0x00, 0x01,
+    }, writer.written());
+
+    var decoded: TransportParameters = .{};
+    try decode(writer.written(), .server, &decoded);
+    const info = decoded.version_information.?;
+    try expectEqual(Version.v1, info.chosen);
+    try expectEqual(@as(u32, 2), info.count());
+    try expectEqual(Version.v2, info.at(0));
+    try expectEqual(Version.v1, info.at(1));
+    try expect(info.contains(.v2));
+
+    // A server's answer need not contain its own choice, and its list may be
+    // empty: it could be removing support for the version it is using (§3).
+    const answer: TransportParameters = .{
+        .version_information = .{ .chosen = .v2, .available = &.{} },
+    };
+    var answer_buf: [32]u8 = undefined;
+    var answer_writer: Writer = .init(&answer_buf);
+    try encode(&answer_writer, answer, .server);
+    var answer_decoded: TransportParameters = .{};
+    try decode(answer_writer.written(), .client, &answer_decoded);
+    try expectEqual(Version.v2, answer_decoded.version_information.?.chosen);
+    try expectEqual(@as(u32, 0), answer_decoded.version_information.?.count());
+
+    // §4: a client that does not list its own Chosen Version is a parsing
+    // failure for the server, and the encoder refuses to send one.
+    const unlisted: TransportParameters = .{
+        .version_information = .{ .chosen = .v1, .available = available[0..4] },
+    };
+    try testing.expectError(error.InvalidValue, encode(&writer, unlisted, .client));
+
+    var client_buf: [32]u8 = undefined;
+    var client_writer: Writer = .init(&client_buf);
+    try putParam(&client_writer, 0x11, &.{ 0x00, 0x00, 0x00, 0x01, 0x6b, 0x33, 0x43, 0xcf });
+    var params: TransportParameters = .{};
+    try testing.expectError(error.InvalidValue, decode(client_writer.written(), .server, &params));
+    // The same bytes are ordinary when a client reads them: a server's list
+    // does not have to name its choice.
+    try decode(client_writer.written(), .client, &params);
+    try expectEqual(Version.v1, params.version_information.?.chosen);
+
+    // §4: zero is not a version, in either field.
+    try testing.expectError(
+        error.InvalidValue,
+        decode(&.{ 0x11, 0x04, 0x00, 0x00, 0x00, 0x00 }, .client, &params),
+    );
+    try testing.expectError(
+        error.InvalidValue,
+        decode(&.{ 0x11, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00 }, .client, &params),
+    );
+
+    // §4: too short, or a length that is not a multiple of four, is a parsing
+    // failure.
+    try testing.expectError(error.InvalidValue, decode(&.{ 0x11, 0x00 }, .client, &params));
+    try testing.expectError(error.InvalidValue, decode(&.{ 0x11, 0x03, 1, 2, 3 }, .client, &params));
+    try testing.expectError(
+        error.InvalidValue,
+        decode(&.{ 0x11, 0x05, 0, 0, 0, 1, 0xaa }, .client, &params),
+    );
+
+    // The encoder's own refusals, before it writes anything.
+    var refused: [32]u8 = undefined;
+    var refused_writer: Writer = .init(&refused);
+    const zero: TransportParameters = .{
+        .version_information = .{ .chosen = .negotiation, .available = &.{} },
+    };
+    try testing.expectError(error.InvalidValue, encode(&refused_writer, zero, .server));
+    try expectEqual(@as(u32, 0), refused_writer.pos);
+    const ragged: TransportParameters = .{
+        .version_information = .{ .chosen = .v1, .available = &.{ 1, 2, 3 } },
+    };
+    try testing.expectError(error.InvalidValue, encode(&refused_writer, ragged, .client));
+    const entry_zero: TransportParameters = .{
+        .version_information = .{ .chosen = .v1, .available = &.{ 0, 0, 0, 1, 0, 0, 0, 0 } },
+    };
+    try testing.expectError(error.InvalidValue, encode(&refused_writer, entry_zero, .client));
+    try expectEqual(@as(u32, 0), refused_writer.pos);
 }
 
 test "RFC 9000 §18.2, preferred_address round trips" {

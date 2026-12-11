@@ -7,6 +7,41 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- RFC 9368's `version_information` transport parameter (0x11): a Chosen Version
+  and a list of Available Versions, encoded and validated for both roles, and
+  checked when the handshake hands over the peer's parameters. `Conn` closes a
+  mismatch with `error.VersionNegotiation`, and
+  `error_code.Transport.version_negotiation_error` names the 0x11 close code
+  instead of leaving it an unnamed value. A Version Negotiation packet is
+  answered with `.negotiate`, the version the client would use for a new
+  attempt, searched in the order its own `version_information` lists;
+  `connection_setup.VersionNegotiation.choose` gives the server's half of that
+  choice from the client's list. This is RFC 9368's incompatible negotiation
+  (§2.1): compatible negotiation, which changes versions inside one connection
+  (§2.3), is not implemented. `Storage.config` advertises the one version the
+  connection speaks unless the caller supplies its own list; listing one
+  version is how §2.3 disables a switch this machine does not make.
+- `Conn.Config.version_negotiated` says a client attempt follows a Version
+  Negotiation packet, which is when §4 turns a missing `version_information`
+  and an empty Available Versions list into connection errors. `quic-io` still
+  starts every client attempt in version 1, sends no `version_information` of
+  its own, and ends an attempt on a Version Negotiation packet; a caller
+  driving `Conn` reads `.negotiate` and starts a new connection with that
+  `Config.version`.
+- QUIC version 2 (RFC 9369): `packet.Version.v2` is `0x6b3343cf`, with its own
+  Initial salt, its own HKDF labels, its own Retry integrity key and nonce, and
+  its own long-header type bits, all selected by version in the new `version`
+  module. `Conn.Config.version` says which version a connection speaks,
+  `Conn.Opening` carries the one the client's first Initial named, and the
+  default is version 1, whose bytes are unchanged. A server built from
+  `Conn.Opening` therefore answers a version 2 first flight in version 2;
+  `quic-io` clients still start in version 1.
+- `protection.initialSecrets`, `protection.deriveKeys`, and
+  `connection_setup.Retry.integrityTag` take the `Version` they are for, and
+  `Retry.validate` takes the Retry's version. The version 1 constants moved from
+  `protection.initial_salt` and `connection_setup.Retry.key`/`nonce` into
+  `version.version_1`.
+
 - `quic-io` handles the two datagrams that answer a connection attempt rather
   than join it. A Retry (§17.2.5) rekeys the Initial space and sends the
   ClientHello again under the token and the new name; a Version Negotiation

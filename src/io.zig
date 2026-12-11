@@ -1438,12 +1438,12 @@ test "RFC 9000 §17.2.5, a client endpoint reserves room for a Retry" {
 test "SizingLimits.connections reserves four connections" {
     const one = Sizing(.{});
     const four = Sizing(.{ .connections = 4 });
-    try testing.expectEqual(58384, @sizeOf(Endpoint(one)));
+    try testing.expectEqual(58416, @sizeOf(Endpoint(one)));
     try testing.expectEqual(34312, one.listenBytes(411));
     try testing.expectEqual(31152, one.connect_bytes);
     try testing.expectEqual(41680, one.allocation_bytes);
 
-    try testing.expectEqual(179392, @sizeOf(Endpoint(four)));
+    try testing.expectEqual(179424, @sizeOf(Endpoint(four)));
     try testing.expectEqual(143920, four.listenBytes(411));
     try testing.expectEqual(132528, four.connect_bytes);
     try testing.expectEqual(162344, four.allocation_bytes);
@@ -1569,8 +1569,8 @@ fn clientInitial(out: *[Conn.min_initial_datagram]u8, dcid: *const [8]u8) void {
     out[pn_offset..][0..pn_len].* = @splat(0); // Packet number 0.
     var payload: [payload_len]u8 = @splat(0);
     payload[0] = 0x01; // PING; the rest is PADDING.
-    const secrets = quic.protection.initialSecrets(dcid);
-    const keys = quic.protection.deriveKeys(&secrets.client, .aes_128_gcm) catch unreachable;
+    const secrets = quic.protection.initialSecrets(.v1, dcid);
+    const keys = quic.protection.deriveKeys(&secrets.client, .aes_128_gcm, .v1) catch unreachable;
     const sealed = quic.protection.sealPacket(&keys, 0, pn_offset, pn_len, &payload, out) catch unreachable;
     assert(sealed == out.len);
 }

@@ -31,6 +31,10 @@ pub const Transport = enum(u64) {
     key_update_error = 0x0e,
     aead_limit_reached = 0x0f,
     no_viable_path = 0x10,
+    /// RFC 9368 §10.2: the version negotiation failed... a named code, so a
+    /// peer's close says what happened instead of 0x11 arriving as an unknown
+    /// number.
+    version_negotiation_error = 0x11,
     _,
 
     pub fn fromInt(code: u64) Transport {
@@ -90,6 +94,9 @@ pub fn forConnectionError(err: anyerror) Transport {
         error.StreamState => .stream_state_error,
         error.FinalSize => .final_size_error,
         error.TransportParameter => .transport_parameter_error,
+        // RFC 9368 §4 and §10.2: a failed negotiation closes the connection
+        // with VERSION_NEGOTIATION_ERROR, not with an unnamed 0x11.
+        error.VersionNegotiation => .version_negotiation_error,
         error.ProtocolViolation, error.WrongFrameSpace, error.NonMinimalFrameType => .protocol_violation,
         error.Truncated,
         error.UnknownFrameType,
@@ -109,10 +116,23 @@ test "RFC 9000 §20.1, the codes and their values" {
     try testing.expectEqual(@as(u64, 0x07), Transport.frame_encoding_error.toInt());
     try testing.expectEqual(@as(u64, 0x0a), Transport.protocol_violation.toInt());
     try testing.expectEqual(@as(u64, 0x10), Transport.no_viable_path.toInt());
+    try testing.expectEqual(@as(u64, 0x11), Transport.version_negotiation_error.toInt());
 
     // An unknown code is a code.
     const unknown = Transport.fromInt(0xdead);
     try testing.expectEqual(@as(u64, 0xdead), unknown.toInt());
+}
+
+test "RFC 9368 §10.2, a version negotiation error is the named 0x11" {
+    // 0x11 used to fall through to the non-exhaustive arm, so a peer's close
+    // read as an unnamed code. The registry entry is now a name.
+    const code = Transport.fromInt(0x11);
+    try testing.expectEqual(Transport.version_negotiation_error, code);
+    try testing.expectEqual(@as(u64, 0x11), code.toInt());
+    try testing.expectEqual(
+        Transport.version_negotiation_error,
+        forConnectionError(error.VersionNegotiation),
+    );
 }
 
 test "RFC 9000 §20.1, CRYPTO_ERROR carries a TLS alert" {

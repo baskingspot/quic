@@ -172,6 +172,11 @@ pub const Error = protection.Error ||
         /// The call only means something to one end of the connection: a server
         /// has no handshake attempt to remember (§6.2).
         WrongRole,
+        /// RFC 9368 §4: the peer's version_information does not describe the
+        /// connection the two endpoints are on, so the negotiation was not
+        /// genuine. The connection closes with VERSION_NEGOTIATION_ERROR
+        /// (§10.2 of RFC 9368), which is the named 0x11.
+        VersionNegotiation,
         /// §7.3 and §18.2: the peer's transport parameters are missing, will not
         /// decode, or contradict the connection IDs this endpoint saw. The
         /// connection closes with TRANSPORT_PARAMETER_ERROR (0x08).
@@ -391,6 +396,18 @@ pub const PeerParameters = struct {
 
 pub const Config = struct {
     role: Role,
+    /// The version this connection speaks (RFC 9369). It selects the Initial
+    /// salt and the HKDF labels of RFC 9001 §5.1 and §5.2, and the Retry key of
+    /// §5.8, through `version.properties`; version 1 is the default so that a
+    /// caller who never heard of version 2 gets the bytes they always did.
+    /// `Opening.serverConfig` fills it from the client's first Initial.
+    version: packet.Version = .v1,
+    /// RFC 9368 §4: whether this client attempt follows a Version Negotiation
+    /// packet. The fact turns two MAYs into MUSTs — a missing
+    /// version_information and a server's available-versions list are both
+    /// checked only when it is set — and no packet on the wire can tell the
+    /// machine, so the caller states it. A server never sets it.
+    version_negotiated: bool = false,
     /// The client's Destination Connection ID: the Initial keys come from it,
     /// and both endpoints derive the same ones (§5.2 of RFC 9001).
     original_destination_connection_id: []const u8,
@@ -510,6 +527,10 @@ pub const Config = struct {
 /// a Retry has to mint a name before the next packet overwrites the one it
 /// answered.
 pub const Opening = struct {
+    /// The version the client's first Initial carries (RFC 9369). It selects
+    /// the Initial salt and labels, so it is part of the identity `Opening`
+    /// hands on: `serverConfig` puts it on the `Conn`.
+    version: packet.Version,
     /// The client's Destination Connection ID: this endpoint as the client
     /// names it, the seed of both directions' Initial keys, and the value the
     /// original_destination_connection_id transport parameter must echo (§7.3).
@@ -551,9 +572,11 @@ pub const Opening = struct {
         // after unprotection.
         if (!grease_quic_bit and invariant.first & 0x40 == 0) return error.FixedBitZero;
 
-        if (invariant.version != .v1) return error.UnsupportedVersion;
+        // A version this build does not speak is the caller's cue to answer
+        // with version negotiation (`connection_setup`).
+        if (!packet.supportedVersion(invariant.version)) return error.UnsupportedVersion;
 
-        const kind: packet.Kind = @fromBackingInt(@intCast((invariant.first >> 4) & 0x03));
+        const kind = packet.kindFromWire(invariant.version, @intCast((invariant.first >> 4) & 0x03));
         if (kind != .initial) return error.NotInitial;
 
         // §7.2: a client MUST name at least eight bytes in its first Initial.
@@ -572,7 +595,11 @@ pub const Opening = struct {
         const source = storage[destination_length..][0..source_length];
         @memcpy(source, invariant.source_connection_id);
 
-        return .{ .destination_connection_id = destination, .source_connection_id = source };
+        return .{
+            .version = invariant.version,
+            .destination_connection_id = destination,
+            .source_connection_id = source,
+        };
     }
 
     /// Prove that `datagram`'s first packet opens under the Initial keys this
@@ -593,7 +620,7 @@ pub const Opening = struct {
         const long = try packet.parseLong(datagram);
         // Pairing the keys with another datagram is a packet that never opens.
         assert(long.kind == .initial);
-        assert(long.version == .v1);
+        assert(long.version == self.version);
         assert(mem.eql(u8, long.destination_connection_id, self.destination_connection_id));
 
         const length = @as(usize, long.body_offset) + long.length;
@@ -602,8 +629,8 @@ pub const Opening = struct {
         @memcpy(first, datagram[0..length]);
 
         // The same keys `init` gives a server to receive with.
-        const secrets = protection.initialSecrets(self.destination_connection_id);
-        const keys = protection.deriveKeys(&secrets.client, .aes_128_gcm) catch unreachable;
+        const secrets = protection.initialSecrets(self.version, self.destination_connection_id);
+        const keys = protection.deriveKeys(&secrets.client, .aes_128_gcm, self.version) catch unreachable;
         _ = try protection.openPacket(&keys, first, long.body_offset, null, plaintext);
     }
 
@@ -619,6 +646,7 @@ pub const Opening = struct {
     pub fn serverConfig(self: Opening, connection_id: []const u8, loss: Loss) Config {
         return .{
             .role = .server,
+            .version = self.version,
             .loss = loss,
             .original_destination_connection_id = self.destination_connection_id,
             .destination_connection_id = self.source_connection_id,
@@ -857,6 +885,15 @@ pub const Space = struct {
 };
 
 role: Role,
+/// The version this connection speaks: the one its long headers carry and the
+/// one that selects the Initial salt, the HKDF labels, and the Retry key
+/// (`version.properties`). One per connection. RFC 9368's compatible
+/// negotiation, which changes versions inside one connection (§2.3), is not
+/// implemented; the Version Negotiation packet path is §2.1's incompatible
+/// negotiation, and §2.4 makes that a second connection.
+version: packet.Version = .v1,
+/// RFC 9368 §4: this attempt exists because of a Version Negotiation packet.
+version_negotiated: bool = false,
 /// §10.2: where this connection is in its life. A packet that arrives after the
 /// close is `error.Closed`, processed no further.
 state: State = .open,
@@ -1018,13 +1055,15 @@ pub fn init(config: Config) Conn {
     assert(config.crypto_sent.handshake.len <= math.maxInt(u32));
     assert(config.crypto_sent.app.len <= math.maxInt(u32));
 
-    const secrets = protection.initialSecrets(config.original_destination_connection_id);
+    const secrets = protection.initialSecrets(config.version, config.original_destination_connection_id);
     const suite = protection.Suite.aes_128_gcm;
-    const client = protection.deriveKeys(&secrets.client, suite) catch unreachable;
-    const server = protection.deriveKeys(&secrets.server, suite) catch unreachable;
+    const client = protection.deriveKeys(&secrets.client, suite, config.version) catch unreachable;
+    const server = protection.deriveKeys(&secrets.server, suite, config.version) catch unreachable;
 
     var conn: Conn = .{
         .role = config.role,
+        .version = config.version,
+        .version_negotiated = config.version_negotiated,
         // §6.2: the attempt is built around the Destination Connection ID the
         // first Initial carried, because that is what a Retry's tag covers
         // (§5.8 of RFC 9001). A server never needs it.
@@ -1255,7 +1294,9 @@ fn locate(self: *const Conn, bytes: []u8) Error!Located {
     }
 
     const long = try packet.parseLong(bytes);
-    if (long.version != .v1) return error.UnsupportedVersion;
+    // A packet of another version is not this connection's, and answering it
+    // is version negotiation's job, not the machine's (§6.3).
+    if (long.version != self.version) return error.UnsupportedVersion;
     const id: SpaceId = switch (long.kind) {
         .initial => .initial,
         .handshake => .handshake,
@@ -1826,6 +1867,7 @@ fn adoptPeer(self: *Conn, tls: seam.Driver) Error!void {
     var decoded: TransportParameters = .{};
     TransportParameters.decode(bytes, reader, &decoded) catch return error.TransportParameter;
     try self.checkIdentity(&decoded);
+    try self.checkVersionInformation(&decoded);
 
     // §7.4: the limits are read at the first stream and the first byte, so
     // nothing may have used the old zeros.
@@ -1872,6 +1914,47 @@ fn checkIdentity(self: *const Conn, decoded: *const TransportParameters) Error!v
     }
 }
 
+/// RFC 9368 §4: the peer's version_information has to describe the connection
+/// the two endpoints are on, or the negotiation was not genuine and the
+/// connection closes with VERSION_NEGOTIATION_ERROR (§10.2).
+///
+/// A server checks the client's Chosen Version against the version it parsed the
+/// first flight as. A client checks the server's answer against the version in
+/// the long header, the list it sent, and — when this attempt followed a Version
+/// Negotiation packet — the selection it would have made knowing the server's
+/// list. `connection_setup` owns the rules; this is where the machine applies
+/// them, because only the machine knows the version in use.
+fn checkVersionInformation(self: *const Conn, decoded: *const TransportParameters) Error!void {
+    switch (self.role) {
+        .server => if (decoded.version_information) |info| {
+            // §4: a server MAY complete the handshake without the parameter,
+            // because a version 1 client that predates this document cannot
+            // send one.
+            try setup.VersionNegotiation.serverAccepts(info, self.version);
+        },
+        .client => try setup.VersionNegotiation.clientAccepts(
+            decoded.version_information,
+            self.version,
+            self.ownVersionInformation(),
+            self.version_negotiated,
+        ),
+    }
+}
+
+/// RFC 9368 §3: the version_information this endpoint put in its own transport
+/// parameters, read back out of the bytes it sent. Null when it sent none, and
+/// null for bytes that do not decode: a peer would have refused those as
+/// TRANSPORT_PARAMETER_ERROR, so there is no negotiation to police.
+fn ownVersionInformation(self: *const Conn) ?TransportParameters.VersionInformation {
+    const reader: TransportParameters.Role = switch (self.role) {
+        .client => .server,
+        .server => .client,
+    };
+    var decoded: TransportParameters = .{};
+    TransportParameters.decode(self.transport_parameters, reader, &decoded) catch return null;
+    return decoded.version_information;
+}
+
 /// Make the peer's parameters the limits this connection works under (§4.1,
 /// §4.6, §5.3 of RFC 9002). Called once, before any stream or data.
 fn adopt(self: *Conn, peer: PeerParameters) void {
@@ -1907,6 +1990,12 @@ fn ownParametersAgree(self: *const Conn) bool {
     if ((decoded.initial_max_data orelse 0) != self.receive_window.window) return false;
     if ((decoded.initial_max_streams_bidi orelse 0) != self.streams_advertised.bidi) return false;
     if ((decoded.initial_max_streams_uni orelse 0) != self.streams_advertised.uni) return false;
+    // RFC 9368 §4: the Chosen Version we advertise is the version we parse the
+    // connection as. A mismatch here would close every peer with a wrong answer
+    // about a version this endpoint never used.
+    if (decoded.version_information) |info| {
+        if (info.chosen != self.version) return false;
+    }
     const source = decoded.initial_source_connection_id orelse return false;
     return mem.eql(u8, source, self.source_connection_id);
 }
@@ -2098,8 +2187,8 @@ fn installSpace(
     suite: protection.Suite,
 ) Error!void {
     assert(id != .initial);
-    const client = try protection.deriveKeys(secrets.client, suite);
-    const server = try protection.deriveKeys(secrets.server, suite);
+    const client = try protection.deriveKeys(secrets.client, suite, self.version);
+    const server = try protection.deriveKeys(secrets.server, suite, self.version);
     const space: Space = .{
         .send_keys = if (self.role == .client) client else server,
         .receive_keys = if (self.role == .client) server else client,
@@ -3173,26 +3262,46 @@ fn onFlowControlSent(self: *Conn, number: u64, frames: []const frame.Frame) void
     }
 }
 
-/// §6.2: what a client does with a Version Negotiation packet.
+/// RFC 9368 §2.1: what a client does with a Version Negotiation packet.
 ///
-/// The packet is not part of a connection — a server sends it before it has one,
-/// and this package speaks one version — so it never reaches `feed`. The caller
-/// parses it and asks; the machine remembers whether the server has said
-/// anything else first, which is the rule that makes the answer `.ignore`.
+/// The packet is not part of a connection — a server sends it before it has one
+/// — so it never reaches `feed`. The caller parses it and asks; the machine
+/// remembers whether the server has said anything else first, which is the rule
+/// that makes the answer `.ignore`.
 ///
-/// The return type of `setup.VersionNegotiation.Action` has no "different
-/// version" in it: a client that supports only the version it tried abandons the
-/// attempt (§6.2), so a caller cannot negotiate into a version this package
-/// cannot speak.
+/// `.negotiate` names the version of a new attempt, not a switch inside this
+/// one: this is §2.1's incompatible negotiation, which §2.4 treats as two
+/// connections, and `Conn` speaks one version. A compatible switch (§2.3) is
+/// not implemented. A caller that takes it builds a fresh `Conn` with that
+/// `Config.version` and `Config.version_negotiated` set, which is what makes its
+/// own `version_information` part of the new attempt (§4).
 pub fn onVersionNegotiation(
     self: *Conn,
     response: *const packet.VersionNegotiation,
 ) Error!setup.VersionNegotiation.Action {
     self.pin();
     const attempt = if (self.attempt) |*attempt| attempt else return error.WrongRole;
-    // The version this machine speaks, which is the only one it is built for.
-    return attempt.onVersionNegotiation(response, .v1);
+
+    // RFC 9368 §2.1: the versions searched are the ones this client told the
+    // server its first flight is compatible with, in the order it gave them.
+    // A client that advertised nothing can only answer for the version it
+    // speaks, which is RFC 9000 §6.2's behaviour unchanged.
+    if (self.ownVersionInformation()) |offered| {
+        var supported: [max_offered_versions]packet.Version = undefined;
+        const count = @min(offered.count(), @as(u32, supported.len));
+        var index: u32 = 0;
+        while (index < count) : (index += 1) {
+            supported[index] = offered.at(index);
+        }
+        return attempt.onVersionNegotiation(response, self.version, supported[0..count]);
+    }
+    const only = [_]packet.Version{self.version};
+    return attempt.onVersionNegotiation(response, self.version, &only);
 }
+
+/// The most versions one connection's version_information can list before the
+/// search above stops reading: 32 four-byte entries.
+pub const max_offered_versions = 32;
 
 /// §17.2.5.2: what a client does with a Retry packet.
 ///
@@ -3208,6 +3317,11 @@ pub fn onVersionNegotiation(
 pub fn onRetry(self: *Conn, retry: *const packet.Retry, raw: []const u8) Error!setup.Client.Outcome {
     self.pin();
     const attempt = if (self.attempt) |*attempt| attempt else return error.WrongRole;
+
+    // RFC 9369 §4.1: "The client ignores Retry packets using other versions."
+    // The tag is computed under the Retry's version, so a Retry of another
+    // version is one this connection cannot even authenticate.
+    if (retry.version != self.version) return .ignored;
 
     // §17.2.5.2: a Retry that does not name this endpoint's own connection ID is
     // discarded. Checked before the integrity tag, like the state checks in
@@ -3258,10 +3372,10 @@ pub fn onRetry(self: *Conn, retry: *const packet.Retry, raw: []const u8) Error!s
 /// Connection ID, so a Retry means new keys, and the packet number does not
 /// restart.
 fn rekeyInitial(self: *Conn, destination_connection_id: []const u8) void {
-    const secrets = protection.initialSecrets(destination_connection_id);
+    const secrets = protection.initialSecrets(self.version, destination_connection_id);
     const suite = protection.Suite.aes_128_gcm;
-    const client = protection.deriveKeys(&secrets.client, suite) catch unreachable;
-    const server = protection.deriveKeys(&secrets.server, suite) catch unreachable;
+    const client = protection.deriveKeys(&secrets.client, suite, self.version) catch unreachable;
+    const server = protection.deriveKeys(&secrets.server, suite, self.version) catch unreachable;
 
     // §17.2.5.2 lets a client accept a Retry only before anything arrived from
     // the server, and its Initial keys only go once it has sent a Handshake
@@ -3409,6 +3523,7 @@ fn sealFrames(self: *Conn, id: SpaceId, frames: []const u8, out: []u8, write: Wr
     const pn_offset = switch (id) {
         .initial, .handshake => (try packet.writeLong(&writer, .{
             .kind = if (id == .initial) .initial else .handshake,
+            .version = self.version,
             .destination_connection_id = self.destination_connection_id,
             .source_connection_id = self.source_connection_id,
             .packet_number_len = pn_len,
@@ -3926,7 +4041,7 @@ test "RFC 9000 §8.1.2, every Initial a client sends carries the token" {
     // §17.2.2: no other packet type has a token field, and `writeLong` refuses
     // one, so a machine that ever set this for another space would fail loudly.
     const secret: [protection.secret_length]u8 = @splat(0x55);
-    const keys = protection.deriveKeys(&secret, .aes_128_gcm) catch unreachable;
+    const keys = protection.deriveKeys(&secret, .aes_128_gcm, .v1) catch unreachable;
     plantSpace(&client, .handshake, keys, keys);
     var other: [256]u8 = undefined;
     const handshake = try client.writeFrames(.handshake, &pings(1), &other, .data(0));
@@ -4045,7 +4160,7 @@ test "RFC 9287 §3, a clear QUIC bit on a Retry is ignored unless we advertised"
     // the policy, so the tag is recomputed over the modified header: this is a
     // well-formed, correctly tagged Retry whose only fault is the QUIC bit.
     retry_bytes[0] &= ~@as(u8, 0x40);
-    const tag = setup.Retry.integrityTag(&dcid, retry_bytes[0 .. retry_length - protection.tag_length]);
+    const tag = setup.Retry.integrityTag(.v1, &dcid, retry_bytes[0 .. retry_length - protection.tag_length]);
     @memcpy(retry_bytes[retry_length - protection.tag_length ..][0..protection.tag_length], &tag);
     const retry = try packet.parseRetry(try packet.parseInvariant(retry_bytes[0..retry_length]));
 
@@ -5038,6 +5153,251 @@ test "RFC 9000 §7.2, a server is built from the datagram that called it" {
     try testing.expectError(error.NoSpace, Opening.fromDatagram(datagram[0..sent], &tight, false));
     const untouched: [9]u8 = @splat(0xff);
     try testing.expectEqualSlices(u8, &untouched, &tight);
+}
+
+test "RFC 9369 §3, a version 2 connection writes and opens version 2 Initials" {
+    // The same first flight as the test above, under the other version: the
+    // header carries 0x6b3343cf, the type bits are version 2's, and the keys
+    // come from the version 2 salt and labels.
+    const named_server = [_]u8{ 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08 };
+    var client_loss: LossTables = .{};
+    var client: Conn = .init(.{
+        .role = .client,
+        .version = .v2,
+        .loss = client_loss.value(),
+        .original_destination_connection_id = &named_server,
+        .destination_connection_id = &named_server,
+        .source_connection_id = &.{ 0x41, 0x42 },
+    });
+
+    const payload = pings(4);
+    var datagram: [512]u8 = undefined;
+    const sent = try client.writeFrames(.initial, &payload, &datagram, .data(0));
+
+    // The version is in the bytes, and the type bits are 0b01 rather than
+    // version 1's 0b00.
+    try testing.expectEqualSlices(u8, &.{ 0x6b, 0x33, 0x43, 0xcf }, datagram[1..5]);
+    try testing.expectEqual(@as(u8, 0x01), (datagram[0] >> 4) & 0x03);
+
+    var id_storage: [40]u8 = undefined;
+    const opening = try Opening.fromDatagram(datagram[0..sent], &id_storage, false);
+    try testing.expectEqual(packet.Version.v2, opening.version);
+
+    const own_name = [_]u8{ 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08 };
+    var server_loss: LossTables = .{};
+    var server: Conn = .init(opening.serverConfig(&own_name, server_loss.value()));
+    try testing.expectEqual(packet.Version.v2, server.version);
+
+    var plaintext: [1400]u8 = undefined;
+    var frames: [8]frame.Frame = undefined;
+    var stream_events: [4]StreamEvent = undefined;
+    var acked: [4]Recovery.SentPacket = undefined;
+    var lost: [4]Recovery.SentPacket = undefined;
+    var report: Recovery.Events = .init(&acked, &lost);
+    const at_server = try server.feed(
+        datagram[0..sent],
+        &plaintext,
+        &frames,
+        &stream_events,
+        &report,
+        0,
+    );
+    try testing.expectEqual(.initial, at_server.space);
+
+    // A version 2 machine refuses a version 1 packet, because answering it is
+    // version negotiation's job and not a second set of Initial keys.
+    var version_1: Conn = .init(opening.serverConfig(&own_name, server_loss.value()));
+    version_1.version = .v1;
+    try testing.expectError(
+        error.UnsupportedVersion,
+        version_1.feed(datagram[0..sent], &plaintext, &frames, &stream_events, &report, 0),
+    );
+}
+
+test "RFC 9368 §2.1, a Conn names the version a Version Negotiation packet offers" {
+    const dcid = [_]u8{ 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78 };
+    // This client's first flight is version 1, and its parameters say version 2
+    // is a version that flight is compatible with.
+    const available = [_]u8{
+        0x6b, 0x33, 0x43, 0xcf,
+        0x00, 0x00, 0x00, 0x01,
+    };
+    const parameters: TransportParameters = .{
+        .version_information = .{ .chosen = .v1, .available = &available },
+    };
+    var parameter_bytes: [64]u8 = undefined;
+    var parameter_writer: Writer = .init(&parameter_bytes);
+    try TransportParameters.encode(&parameter_writer, parameters, .client);
+
+    var loss: LossTables = .{};
+    var client: Conn = .init(.{
+        .role = .client,
+        .loss = loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &.{0xc1},
+        .transport_parameters = parameter_writer.written(),
+    });
+
+    // A Version Negotiation packet listing version 2, and nothing else.
+    var bytes: [16]u8 = undefined;
+    bytes[0] = 0xc0;
+    bytes[1..5].* = .{ 0, 0, 0, 0 };
+    bytes[5] = 1;
+    bytes[6] = 0xaa;
+    bytes[7] = 0;
+    bytes[8..12].* = .{ 0x6b, 0x33, 0x43, 0xcf };
+    const response = (try packet.parse(bytes[0..12], 0)).version_negotiation;
+
+    // The answer is the version of a new attempt, not a switch in this one.
+    const action = try client.onVersionNegotiation(&response);
+    try testing.expectEqual(packet.Version.v2, action.negotiate);
+}
+
+test "RFC 9368 §4, a peer's version_information has to describe this connection" {
+    const dcid = [_]u8{ 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78 };
+    const available = [_]u8{
+        0x6b, 0x33, 0x43, 0xcf,
+        0x00, 0x00, 0x00, 0x01,
+    };
+    const own: TransportParameters = .{
+        .version_information = .{ .chosen = .v1, .available = &available },
+    };
+    var own_bytes: [64]u8 = undefined;
+    var own_writer: Writer = .init(&own_bytes);
+    try TransportParameters.encode(&own_writer, own, .client);
+
+    var loss: LossTables = .{};
+    var client: Conn = .init(.{
+        .role = .client,
+        .loss = loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &.{0xc1},
+        .transport_parameters = own_writer.written(),
+    });
+
+    // The server's answer names the version in the long header, which this
+    // client offered.
+    var answer: TransportParameters = .{
+        .version_information = .{ .chosen = .v1, .available = &available },
+    };
+    try client.checkVersionInformation(&answer);
+
+    // A server that names another version than the long header carried is
+    // rewriting the negotiation, and §4 closes the connection.
+    var wrong: TransportParameters = .{
+        .version_information = .{ .chosen = .v2, .available = &available },
+    };
+    try testing.expectError(
+        error.VersionNegotiation,
+        client.checkVersionInformation(&wrong),
+    );
+
+    // Missing is a MAY for a client that did not react to a Version
+    // Negotiation packet.
+    var missing: TransportParameters = .{};
+    try client.checkVersionInformation(&missing);
+
+    // A server checks the client's Chosen Version against the version it parsed
+    // the first flight as, whichever role is doing the asking.
+    var server: Conn = .init(.{
+        .role = .server,
+        .loss = loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &.{0xc2},
+        .source_connection_id = &.{0xc3},
+    });
+    try server.checkVersionInformation(&answer);
+    try testing.expectError(
+        error.VersionNegotiation,
+        server.checkVersionInformation(&wrong),
+    );
+}
+
+test "RFC 9368 §4, Config.version_negotiated turns the two MAYs into MUSTs" {
+    const dcid = [_]u8{ 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78 };
+    // The client's own list, in its preference order: version 2 first while
+    // version 1 is the one on the wire (§2.5).
+    const available = [_]u8{
+        0x6b, 0x33, 0x43, 0xcf,
+        0x00, 0x00, 0x00, 0x01,
+    };
+    const own: TransportParameters = .{
+        .version_information = .{ .chosen = .v1, .available = &available },
+    };
+    var own_bytes: [64]u8 = undefined;
+    var own_writer: Writer = .init(&own_bytes);
+    try TransportParameters.encode(&own_writer, own, .client);
+
+    var loss: LossTables = .{};
+    const base: Config = .{
+        .role = .client,
+        .loss = loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &.{0xc1},
+        .transport_parameters = own_writer.written(),
+    };
+    var missing: TransportParameters = .{};
+
+    // §4: a server MAY finish a handshake with no version_information at all,
+    // and a client that did not react to a Version Negotiation packet takes
+    // that MAY.
+    var quiet: Conn = .init(base);
+    try quiet.checkVersionInformation(&missing);
+
+    // The same client, marked as an attempt that followed a Version
+    // Negotiation packet. §8's exception still covers a version 1 client,
+    // because such a server predates RFC 9368 and cannot send the parameter.
+    var reacted: Conn = .init(.{
+        .role = base.role,
+        .version_negotiated = true,
+        .loss = loss.value(),
+        .original_destination_connection_id = base.original_destination_connection_id,
+        .destination_connection_id = base.destination_connection_id,
+        .source_connection_id = base.source_connection_id,
+        .transport_parameters = base.transport_parameters,
+    });
+    try reacted.checkVersionInformation(&missing);
+
+    // A version 2 attempt has no exception: the MUST is the error.
+    var reacted_v2: Conn = .init(.{
+        .role = base.role,
+        .version = .v2,
+        .version_negotiated = true,
+        .loss = loss.value(),
+        .original_destination_connection_id = base.original_destination_connection_id,
+        .destination_connection_id = base.destination_connection_id,
+        .source_connection_id = base.source_connection_id,
+        .transport_parameters = base.transport_parameters,
+    });
+    try testing.expectError(
+        error.VersionNegotiation,
+        reacted_v2.checkVersionInformation(&missing),
+    );
+
+    // §4's other MUST for a client that reacted: the server's Available
+    // Versions are replayed through the client's own choice. This client
+    // prefers version 2, so a server that lists version 2 as deployed while
+    // answering at version 1 is not the server it would have chosen.
+    const deployed = [_]u8{
+        0x00, 0x00, 0x00, 0x01,
+        0x6b, 0x33, 0x43, 0xcf,
+    };
+    var rewritten: TransportParameters = .{
+        .version_information = .{ .chosen = .v1, .available = &deployed },
+    };
+    try testing.expectError(
+        error.VersionNegotiation,
+        reacted.checkVersionInformation(&rewritten),
+    );
+
+    // A list that stops at version 1 is the one it would have chosen from.
+    var honest: TransportParameters = .{
+        .version_information = .{ .chosen = .v1, .available = deployed[0..4] },
+    };
+    try reacted.checkVersionInformation(&honest);
 }
 
 test "RFC 9000 §13.2.1, the acknowledgment summary lists the spaces in order" {
@@ -6442,7 +6802,7 @@ test "RFC 9287 §3.1, the gate holds on the wire in both spaces and both roles" 
     const dcid = [_]u8{ 0xd1, 0xd2 };
     const peer_cid = [_]u8{0xd3};
     const secret: [protection.secret_length]u8 = @splat(0x17);
-    const keys = protection.deriveKeys(&secret, .aes_128_gcm) catch unreachable;
+    const keys = protection.deriveKeys(&secret, .aes_128_gcm, .v1) catch unreachable;
     var stub: seam.Stub = .{};
 
     var payload: [16]u8 = undefined;
@@ -9473,6 +9833,7 @@ fn sealWithReservedBit(sender: *Conn, id: SpaceId, payload: []const u8, out: []u
     const pn_offset = switch (id) {
         .initial, .handshake => (try packet.writeLong(&writer, .{
             .kind = if (id == .initial) .initial else .handshake,
+            .version = sender.version,
             .destination_connection_id = sender.destination_connection_id,
             .source_connection_id = sender.source_connection_id,
             .packet_number_len = pn_len,
@@ -9507,8 +9868,8 @@ fn installPaired(
     client_secret: [protection.secret_length]u8,
     server_secret: [protection.secret_length]u8,
 ) void {
-    const client_keys = protection.deriveKeys(&client_secret, .aes_128_gcm) catch unreachable;
-    const server_keys = protection.deriveKeys(&server_secret, .aes_128_gcm) catch unreachable;
+    const client_keys = protection.deriveKeys(&client_secret, .aes_128_gcm, .v1) catch unreachable;
+    const server_keys = protection.deriveKeys(&server_secret, .aes_128_gcm, .v1) catch unreachable;
     plantSpace(client, id, client_keys, server_keys);
     plantSpace(server, id, server_keys, client_keys);
 }

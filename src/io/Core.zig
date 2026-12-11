@@ -518,11 +518,11 @@ pub fn onDatagram(self: *Core, data: []u8) void {
 /// The two datagrams that are answers to the attempt rather than packets in it,
 /// handled before the walk sees them.
 ///
-/// §6.2: a Version Negotiation packet is discarded if any packet from the server
-/// has been processed, and if it lists the version this client chose. Otherwise
-/// the attempt is abandoned — this build implements one version and §6.2 leaves
-/// switching to a future specification, which `connection_setup` refuses to
-/// express.
+/// RFC 9368 §2.1: a Version Negotiation packet is discarded if any packet from
+/// the server has been processed, and if it lists the version this client chose.
+/// Otherwise `connection_setup` names a version the next attempt could use, and
+/// this driver ends the attempt instead of starting one: a `Core` is bound to the
+/// version it was built with, and reconnecting is the caller's decision.
 ///
 /// §17.2.5: a Retry rekeys the Initial space and hands the client the token and
 /// the name to use from then on. The machine keeps the ClientHello, so the
@@ -535,6 +535,10 @@ fn onSetupResponse(self: *Core, data: []u8, now: Conn.Duration) Failure!void {
             // keeps that state, so it answers rather than a timestamp.
             .ignore => return,
             .abandon => return error.VersionNegotiation,
+            // The answer a caller could act on. Nothing in this driver can
+            // start a second attempt under it, so it is reported as the end of
+            // this one.
+            .negotiate => return error.VersionNegotiation,
         },
         .retry => |*retry| {
             const outcome = self.conn.onRetry(retry, data) catch |err| switch (err) {
@@ -568,7 +572,11 @@ fn setupResponse(data: []const u8) ?SetupResponse {
     if (invariant.version == .negotiation) {
         return .{ .version_negotiation = quic.packet.parseVersionNegotiation(invariant) catch return null };
     }
-    const kind: quic.packet.Kind = @fromBackingInt(@intCast((invariant.first >> 4) & 0x03));
+    // RFC 9369 §3.2: the type bits are the version's, not the protocol's.
+    // Version 2 puts Retry at 0b00, where version 1 puts Initial, so reading
+    // them as version 1's calls a version 2 Retry an Initial and leaves the
+    // walk to fail the attempt on a packet this function exists to intercept.
+    const kind = quic.packet.kindFromWire(invariant.version, @intCast((invariant.first >> 4) & 0x03));
     if (kind != .retry) return null;
     return .{ .retry = quic.packet.parseRetry(invariant) catch return null };
 }
@@ -1693,6 +1701,17 @@ test "RFC 9000 §6.2 and §17.2.5, only a Retry or a Version Negotiation is inte
     });
     try testing.expect(setupResponse(retry[0..length]).? == .retry);
 
+    // RFC 9369 §3.2: version 2 puts Retry at 0b00, where version 1 has Initial.
+    // The bits alone name no packet type: the version in the header decides.
+    var v2_retry: [128]u8 = undefined;
+    const v2_length = try quic.connection_setup.Retry.write(&v2_retry, &dcid, .{
+        .version = .v2,
+        .destination_connection_id = &scid,
+        .source_connection_id = &dcid,
+        .token = "t",
+    });
+    try testing.expect(setupResponse(v2_retry[0..v2_length]).? == .retry);
+
     // Anything the parser cannot read is the walk's business, not this one's.
     try testing.expect(setupResponse(&.{}) == null);
     try testing.expect(setupResponse(&.{ 0x00, 0x01, 0x02 }) == null);
@@ -1786,6 +1805,66 @@ test "RFC 9000 §17.2.5, a Retry reaches the client through the endpoint's peek"
     // already holds both key spaces, so `settle` promotes it either way.
     try testing.expectEqualSlices(u8, &retry_scid, f.core.conn.destination_connection_id);
     try testing.expectEqualStrings("retry-token", f.core.conn.token);
+}
+
+test "RFC 9369 §4.1, a version 2 Retry reaches a version 2 client and replays its ClientHello" {
+    const f = &loss_fixture;
+    f.* = .{};
+    try f.init();
+    defer f.deinit();
+    const io = f.threaded.io();
+
+    // The fixture's machine speaks version 1. This attempt is version 2, which
+    // is what a client that took `.negotiate` from a Version Negotiation
+    // packet builds. The Initial keys are still version 1's until the Retry
+    // rekeys them, which is exactly what this test watches happen.
+    f.core.phase = .handshaking;
+    f.core.conn.version = .v2;
+
+    // A ClientHello for the Retry to make this endpoint send again.
+    var sent: [32]u8 = undefined;
+    f.core.conn.crypto_sent[0].bytes = &sent;
+    var stub: quic.handshake.Stub = .{
+        .outbox = &.{.{ .level = .initial, .bytes = "ClientHello" }},
+    };
+    f.core.conn.tls = stub.driver();
+    _ = (try f.core.conn.writeHandshake(&f.scratch, &f.datagram_out, 0)).?;
+    try testing.expectEqualStrings("ClientHello", f.core.conn.replayCrypto(.initial));
+
+    // The Retry names the name the client invented, and its tag is version
+    // 2's (§3.3.3), as is the type bit that says Retry (§3.2).
+    var retry_storage: [256]u8 = undefined;
+    f.core.conn.retry_storage = &retry_storage;
+    const retry_scid = [_]u8{ 0x7a, 0x7b, 0x7c, 0x7d };
+    var bytes: [256]u8 = undefined;
+    const length = try quic.connection_setup.Retry.write(
+        &bytes,
+        f.core.conn.destination_connection_id,
+        .{
+            .version = .v2,
+            .destination_connection_id = f.core.conn.source_connection_id,
+            .source_connection_id = &retry_scid,
+            .token = "retry-token",
+        },
+    );
+
+    // Before `setupResponse` read the type bits by version, this Retry read as
+    // an Initial, went to the walk, and failed the attempt on
+    // WrongPacketType. It is intercepted now, accepted, and the ClientHello
+    // goes out again under the token and the name the Retry chose.
+    f.core.onDatagram(bytes[0..length]);
+    try testing.expect(f.core.phase != .closed);
+    try testing.expectEqualSlices(u8, &retry_scid, f.core.conn.destination_connection_id);
+    try testing.expectEqualStrings("retry-token", f.core.conn.token);
+
+    var replayed: [1500]u8 = undefined;
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } };
+    const message = try f.observer.receiveTimeout(io, &replayed, timeout);
+    const long = (try quic.packet.parse(message.data, 0)).long;
+    try testing.expectEqual(quic.packet.Version.v2, long.version);
+    try testing.expectEqual(quic.packet.Kind.initial, long.kind);
+    try testing.expectEqualSlices(u8, &retry_scid, long.destination_connection_id);
+    try testing.expectEqualStrings("retry-token", long.token);
 }
 
 test "a reclaimed slot's held writer returns StreamClosed" {
