@@ -25,6 +25,11 @@ const handshake = quic.handshake;
 /// One stream each way, 1 KiB windows, room for 16 packets in flight.
 const Storage = quic.Storage(.{ .streams = 1, .stream_ring = 1024, .sent_packets = 16, .crypto = 512 });
 
+/// The most payload bytes one packet may carry. It is the caller's number, and
+/// this one leaves the 1500-byte datagram room for a header, a packet number,
+/// and a tag. The machine pads an Initial to §14.1's 1200 bytes itself.
+const max_payload = 1200;
+
 /// File scope: `Conn` and the storage it points into must not move.
 var client_storage: Storage = undefined;
 var server_storage: Storage = undefined;
@@ -45,7 +50,7 @@ fn sendStream(conn: *Conn, storage: *Storage) !Conn.Packet {
         .frames = &storage.scratch,
         .out = &storage.datagram,
         .written = &storage.written,
-        .max_payload = 1200,
+        .max_payload = max_payload,
         .now = now,
     })) orelse error.NothingToSend;
 }
@@ -68,7 +73,7 @@ pub fn main() !void {
         .connection_id = &.{ 0xc1, 0xc2 },
         .tls = client_stub.driver(),
     }));
-    const flight = (try client.writeHandshake(&client_storage.scratch, &client_storage.datagram, now)).?;
+    const flight = (try client.writeHandshake(&client_storage.scratch, &client_storage.datagram, max_payload, now)).?;
     const first = client_storage.datagram[0..flight];
 
     // The server is built from that datagram and names itself in four bytes,
@@ -90,7 +95,7 @@ pub fn main() !void {
     try server.installSpaces();
     print("server: 1-RTT keys from the faked handshake: {}\n", .{server.app != null});
 
-    const hello = (try server.writeHandshake(&server_storage.scratch, &server_storage.datagram, now)).?;
+    const hello = (try server.writeHandshake(&server_storage.scratch, &server_storage.datagram, max_payload, now)).?;
     _ = try feed(&client, &client_storage, server_storage.datagram[0..hello]);
     client_stub.peer_parameters = server.transport_parameters;
     client_stub.app_secrets = secrets;
@@ -102,7 +107,7 @@ pub fn main() !void {
     assert(client.openStream(4) == error.NoStreamCredit);
 
     // RFC 9001 §4.1.2: the client is confirmed by the server's HANDSHAKE_DONE.
-    const done = (try server.writeConfirmation(&server_storage.datagram, now)).?;
+    const done = (try server.writeConfirmation(&server_storage.datagram, max_payload, now)).?;
     _ = try feed(&client, &client_storage, server_storage.datagram[0..done]);
     print("client: handshake confirmed by HANDSHAKE_DONE: {}\n", .{client.handshakeConfirmed()});
 
@@ -115,7 +120,7 @@ pub fn main() !void {
     // That datagram is lost. A PING that arrives and its ACK arm the loss timer.
     const later = try client.writeFrames(.app, &.{0x01}, &client_storage.datagram, .data(now));
     _ = try feed(&server, &server_storage, client_storage.datagram[0..later]);
-    const ack = try server.writeAck(.app, &server_storage.datagram, now);
+    const ack = (try server.writeAck(.app, &server_storage.datagram, max_payload, now)).?;
     _ = try feed(&client, &client_storage, server_storage.datagram[0..ack]);
     var timers = client_storage.recoveryDriver();
     const due = timers.deadline(client.recoveryOptions());

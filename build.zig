@@ -265,6 +265,11 @@ pub fn build(b: *std.Build) void {
     // zig-out/bin, and a step that only compiles leaves nothing to run.
     const install_machine = b.addInstallArtifact(machine, .{});
     b.step("machine-bin", "Build the bare-machine example").dependOn(&install_machine.step);
+    // Compiled by the test step as well: it is the one caller in this repository
+    // that drives Conn itself, so a signature the socket shell can absorb breaks
+    // it first. It broke once and nothing but the machine recipe said so, so
+    // the test step builds it now.
+    test_step.dependOn(&machine.step);
 
     // The external interop tool: a real UDP socket against a foreign client.
     // Developer-only, like the fuzz step; `just interop` runs it.
