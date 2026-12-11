@@ -593,7 +593,9 @@ pub fn Endpoint(comptime S: type) type {
         /// the direct `receiveFirst` tests on the same path while `accept`
         /// uses the established-connection queue.
         fn receiveFirst(self: *Self, io: Io) AcceptError!void {
-            assert(self.cores[0].phase == .listening);
+            // No phase assertion: the receive task may have processed the
+            // datagram before this is called, and the phase is handshaking by
+            // then. The loop below is what waits for it either way.
             try self.socket.mutex.lock(io);
             defer self.socket.mutex.unlock(io);
             while (self.cores[0].phase == .listening and self.first_received == self.socket.received) {
