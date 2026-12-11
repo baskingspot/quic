@@ -5315,6 +5315,91 @@ test "RFC 9368 §4, a peer's version_information has to describe this connection
     );
 }
 
+test "RFC 9368 §4, Config.version_negotiated turns the two MAYs into MUSTs" {
+    const dcid = [_]u8{ 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78 };
+    // The client's own list, in its preference order: version 2 first while
+    // version 1 is the one on the wire (§2.5).
+    const available = [_]u8{
+        0x6b, 0x33, 0x43, 0xcf,
+        0x00, 0x00, 0x00, 0x01,
+    };
+    const own: TransportParameters = .{
+        .version_information = .{ .chosen = .v1, .available = &available },
+    };
+    var own_bytes: [64]u8 = undefined;
+    var own_writer: Writer = .init(&own_bytes);
+    try TransportParameters.encode(&own_writer, own, .client);
+
+    var loss: LossTables = .{};
+    const base: Config = .{
+        .role = .client,
+        .loss = loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &.{0xc1},
+        .transport_parameters = own_writer.written(),
+    };
+    var missing: TransportParameters = .{};
+
+    // §4: a server MAY finish a handshake with no version_information at all,
+    // and a client that did not react to a Version Negotiation packet takes
+    // that MAY.
+    var quiet: Conn = .init(base);
+    try quiet.checkVersionInformation(&missing);
+
+    // The same client, marked as an attempt that followed a Version
+    // Negotiation packet. §8's exception still covers a version 1 client,
+    // because such a server predates RFC 9368 and cannot send the parameter.
+    var reacted: Conn = .init(.{
+        .role = base.role,
+        .version_negotiated = true,
+        .loss = loss.value(),
+        .original_destination_connection_id = base.original_destination_connection_id,
+        .destination_connection_id = base.destination_connection_id,
+        .source_connection_id = base.source_connection_id,
+        .transport_parameters = base.transport_parameters,
+    });
+    try reacted.checkVersionInformation(&missing);
+
+    // A version 2 attempt has no exception: the MUST is the error.
+    var reacted_v2: Conn = .init(.{
+        .role = base.role,
+        .version = .v2,
+        .version_negotiated = true,
+        .loss = loss.value(),
+        .original_destination_connection_id = base.original_destination_connection_id,
+        .destination_connection_id = base.destination_connection_id,
+        .source_connection_id = base.source_connection_id,
+        .transport_parameters = base.transport_parameters,
+    });
+    try testing.expectError(
+        error.VersionNegotiation,
+        reacted_v2.checkVersionInformation(&missing),
+    );
+
+    // §4's other MUST for a client that reacted: the server's Available
+    // Versions are replayed through the client's own choice. This client
+    // prefers version 2, so a server that lists version 2 as deployed while
+    // answering at version 1 is not the server it would have chosen.
+    const deployed = [_]u8{
+        0x00, 0x00, 0x00, 0x01,
+        0x6b, 0x33, 0x43, 0xcf,
+    };
+    var rewritten: TransportParameters = .{
+        .version_information = .{ .chosen = .v1, .available = &deployed },
+    };
+    try testing.expectError(
+        error.VersionNegotiation,
+        reacted.checkVersionInformation(&rewritten),
+    );
+
+    // A list that stops at version 1 is the one it would have chosen from.
+    var honest: TransportParameters = .{
+        .version_information = .{ .chosen = .v1, .available = deployed[0..4] },
+    };
+    try reacted.checkVersionInformation(&honest);
+}
+
 test "RFC 9000 §13.2.1, the acknowledgment summary lists the spaces in order" {
     var acked: [16]Recovery.SentPacket = undefined;
     var lost: [16]Recovery.SentPacket = undefined;
