@@ -51,6 +51,15 @@ pub const Limits = struct {
 /// Who the endpoint is and what it decides; `Storage.config` derives the rest.
 pub const Setup = struct {
     role: Role,
+    /// The version this endpoint speaks (RFC 9369), for a client; several
+    /// other fields follow from it. A server takes the version from the
+    /// client's first Initial (`Role.server` is its `Opening`), and this is
+    /// ignored for it.
+    ///
+    /// It is here because `Conn.Config.version` is public: without it the only
+    /// way to make a version 2 client was to change the field after `config`,
+    /// and then the encoded `version_information` still said version 1.
+    version: packet.Version = .v1,
     /// This endpoint's own connection ID, copied in. The machine holds no
     /// entropy, and §5.1 wants it unpredictable, so the caller picks it.
     connection_id: []const u8,
@@ -176,7 +185,11 @@ pub fn Storage(comptime limits_given: Limits) type {
             var parameters = advertised(setup.parameters);
             parameters.initial_source_connection_id = own;
             var base = switch (setup.role) {
-                .client => |name| Conn.clientConfig(copyId(&self.original_id, name), own, self.loss()),
+                .client => |name| client: {
+                    var client_config = Conn.clientConfig(copyId(&self.original_id, name), own, self.loss());
+                    client_config.version = setup.version;
+                    break :client client_config;
+                },
                 .server => |first| first.serverConfig(own, self.loss()),
             };
             // RFC 9368 §4: an endpoint that supports version 2 must send the
@@ -379,6 +392,55 @@ test "RFC 9000 §13.3, a Conn over Storage handshakes, resends a lost packet, an
     _ = try testFeed(&client, &test_client, test_server.datagram[0..reply.length]);
     const echoed = try client.stream(0).?.recv.readInto(&read);
     try testing.expectEqualStrings("ping", read[0..echoed]);
+}
+
+test "RFC 9368 §4, Storage.config encodes the version it is told to speak" {
+    // A version 2 client. The version is the caller's, and the bytes it hands
+    // the peer have to name the same one: `Conn.installSpaces` asserts that
+    // they agree, so a mismatch is a Debug panic and a ReleaseFast close.
+    const name = [_]u8{ 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58 };
+    var storage: Small = undefined;
+    var stub: handshake.Stub = .{};
+    const config = try storage.config(.{
+        .role = .{ .client = &name },
+        .version = .v2,
+        .connection_id = &.{ 0xc1, 0xc2 },
+        .tls = stub.driver(),
+    });
+    try testing.expectEqual(packet.Version.v2, config.version);
+
+    // The encoded parameter names it, and lists only it: §2.3 says a list of
+    // one version is how a client that cannot switch disables compatible
+    // negotiation.
+    var decoded: TransportParameters = .{};
+    try TransportParameters.decode(config.transport_parameters, .server, &decoded);
+    const info = decoded.version_information.?;
+    try testing.expectEqual(packet.Version.v2, info.chosen);
+    try testing.expectEqual(@as(u32, 1), info.count());
+    try testing.expectEqual(packet.Version.v2, info.at(0));
+
+    // The machine accepts its own bytes, which is the assertion that fired
+    // when the two were set from different places.
+    var conn: Conn = .init(config);
+    try conn.installSpaces();
+
+    // A server's version is the one the client's first Initial named, not
+    // whatever the caller left in this field.
+    const dcid = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const scid = [_]u8{0x91};
+    var server_storage: Small = undefined;
+    const server_config = try server_storage.config(.{
+        .role = .{ .server = .{
+            .version = .v2,
+            .destination_connection_id = &dcid,
+            .source_connection_id = &scid,
+        } },
+        .connection_id = &.{0x5e},
+    });
+    try testing.expectEqual(packet.Version.v2, server_config.version);
+    var server_decoded: TransportParameters = .{};
+    try TransportParameters.decode(server_config.transport_parameters, .client, &server_decoded);
+    try testing.expectEqual(packet.Version.v2, server_decoded.version_information.?.chosen);
 }
 
 test "Storage, every dependent length follows from its numbers" {
