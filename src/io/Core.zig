@@ -18,7 +18,6 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const math = std.math;
 
 const quic = @import("quic");
 
@@ -1302,21 +1301,23 @@ fn nextTimeout(self: *Core) Io.Timeout {
 ///
 /// A null budget means §8.1 does not limit this endpoint — a client, or a
 /// server whose peer has proved it can receive — and the datagram is still the
-/// bound. It is never "no limit at all": a writer that read it that way built a
-/// packet larger than the buffer it had, which is a flush that fails with
-/// NoSpace and a connection that dies.
+/// bound, less the same framing. It is never "no limit at all": a writer that
+/// read it that way built a packet larger than the buffer it had, which is a
+/// flush that fails with NoSpace and a connection that dies.
 fn payloadCap(self: *const Core) u32 {
     return capFor(self.conn.amplificationBudget(), self.socket.storage.datagram_out.len);
 }
 
 /// The cap itself, split out so a test can pin both directions without standing
 /// up a socket. Null is "§8.1 does not apply", and the answer is the datagram
-/// the packet has to fit rather than the widest u32: a message larger than one
-/// datagram is then chunked by whoever holds the buffers, not written whole. A
-/// budget whose framing cannot fit even an empty payload is zero, which every
-/// writer refuses.
+/// less the packet's own framing — never the widest u32: the framing is charged
+/// to the packet whether or not a budget paid for it, and a cap that forgot it
+/// let a writer build a payload the seal then refused. A message larger than one
+/// datagram is chunked by whoever holds the buffers, not written whole. A budget
+/// whose framing cannot fit even an empty payload is zero, which every writer
+/// refuses.
 fn capFor(budget: ?u64, datagram: usize) u32 {
-    const allowed = budget orelse return @intCast(@min(datagram, math.maxInt(u32)));
+    const allowed: u64 = budget orelse datagram;
     const room = @min(@as(u64, datagram), allowed);
     if (room <= packet_overhead) return 0;
     return @intCast(room - packet_overhead);
@@ -2150,10 +2151,12 @@ test "RFC 9000 §8.1, the cap bounds the wire, not the buffer" {
     // and the gate compared it to the buffer's width.
     const datagram = 4096;
     // A client, or a server whose peer is validated: §8.1 does not apply, and
-    // the buffer is still the bound. A cap of "the widest u32" is what wrote a
-    // 2 KiB CRYPTO frame into a 1500-byte scratch and failed the flush.
-    try testing.expectEqual(@as(u32, datagram), capFor(null, datagram));
-    try testing.expectEqual(@as(u32, 1500), capFor(null, 1500));
+    // the buffer less its framing is still the bound. A cap of "the widest u32"
+    // is what wrote a 2 KiB CRYPTO frame into a 1500-byte scratch and failed the
+    // flush; a cap of the whole buffer would leave the framing unpaid for and
+    // refuse the seal in turn.
+    try testing.expectEqual(@as(u32, datagram - packet_overhead), capFor(null, datagram));
+    try testing.expectEqual(@as(u32, 1500 - packet_overhead), capFor(null, 1500));
     // The first budget a 1200-byte ClientHello buys, less the packet's own
     // framing: a payload that fits the cap leaves a packet that fits the budget.
     try testing.expectEqual(@as(u32, 3600 - packet_overhead), capFor(3600, datagram));
@@ -2201,7 +2204,7 @@ test "RFC 9000 §13.3, a replay larger than a datagram leaves in packets that fi
     // A client has no §8.1 budget, so the cap said "no limit" and replayCrypto
     // took the whole flight as one frame: 2 KiB into a 1500-byte scratch is
     // error.NoSpace, and the flush turns that into a dead connection. The chunk
-    // is the buffers' size, and the cap is the datagram's.
+    // is the buffers' size, and the cap is the datagram's less its framing.
     const f = &loss_fixture;
     f.* = .{};
     try f.init();
@@ -2215,8 +2218,11 @@ test "RFC 9000 §13.3, a replay larger than a datagram leaves in packets that fi
         .len = flight.len,
         .sent = flight.len,
     };
-    // §8.1 does not limit a client, and the datagram still does.
-    try testing.expectEqual(@as(u32, @intCast(f.datagram_out.len)), f.core.payloadCap());
+    // §8.1 does not limit a client, and the datagram less its framing still does.
+    try testing.expectEqual(
+        @as(u32, @intCast(f.datagram_out.len - packet_overhead)),
+        f.core.payloadCap(),
+    );
 
     try f.core.replayCrypto(id, 0);
 
