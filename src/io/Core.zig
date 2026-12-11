@@ -1091,8 +1091,15 @@ fn replayCrypto(self: *Core, id: Conn.SpaceId, now: Conn.Duration) Failure!void 
         if (!self.sentHasRoom(id)) return;
         // §8.1: the cap shrinks with every packet a replay sends, so it is asked
         // again here rather than scaled once for the whole flight.
+        // A null budget is no bound of its own, so the buffers are: the frame is
+        // built in the scratch and the packet it becomes is sealed into the
+        // datagram, and both have to hold it. Chunking by the cap alone wrote a
+        // whole 2 KiB replay into a 1500-byte buffer.
         const cap = self.payloadCap();
-        const room = @as(usize, cap) -| max_crypto_frame_overhead;
+        const out = self.socket.storage.datagram_out;
+        const packet_room: usize = out.len -| packet_overhead;
+        const bound = @min(@as(usize, cap), @min(self.socket.storage.scratch.len, packet_room));
+        const room = bound -| max_crypto_frame_overhead;
         if (room == 0) return;
         const chunk = @min(room, bytes.len - offset);
         var writer: quic.Writer = .init(self.socket.storage.scratch);
@@ -1101,7 +1108,6 @@ fn replayCrypto(self: *Core, id: Conn.SpaceId, now: Conn.Duration) Failure!void 
             .data = bytes[offset..][0..chunk],
         } });
         const payload = self.padded(id, &writer, cap) orelse return;
-        const out = self.socket.storage.datagram_out;
         const length = try self.conn.writeFrames(id, payload, out, .data(now));
         try self.transmit(length);
         offset += chunk;
@@ -1294,19 +1300,23 @@ fn nextTimeout(self: *Core) Io.Timeout {
 /// same budget, so the cap keeps `packet_overhead` for them. A budget that
 /// cannot pay for even that much is zero, which every writer refuses.
 ///
-/// A null budget is "not limited", which is most connections — a client, or a
-/// server whose peer has proved it can receive — and then the writers bound
-/// themselves by `out` as they always did.
+/// A null budget means §8.1 does not limit this endpoint — a client, or a
+/// server whose peer has proved it can receive — and the datagram is still the
+/// bound. It is never "no limit at all": a writer that read it that way built a
+/// packet larger than the buffer it had, which is a flush that fails with
+/// NoSpace and a connection that dies.
 fn payloadCap(self: *const Core) u32 {
     return capFor(self.conn.amplificationBudget(), self.socket.storage.datagram_out.len);
 }
 
 /// The cap itself, split out so a test can pin both directions without standing
-/// up a socket. Null is "the limit does not apply" and lets the machine bound
-/// itself by the output buffer, as it always did; a budget whose framing cannot
-/// fit even an empty payload is zero, which every writer refuses.
+/// up a socket. Null is "§8.1 does not apply", and the answer is the datagram
+/// the packet has to fit rather than the widest u32: a message larger than one
+/// datagram is then chunked by whoever holds the buffers, not written whole. A
+/// budget whose framing cannot fit even an empty payload is zero, which every
+/// writer refuses.
 fn capFor(budget: ?u64, datagram: usize) u32 {
-    const allowed = budget orelse return math.maxInt(u32);
+    const allowed = budget orelse return @intCast(@min(datagram, math.maxInt(u32)));
     const room = @min(@as(u64, datagram), allowed);
     if (room <= packet_overhead) return 0;
     return @intCast(room - packet_overhead);
@@ -1316,26 +1326,28 @@ fn capFor(budget: ?u64, datagram: usize) u32 {
 /// deadline is not armed and not fired, because a probe that cannot leave is
 /// worse than a probe deferred: §6.2.2.1 asks a blocked server not to probe.
 ///
-/// The largest minimum is an Initial's: §14.1 pays for 1200 bytes of datagram
-/// whatever the payload, so any probe in that space costs that much. Every other
-/// space needs only a payload byte and the overhead. A deadline this endpoint
-/// may act on is the common case, and an unvalidated server's budget grows with
-/// every datagram the peer sends, so waiting is waiting on the peer, not a stall.
+/// A deadline this endpoint may act on is the common case, and an unvalidated
+/// server's budget grows with every datagram the peer sends, so waiting is
+/// waiting on the peer, not a stall.
 fn recoveryAffordable(self: *const Core, due: RecoveryDriver.Deadline) bool {
-    if (due.space == @backingInt(Conn.SpaceId.initial)) {
-        return recoveryFits(self.conn.amplificationBudget(), .initial);
-    }
-    return recoveryFits(self.conn.amplificationBudget(), .handshake);
+    const space: Conn.SpaceId = @fromBackingInt(@intCast(due.space));
+    return recoveryFits(self.conn.amplificationBudget(), self.socket.storage.datagram_out.len, space);
 }
 
-/// Whether a probe in `space` fits `budget`, split out for the test below. Null
-/// is "the limit does not apply"; an Initial pays §14.1's 1200 bytes whatever it
-/// carries, and every other space needs a payload byte and the framing.
-fn recoveryFits(budget: ?u64, space: Conn.SpaceId) bool {
-    const allowed = budget orelse return true;
+/// Whether a probe in `space` fits `budget`, split out for the test below.
+///
+/// The minimums are the writers' own, not an estimate: the cap is the one
+/// `capFor` hands them, an Initial needs §14.1's payload floor because a shorter
+/// packet is dropped, a Handshake probe prefers the CRYPTO replay, whose first
+/// frame needs room for its own fields, and a 1-RTT probe is a one-byte PING.
+/// A deadline that passed a looser check would be spent on a packet nobody
+/// sent, which is a PTO burned.
+fn recoveryFits(budget: ?u64, datagram: usize, space: Conn.SpaceId) bool {
+    const cap = capFor(budget, datagram);
     return switch (space) {
-        .initial => allowed >= Conn.min_initial_datagram,
-        .handshake, .app => allowed > packet_overhead,
+        .initial => cap >= initial_payload_floor,
+        .handshake => cap > max_crypto_frame_overhead,
+        .app => cap > 0,
     };
 }
 
@@ -2137,9 +2149,11 @@ test "RFC 9000 §8.1, the cap bounds the wire, not the buffer" {
     // 4096 is the buffer that made attempt 2 send nothing: the budget was 3600,
     // and the gate compared it to the buffer's width.
     const datagram = 4096;
-    // A client, or a server whose peer is validated: no limit, so the machine
-    // bounds a packet by the buffer exactly as it did before this existed.
-    try testing.expectEqual(math.maxInt(u32), capFor(null, datagram));
+    // A client, or a server whose peer is validated: §8.1 does not apply, and
+    // the buffer is still the bound. A cap of "the widest u32" is what wrote a
+    // 2 KiB CRYPTO frame into a 1500-byte scratch and failed the flush.
+    try testing.expectEqual(@as(u32, datagram), capFor(null, datagram));
+    try testing.expectEqual(@as(u32, 1500), capFor(null, 1500));
     // The first budget a 1200-byte ClientHello buys, less the packet's own
     // framing: a payload that fits the cap leaves a packet that fits the budget.
     try testing.expectEqual(@as(u32, 3600 - packet_overhead), capFor(3600, datagram));
@@ -2149,14 +2163,91 @@ test "RFC 9000 §8.1, the cap bounds the wire, not the buffer" {
     try testing.expectEqual(@as(u32, 0), capFor(packet_overhead, datagram));
     try testing.expectEqual(@as(u32, 0), capFor(0, datagram));
 
-    // §6.2.2.1 of RFC 9002: a deadline is armed only when its packet fits. An
-    // Initial pays §14.1's 1200 bytes whatever it carries, and every other
-    // space needs a payload byte and the framing.
-    try testing.expect(recoveryFits(null, .initial));
-    try testing.expect(recoveryFits(Conn.min_initial_datagram, .initial));
-    try testing.expect(!recoveryFits(Conn.min_initial_datagram - 1, .initial));
-    try testing.expect(recoveryFits(packet_overhead + 1, .handshake));
-    try testing.expect(!recoveryFits(packet_overhead, .handshake));
-    try testing.expect(recoveryFits(packet_overhead + 1, .app));
-    try testing.expect(!recoveryFits(packet_overhead, .app));
+    // §6.2.2.1 of RFC 9002: a deadline is armed only when its packet fits, and
+    // the minimums are the writers': §14.1's payload floor for an Initial, and a
+    // CRYPTO frame's own fields for the spaces that replay before they ping.
+    try testing.expect(recoveryFits(null, datagram, .initial));
+    try testing.expect(recoveryFits(initial_payload_floor + packet_overhead, datagram, .initial));
+    try testing.expect(!recoveryFits(initial_payload_floor + packet_overhead - 1, datagram, .initial));
+    const handshake_first = packet_overhead + max_crypto_frame_overhead + 1;
+    try testing.expect(recoveryFits(handshake_first, datagram, .handshake));
+    try testing.expect(!recoveryFits(handshake_first - 1, datagram, .handshake));
+    // A 1-RTT probe is a PING: one payload byte is all it needs.
+    try testing.expect(recoveryFits(packet_overhead + 1, datagram, .app));
+    try testing.expect(!recoveryFits(packet_overhead, datagram, .app));
+}
+
+test "RFC 9000 §8.1, a budget under the Initial floor's cost spends no probe" {
+    // recoveryFits called an Initial affordable at §14.1's 1200 bytes, but the
+    // floor is a payload plus the packet's own framing, and 1200 buys a payload
+    // under it: the probe found nothing to send, returned, and the deadline had
+    // already moved, so the PTO was spent on no packet at all. That window is
+    // 1200 through 1224 here.
+    const datagram = 1500;
+    const first_affordable = initial_payload_floor + packet_overhead;
+    var budget: u64 = Conn.min_initial_datagram;
+    while (budget < first_affordable) : (budget += 1) {
+        try testing.expect(!recoveryFits(budget, datagram, .initial));
+        // ...and the writer says the same thing the gate does: the cap this
+        // budget buys is under the floor padded() needs.
+        try testing.expect(capFor(budget, datagram) < initial_payload_floor);
+    }
+    // The first budget that pays for the floor is where a probe may go.
+    try testing.expectEqual(@as(u32, initial_payload_floor), capFor(first_affordable, datagram));
+    try testing.expect(recoveryFits(first_affordable, datagram, .initial));
+}
+
+test "RFC 9000 §13.3, a replay larger than a datagram leaves in packets that fit" {
+    // A client has no §8.1 budget, so the cap said "no limit" and replayCrypto
+    // took the whole flight as one frame: 2 KiB into a 1500-byte scratch is
+    // error.NoSpace, and the flush turns that into a dead connection. The chunk
+    // is the buffers' size, and the cap is the datagram's.
+    const f = &loss_fixture;
+    f.* = .{};
+    try f.init();
+    defer f.deinit();
+
+    var flight: [2000]u8 = undefined;
+    for (&flight, 0..) |*byte, index| byte.* = @intCast(index % 251);
+    const id = Conn.SpaceId.handshake;
+    f.core.conn.crypto_sent[@backingInt(id)] = .{
+        .bytes = &flight,
+        .len = flight.len,
+        .sent = flight.len,
+    };
+    // §8.1 does not limit a client, and the datagram still does.
+    try testing.expectEqual(@as(u32, @intCast(f.datagram_out.len)), f.core.payloadCap());
+
+    try f.core.replayCrypto(id, 0);
+
+    const keys = f.core.conn.handshake.?.send_keys;
+    const io = f.threaded.io();
+    var datagram: [1500]u8 = undefined;
+    var plaintext: [1500]u8 = undefined;
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } };
+    var received: usize = 0;
+    var packets: usize = 0;
+    while (received < flight.len) {
+        const message = try f.observer.receiveTimeout(io, &datagram, timeout);
+        packets += 1;
+        // Every packet fits the datagram the socket had, and carries the next
+        // bytes of the flight at their own offset.
+        try testing.expect(message.data.len <= f.datagram_out.len);
+        const long = try quic.packet.parseLong(message.data);
+        const opened = try quic.protection.openPacket(&keys, message.data, long.body_offset, null, &plaintext);
+        try testing.expectEqual(@as(u8, 0x06), opened.payload[0]);
+        var cursor: quic.Cursor = .init(opened.payload[1..]);
+        const at = try quic.varint.decode(&cursor);
+        const count = try quic.varint.decode(&cursor);
+        try testing.expectEqual(@as(u64, received), at);
+        try testing.expectEqualSlices(
+            u8,
+            flight[received..][0..@intCast(count)],
+            opened.payload[1 + cursor.pos ..][0..@intCast(count)],
+        );
+        received += @intCast(count);
+    }
+    // The whole flight, in more than one packet.
+    try testing.expectEqual(@as(usize, flight.len), received);
+    try testing.expect(packets > 1);
 }

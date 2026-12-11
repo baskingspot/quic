@@ -2183,8 +2183,13 @@ fn writeCryptoChunk(
 
     // The frame's own fields count against the cap — its type byte, its offset,
     // and a length varint at its widest, so the length need not be known first.
+    // The cap is one of three bounds: the frame is built in frames and sealed
+    // into out, which are different buffers, and a caller that passes no cap is
+    // bounded by those alone. Taking the narrowest is what keeps a message
+    // larger than one datagram chunked instead of refused.
     const overhead: usize = 1 + varint.size(sent.sent) + max_varint_len;
-    const room: usize = @min(@as(usize, max_payload), frames.len);
+    const packet_room: usize = payloadRoom(self, id, out);
+    const room: usize = @min(@as(usize, max_payload), @min(frames.len, packet_room));
     if (overhead >= room) return null;
     const take: usize = @min(bytes.len, room - overhead);
 
@@ -2201,6 +2206,10 @@ fn writeCryptoChunk(
     if (id == .initial) {
         const padded = try self.paddedInitialPayload(@intCast(payload.len));
         if (padded > max_payload) return null;
+        // The floor is a packet, not a payload: a buffer that cannot hold the
+        // padded packet after its framing sends nothing, because a short Initial
+        // is one the peer drops (§14.1).
+        if (padded > packet_room) return null;
         if (padded > payload.len) {
             if (padded > frames.len) return error.NoSpace;
             @memset(frames[payload.len..padded], 0);
@@ -3077,7 +3086,7 @@ pub fn writeStreams(self: *Conn, packing: Packing) Error!?Packet {
     // `Packer.bound`, because a retransmission spent its credit the first time.
     const room: u32 = @intCast(@min(
         @as(u64, packing.max_payload),
-        @min(@as(u64, packing.frames.len), appPayloadRoom(self, packing.out)),
+        @min(@as(u64, packing.frames.len), payloadRoom(self, .app, packing.out)),
     ));
     if (room == 0) return null;
     // Both tables before any cursor moves (RFC 9002 A.5 records every packet
@@ -3206,11 +3215,33 @@ fn streamFrameOverhead(stream_id_value: u64, offset: u64) u32 {
     return @intCast(size);
 }
 
-/// How many payload bytes a 1-RTT packet in `out` can carry: the buffer, less
-/// the short header (§17.3.1), the packet number, and the tag.
-fn appPayloadRoom(self: *const Conn, out: []u8) u32 {
-    const overhead = 1 + self.destination_connection_id.len +
-        @as(usize, self.packet_number_len) + protection.tag_length;
+/// The largest body a four-byte Length field can count (§16): the widest such
+/// field a packet whose payload fits a buffer can need, so `payloadRoom` never
+/// undercuts the packet `sealFrames` builds.
+const max_four_byte_body: u32 = (1 << 30) - 1;
+
+/// How many payload bytes a packet in `id`'s space can carry in `out`: the buffer,
+/// less the header, the packet number, and the tag.
+///
+/// A caller with no §8.1 budget is bounded by this and nothing else, so this is
+/// also what makes a message larger than one datagram go out in chunks rather
+/// than into a buffer it cannot fit.
+fn payloadRoom(self: *const Conn, id: SpaceId, out: []u8) u32 {
+    const overhead: usize = switch (id) {
+        .initial, .handshake => @as(usize, packet.longHeaderLen(.{
+            .kind = if (id == .initial) .initial else .handshake,
+            .destination_connection_id = self.destination_connection_id,
+            .source_connection_id = self.source_connection_id,
+            // §17.2.2: only an Initial carries one.
+            .token = if (id == .initial) self.token else "",
+            .packet_number_len = self.packet_number_len,
+            .body_len = max_four_byte_body,
+        })) + @as(usize, self.packet_number_len) + protection.tag_length,
+        // §17.3.1: the first byte, the destination connection ID, the number,
+        // and the tag.
+        .app => 1 + self.destination_connection_id.len +
+            @as(usize, self.packet_number_len) + protection.tag_length,
+    };
     if (out.len <= overhead) return 0;
     return @intCast(@min(out.len - overhead, math.maxInt(u32)));
 }
@@ -4273,7 +4304,72 @@ test "RFC 9000 §13.3, a handshake message is sent in chunks the cap allows" {
     try testing.expectEqual(@as(usize, 2), stub.outbox_at);
 }
 
-test "RFC 9000 §13.3, a chunk that cannot be sealed leaves the cursor where it was" {
+test "RFC 9000 §13.3, an uncapped message larger than a datagram goes out in packets that fit" {
+    // "No cap from me" is math.maxInt, which every client passes: §8.1 does not
+    // limit one. A 2 KiB handshake message still has to fit the datagram it is
+    // sealed into, and the frame is built in a buffer that is not the one the
+    // packet goes into. When the cap was the only bound, the whole message was
+    // framed at once, the seal refused it, and the flush turned that into a dead
+    // connection.
+    const dcid = [_]u8{ 0xba, 0xbb };
+    var message: [2048]u8 = undefined;
+    for (&message, 0..) |*byte, index| byte.* = @intCast(index % 251);
+    const client_secret: [protection.secret_length]u8 = @splat(0x77);
+    const server_secret: [protection.secret_length]u8 = @splat(0x78);
+    var stub: seam.Stub = .{
+        .outbox = &.{.{ .level = .handshake, .bytes = &message }},
+        .handshake_secrets = .{ .client = &client_secret, .server = &server_secret },
+    };
+    var sent: [4096]u8 = undefined;
+    var loss: LossTables = .{};
+    var client: Conn = .init(.{
+        .role = .client,
+        .loss = loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &.{ 0xbc, 0xbd },
+        .tls = stub.driver(),
+        .transport_parameters = identityParameters(.client, &dcid, &.{ 0xbc, 0xbd }),
+        .crypto_sent = .{ .handshake = &sent },
+    });
+
+    var frames: [1500]u8 = undefined;
+    var datagram: [1500]u8 = undefined;
+    var plain: [1500]u8 = undefined;
+    const keys = protection.deriveKeys(&client_secret, .aes_128_gcm, .v1) catch unreachable;
+
+    var offset: usize = 0;
+    var packets: usize = 0;
+    while (offset < message.len) {
+        const length = (try client.writeHandshake(&frames, &datagram, math.maxInt(u32), 0)) orelse
+            return error.TestUnexpectedResult;
+        packets += 1;
+
+        // Every packet fits the buffer it was sealed into, and carries the next
+        // bytes of the message at their own offset.
+        try testing.expect(length <= datagram.len);
+        const long = try packet.parseLong(datagram[0..length]);
+        const opened = try protection.openPacket(&keys, datagram[0..length], long.body_offset, null, &plain);
+        try testing.expectEqual(@as(u8, 0x06), opened.payload[0]);
+        var cursor: Cursor = .init(opened.payload[1..]);
+        const at = try varint.decode(&cursor);
+        const count = try varint.decode(&cursor);
+        try testing.expectEqual(@as(u64, offset), at);
+        try testing.expect(count > 0);
+        try testing.expectEqualSlices(
+            u8,
+            message[offset..][0..@intCast(count)],
+            opened.payload[1 + cursor.pos ..][0..@intCast(count)],
+        );
+        offset += @intCast(count);
+    }
+
+    // The whole message went out, over more than one packet.
+    try testing.expect(packets > 1);
+    try testing.expectEqual(@as(u32, message.len), client.crypto_sent[@backingInt(SpaceId.handshake)].sent);
+}
+
+test "RFC 9000 §13.3, a chunk that cannot be built leaves the cursor where it was" {
     const dcid = [_]u8{ 0xb5, 0xb6 };
     var message: [600]u8 = @splat(0x5a);
     const client_secret: [protection.secret_length]u8 = @splat(0x75);
@@ -4299,9 +4395,11 @@ test "RFC 9000 §13.3, a chunk that cannot be sealed leaves the cursor where it 
     var datagram: [1400]u8 = undefined;
     var tiny: [40]u8 = undefined;
 
-    // The cap is generous and the datagram is not: the seal refuses, and the
-    // cursor stays at zero because no packet left.
-    try testing.expectError(error.NoSpace, client.writeHandshake(&frames, &tiny, 1000, 0));
+    // The cap is generous and the datagram is not: the packet's own framing
+    // leaves no room for a CRYPTO frame, so nothing is built and nothing is
+    // owed. Null rather than NoSpace: a buffer this small is a caller that
+    // needs a larger one, not a packet that failed to seal.
+    try testing.expectEqual(@as(?u32, null), try client.writeHandshake(&frames, &tiny, 1000, 0));
     try testing.expectEqual(@as(u32, 0), client.crypto_sent[@backingInt(SpaceId.handshake)].sent);
     try testing.expectEqual(@as(usize, 0), client.replayCrypto(.handshake).len);
 
