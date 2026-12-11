@@ -9,10 +9,10 @@
 //! holds no `Conn`. `config` hands back a `Conn.Config` that points into it, so
 //! from that call on it must not move, like the `Conn` built from it.
 //!
-//! Measured (Zig 0.17.1, aarch64): `Storage(.{})` is 78,776 bytes. The
+//! Measured (Zig 0.17.1, aarch64): `Storage(.{})` is 78,912 bytes. The
 //! smallest limits the tests run a stub handshake, one stream each way, and a
 //! resend under, `.{ .streams = 1, .stream_ring = 64, .sent_packets = 4,
-//! .crypto = 64, .datagram = 1232 }`, make 12,392, of which 5,632 is the 64
+//! .crypto = 64, .datagram = 1232 }`, make 12,520, of which 5,632 is the 64
 //! frames `feed` may hand back and 3,696 the three datagram buffers.
 
 const std = @import("std");
@@ -20,6 +20,7 @@ const assert = std.debug.assert;
 const testing = std.testing;
 
 const Conn = @import("Conn.zig");
+const packet = @import("packet.zig");
 const Recovery = @import("Recovery.zig");
 const RecoveryDriver = @import("RecoveryDriver.zig");
 const StreamTable = @import("StreamTable.zig");
@@ -130,6 +131,10 @@ pub fn Storage(comptime limits_given: Limits) type {
         /// Where a client copies the name the server gives itself (§7.2).
         adopted_id: [max_connection_id]u8,
         parameter_bytes: [parameter_capacity]u8,
+        /// RFC 9368 §3's version_information value: the Chosen Version, or the
+        /// caller's list when it supplied one. Four bytes are the default.
+        version_bytes: [4 + 4 * Conn.max_offered_versions]u8,
+
         /// `feed`'s: the datagram opened, its frames, and the streams it moved.
         plaintext: [datagram_len]u8,
         frames: [frames_per_packet]frame.Frame,
@@ -140,6 +145,17 @@ pub fn Storage(comptime limits_given: Limits) type {
         datagram: [datagram_len]u8,
         written: [Conn.stream_frames_per_packet]Conn.Written,
 
+        /// RFC 9368 §3: the version_information this endpoint advertises before
+        /// the caller's parameters are encoded. The Chosen Version is the one
+        /// the connection speaks; the Available Versions list it alone, which
+        /// §2.3 calls disabling compatible negotiation. That is the honest
+        /// default: a `Conn` parses one version, so advertising a second would
+        /// promise a switch it cannot make. A caller that supplies its own
+        /// `version_information` keeps it.
+        fn defaultVersionInformation(self: *Self, wire: packet.Version) TransportParameters.VersionInformation {
+            std.mem.writeInt(u32, self.version_bytes[0..4], @backingInt(wire), .big);
+            return .{ .chosen = wire, .available = self.version_bytes[0..4] };
+        }
         /// Read a client's first Initial into a server's identity, with both
         /// connection IDs copied here (`Conn.Opening.fromDatagram`).
         ///
@@ -163,6 +179,12 @@ pub fn Storage(comptime limits_given: Limits) type {
                 .client => |name| Conn.clientConfig(copyId(&self.original_id, name), own, self.loss()),
                 .server => |first| first.serverConfig(own, self.loss()),
             };
+            // RFC 9368 §4: an endpoint that supports version 2 must send the
+            // parameter. The default names the version this connection speaks
+            // and nothing else; see `defaultVersionInformation`.
+            if (parameters.version_information == null) {
+                parameters.version_information = self.defaultVersionInformation(base.version);
+            }
             if (setup.role == .server) {
                 parameters.original_destination_connection_id = base.original_destination_connection_id;
             }
@@ -265,7 +287,7 @@ fn testFeed(conn: *Conn, storage: *Small, datagram: []u8) Conn.Error!Conn.Opened
 }
 
 fn testSend(conn: *Conn, storage: *Small) Conn.Error!Conn.Packet {
-    const packet = try conn.writeStreams(.{
+    const sent = try conn.writeStreams(.{
         .offers = &.{.{ .stream_id = 0, .length = Small.limits.stream_ring }},
         .frames = &storage.scratch,
         .out = &storage.datagram,
@@ -273,7 +295,7 @@ fn testSend(conn: *Conn, storage: *Small) Conn.Error!Conn.Packet {
         .max_payload = 1200,
         .now = 0,
     });
-    return packet orelse error.NoSpace;
+    return sent orelse error.NoSpace;
 }
 
 // The exchange `examples/machine.zig` walks through, each end's buffers all a

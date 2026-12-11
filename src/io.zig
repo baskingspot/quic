@@ -1438,12 +1438,12 @@ test "RFC 9000 §17.2.5, a client endpoint reserves room for a Retry" {
 test "SizingLimits.connections reserves four connections" {
     const one = Sizing(.{});
     const four = Sizing(.{ .connections = 4 });
-    try testing.expectEqual(58384, @sizeOf(Endpoint(one)));
+    try testing.expectEqual(58416, @sizeOf(Endpoint(one)));
     try testing.expectEqual(34312, one.listenBytes(411));
     try testing.expectEqual(31152, one.connect_bytes);
     try testing.expectEqual(41680, one.allocation_bytes);
 
-    try testing.expectEqual(179392, @sizeOf(Endpoint(four)));
+    try testing.expectEqual(179424, @sizeOf(Endpoint(four)));
     try testing.expectEqual(143920, four.listenBytes(411));
     try testing.expectEqual(132528, four.connect_bytes);
     try testing.expectEqual(162344, four.allocation_bytes);

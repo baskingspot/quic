@@ -518,11 +518,11 @@ pub fn onDatagram(self: *Core, data: []u8) void {
 /// The two datagrams that are answers to the attempt rather than packets in it,
 /// handled before the walk sees them.
 ///
-/// §6.2: a Version Negotiation packet is discarded if any packet from the server
-/// has been processed, and if it lists the version this client chose. Otherwise
-/// the attempt is abandoned — this build implements one version and §6.2 leaves
-/// switching to a future specification, which `connection_setup` refuses to
-/// express.
+/// RFC 9368 §2.1: a Version Negotiation packet is discarded if any packet from
+/// the server has been processed, and if it lists the version this client chose.
+/// Otherwise `connection_setup` names a version the next attempt could use, and
+/// this driver ends the attempt instead of starting one: a `Core` is bound to the
+/// version it was built with, and reconnecting is the caller's decision.
 ///
 /// §17.2.5: a Retry rekeys the Initial space and hands the client the token and
 /// the name to use from then on. The machine keeps the ClientHello, so the
@@ -535,6 +535,10 @@ fn onSetupResponse(self: *Core, data: []u8, now: Conn.Duration) Failure!void {
             // keeps that state, so it answers rather than a timestamp.
             .ignore => return,
             .abandon => return error.VersionNegotiation,
+            // The answer a caller could act on. Nothing in this driver can
+            // start a second attempt under it, so it is reported as the end of
+            // this one.
+            .negotiate => return error.VersionNegotiation,
         },
         .retry => |*retry| {
             const outcome = self.conn.onRetry(retry, data) catch |err| switch (err) {

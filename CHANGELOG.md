@@ -7,6 +7,25 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- RFC 9368 compatible version negotiation: `TransportParameters.version_information`
+  (0x11) carries a Chosen Version and a list of Available Versions, encoded and
+  validated for both roles, and `connection_setup.VersionNegotiation` chooses a
+  version from the client's list, checks the server's answer against §4's
+  downgrade rules (with §8's version 1 exception for a server that predates the
+  RFC), and answers a Version Negotiation packet with `.negotiate` naming the
+  next attempt's version. `Conn` validates the peer's parameter and closes a
+  mismatch with `error.VersionNegotiation`, and
+  `error_code.Transport.version_negotiation_error` names the 0x11 close code
+  instead of leaving it an unnamed value. `Storage.config` advertises the one
+  version the connection speaks unless the caller supplies its own list;
+  listing one version is how §2.3 disables a switch this machine does not make.
+- `Conn.Config.version_negotiated` says a client attempt follows a Version
+  Negotiation packet, which is when §4 turns a missing `version_information` and
+  an empty Available Versions list into connection errors. `quic-io` still ends
+  an attempt on a Version Negotiation packet; a caller driving `Conn` reads
+  `.negotiate` and starts a new connection with that `Config.version`.
+  `quic-io` still starts every client attempt in version 1 and sends no
+  `version_information` of its own.
 - QUIC version 2 (RFC 9369): `packet.Version.v2` is `0x6b3343cf`, with its own
   Initial salt, its own HKDF labels, its own Retry integrity key and nonce, and
   its own long-header type bits, all selected by version in the new `version`
