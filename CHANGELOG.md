@@ -701,6 +701,10 @@ All notable changes to quic are recorded here. The format follows
 
 ### Fixed
 
+- A failed `Endpoint.connect` stops the endpoint's socket tasks before it
+  returns. A connection that had already closed on the idle timeout left the
+  receive task parked in the socket until `deinit`, so a dropped handshake
+  looked like a hang instead of the `error.IdleTimeout` it was.
 - A server that receives a ClientHello without the
   `quic_transport_parameters` extension now closes with the
   `missing_extension` TLS alert, 0x016d, instead of completing the handshake

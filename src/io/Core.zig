@@ -301,16 +301,22 @@ pub fn stop(self: *Core, io: Io) void {
 ///
 /// Cleanup, like a `defer`: a canceled caller still sends the close, so the
 /// whole of it runs with cancelation blocked.
+///
+/// A single-connection endpoint stops its tasks even when the connection has
+/// already failed. A `connect` that timed out is closed before its caller sees
+/// the error, and the receive task would otherwise sit in the socket forever.
 pub fn close(self: *Core, io: Io, code: u64, generation: u64) void {
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
     self.socket.mutex.lockUncancelable(io);
-    const current = self.generation == generation and self.phase != .listening and self.phase != .closed;
+    const ours = self.generation == generation;
+    const current = ours and self.phase != .listening and self.phase != .closed;
     self.socket.mutex.unlock(io);
-    if (!current) return;
-    // A single-connection endpoint keeps its old stop-before-close behavior.
+    // A single-connection endpoint keeps its old stop-before-close behavior,
+    // and the tasks are its one core's whether the connection is open or not.
     // A pool keeps the other connections' tasks running.
-    if (self.socket.capacity == 1) self.stop(io);
+    if (ours and self.socket.capacity == 1) self.stop(io);
+    if (!current) return;
     self.socket.mutex.lockUncancelable(io);
     defer self.socket.mutex.unlock(io);
     if (self.generation != generation) return;
@@ -1475,6 +1481,21 @@ const LossFixture = struct {
 /// File scope: the fixture holds two machines, which must not move.
 var loss_fixture: LossFixture = .{};
 var reclaim_fixture: LossFixture = .{};
+
+test "the loss fixture owns the connection IDs its machines borrow" {
+    const f = &loss_fixture;
+    f.* = .{};
+    try f.init();
+    defer f.deinit();
+
+    // `Conn` borrows these for the life of the connection, so they must be
+    // storage the fixture owns: both machines' destination and source IDs
+    // point at these fields, not at anything with a shorter lifetime.
+    try testing.expectEqual(@intFromPtr(&f.server_id[0]), @intFromPtr(f.core.conn.destination_connection_id.ptr));
+    try testing.expectEqual(@intFromPtr(&f.client_id[0]), @intFromPtr(f.core.conn.source_connection_id.ptr));
+    try testing.expectEqual(@intFromPtr(&f.client_id[0]), @intFromPtr(f.server.destination_connection_id.ptr));
+    try testing.expectEqual(@intFromPtr(&f.server_id[0]), @intFromPtr(f.server.source_connection_id.ptr));
+}
 
 /// The handle above the core. These tests drive `Stream.write`, because that is
 /// what registers on the condition in production; the core alone cannot show

@@ -593,7 +593,9 @@ pub fn Endpoint(comptime S: type) type {
         /// the direct `receiveFirst` tests on the same path while `accept`
         /// uses the established-connection queue.
         fn receiveFirst(self: *Self, io: Io) AcceptError!void {
-            assert(self.cores[0].phase == .listening);
+            // No phase assertion: the receive task may have processed the
+            // datagram before this is called, and the phase is handshaking by
+            // then. The loop below is what waits for it either way.
             try self.socket.mutex.lock(io);
             defer self.socket.mutex.unlock(io);
             while (self.cores[0].phase == .listening and self.first_received == self.socket.received) {
@@ -1791,6 +1793,33 @@ test "the handshake's buffers come from the allocator at listen and connect, siz
     try testing.expect(client_counted.allocated_bytes >= client_flight.total());
     try testing.expectEqual(client_counted.allocated_bytes, client_counted.freed_bytes);
     try testing.expectEqual(client_counted.allocations, client_counted.deallocations);
+}
+
+test "RFC 9000 §10.1, a connect that times out stops the endpoint's tasks" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const any: IpAddress = .{ .ip4 = .loopback(0) };
+
+    // A bound socket that never answers: every Initial goes into a hole, so the
+    // handshake can only end on the idle timeout.
+    const silent = try any.bind(io, .{ .mode = .dgram });
+    defer silent.close(io);
+
+    var endpoint: Endpoint(Sizing(.{})) = undefined;
+    defer endpoint.deinit(io);
+    try testing.expectError(error.IdleTimeout, endpoint.connect(testing.allocator, .{
+        .io = io,
+        .socket = try any.bind(io, .{ .mode = .dgram }),
+        .peer = silent.address,
+        .trust = .insecure,
+        .parameters = .{ .max_idle_timeout = 50 },
+    }));
+
+    // The endpoint owns the socket from `connect` on, including a failed one.
+    // If the receive task is still parked in `receive`, the `threaded.deinit`
+    // below waits for it forever: a dropped handshake has to fail, not hang.
+    try testing.expect(!endpoint.socket.started);
 }
 
 // -- The application level's CRYPTO buffers ----------------------------------
