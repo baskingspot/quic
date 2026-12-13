@@ -20,9 +20,13 @@
 //! been released, so nothing in it can have changed: a `Changed` entry for a
 //! subject the same block's `Added` entry introduces is two descriptions of
 //! one unreleased feature, and a reader has to work out which one is true. The
-//! subject is the root of each backticked identifier a bullet names, so
-//! `dotenv.Entry` and `dotenv` are one subject and `expand(*Doc)` is
-//! `expand`. A file name is not an identifier: `build.zig` is where a build is
+//! subject is the dotted path each backticked identifier names, compared at a
+//! segment boundary: `dotenv` and `dotenv.Entry` are one subject, because the
+//! change is to a member of what the block adds, while `image.resize` and
+//! `image.tiff.encode` are two, because neither is a prefix of the other and a
+//! new sibling is not a change to the member beside it. A name is cut at its
+//! first character that is not part of a path, so `expand(*Doc)` is `expand`.
+//! A file name is not an identifier: `build.zig` is where a build is
 //! configured, not a subject called `build`, so it names none, and two bullets
 //! about different things do not collide through a mention of the same file. A
 //! command-line flag and an ABI symbol name none either: `-fno-llvm` and
@@ -110,7 +114,7 @@ const Finding = struct {
 /// contradicts the addition. An `Added` entry carries its section too, and
 /// nothing reads it.
 const Subject = struct {
-    root: []const u8,
+    path: []const u8,
     line: u32,
     section: []const u8,
 };
@@ -142,13 +146,13 @@ const Block = struct {
         while (mem.findScalar(u8, rest, '`')) |open| {
             rest = rest[open + 1 ..];
             const stop = mem.findScalar(u8, rest, '`') orelse return;
-            const root = subject(rest[0..stop]);
+            const path = subject(rest[0..stop]);
             rest = rest[stop + 1 ..];
-            if (root.len == 0) continue;
+            if (path.len == 0) continue;
             // Full: stop collecting and keep checking. The rule is a gate, not
             // a parser.
             if (count.* == into.len) return;
-            into[count.*] = .{ .root = root, .line = number, .section = sections[index] };
+            into[count.*] = .{ .path = path, .line = number, .section = sections[index] };
             count.* += 1;
         }
     }
@@ -162,7 +166,7 @@ const Block = struct {
         var used: usize = 0;
         for (self.changed[0..self.changed_count]) |change| {
             const added_line = for (self.added[0..self.added_count]) |addition| {
-                if (mem.eql(u8, addition.root, change.root)) break addition.line;
+                if (sameSubject(addition.path, change.path)) break addition.line;
             } else continue;
 
             // The six section names are shorter than this, and `Changed`
@@ -171,7 +175,7 @@ const Block = struct {
             failures += 1;
             used += append(log[used..], contradiction_message, .{
                 change.line,
-                change.root,
+                change.path,
                 std.ascii.lowerString(&name_buffer, change.section),
                 added_line,
             });
@@ -312,16 +316,18 @@ fn append(log: []u8, comptime format: []const u8, args: anytype) usize {
     return written.len;
 }
 
-/// The subject of one backticked identifier: its root, up to the first
-/// character that is not a letter, a digit, an underscore, or a hyphen, so
-/// `dotenv.Entry` is `dotenv`, `expand(*Doc)` is `expand`, and
-/// `quic-io` is `quic-io`. A file name has no subject, because the file is
+/// The subject of one backticked identifier: its dotted path, up to the first
+/// character that is not a letter, a digit, an underscore, a hyphen, or a dot,
+/// so `dotenv.Entry` is `dotenv.Entry`, `expand(*Doc)` is `expand`, and
+/// `quic-io` is `quic-io`. A trailing dot is punctuation, not a segment, so
+/// `dotenv.` is `dotenv`. A file name has no subject, because the file is
 /// not the feature: `build.zig` and `build.zig.zon` both come back empty. A
 /// command-line flag and an ABI symbol have none either: `-fno-llvm`,
 /// `-ffuzz` and `__udivti3` are how something is built, and what the linker
-/// resolves, not what a bullet adds or changes. A root under three characters,
-/// or one on the stoplist, names a type or a language constant rather than a
-/// feature, and comes back empty too.
+/// resolves, not what a bullet adds or changes. A path whose first segment is
+/// under three characters, or on the stoplist, names a type or a language
+/// constant rather than a feature, and comes back empty too: `std.sort` is the
+/// standard library, not a feature called `std`.
 fn subject(identifier: []const u8) []const u8 {
     if (isFileName(identifier)) return "";
     // A flag is not a feature, and neither is a symbol the linker uses.
@@ -334,15 +340,32 @@ fn subject(identifier: []const u8) []const u8 {
         if (std.ascii.isAlphanumeric(character)) continue;
         if (character == '_') continue;
         if (character == '-') continue;
+        if (character == '.') continue;
         break;
     }
 
-    const root = identifier[0..end];
+    const path = mem.trimEnd(u8, identifier[0..end], ".");
+    const root = path[0..(mem.findScalar(u8, path, '.') orelse path.len)];
     if (root.len < 3) return "";
     for (stoplist) |stop| {
         if (mem.eql(u8, root, stop)) return "";
     }
-    return root;
+    return path;
+}
+
+/// True when `a` and `b` name the same subject: one is a prefix of the other
+/// at a segment boundary. `dotenv` and `dotenv.Entry` are one, because a change
+/// to a member is a change to what introduced it, and `expand` and
+/// `expand(*Doc)` are one, because both spans cut to `expand`. `image.resize`
+/// and `image.tiff.encode` are two: neither is a prefix of the other, and two
+/// members of one namespace are siblings, not the same feature. The boundary
+/// is the dot, not the text, so `image` is a prefix of both while `imagery` is
+/// a prefix of neither.
+fn sameSubject(a: []const u8, b: []const u8) bool {
+    if (a.len == b.len) return mem.eql(u8, a, b);
+    const shorter, const longer = if (a.len < b.len) .{ a, b } else .{ b, a };
+    if (!mem.startsWith(u8, longer, shorter)) return false;
+    return longer[shorter.len] == '.';
 }
 
 /// True when `identifier` names a file: its last dot-separated segment is one
@@ -380,6 +403,13 @@ fn selfTest() void {
         // A file name is not a subject, so one file in both sections is not a
         // contradiction. Every file name here appears in both.
         .{ .name = "a file name in both sections", .text = file_name, .failures = 0 },
+        // A dotted path is compared by its segments, not by its first one: the
+        // Added bullet introduces `image.resize`, and the Changed bullets
+        // change its siblings `image.tiff.encode` and `image.webp.encode`.
+        .{ .name = "a change to a sibling path", .text = sibling, .failures = 0 },
+        // A span is cut at its first non-name character, so a signature is the
+        // subject its name is: the change is to what the block adds.
+        .{ .name = "a signature of the same subject", .text = signature, .failures = 1 },
         // Nor is a flag or an ABI symbol: each of these names one in both
         // sections, and neither mention is a change to a feature.
         .{ .name = "a flag in both sections", .text = flag, .failures = 0 },
@@ -506,6 +536,40 @@ const file_name =
     \\
     \\- `build.zig` takes a step for the file the runner writes.
     \\- `build.zig.zon` gains a field; so do `Cargo.toml` and `README.md`.
+    \\
+;
+
+// A dotted path is a hierarchy, and a change to a sibling is not a change to
+// what the block adds: `image.resize` and `image.tiff.encode` share a root and
+// nothing else. Both Changed bullets here are performance changes to encoders
+// released in 0.1.0; folding them into the new resize feature says something
+// false about what the release contains.
+const sibling =
+    \\## [Unreleased]
+    \\
+    \\### Added
+    \\
+    \\- `image.resize`: `resize.resize` scales a `PixelBuffer`.
+    \\
+    \\### Changed
+    \\
+    \\- `image.tiff.encode` starts each strip's stream in place.
+    \\- `image.webp.encode` breaks ties by index.
+    \\
+;
+
+// The span is cut at its first non-name character, so `expand(*Doc)` names the
+// same subject as `expand`: a signature is not a new feature.
+const signature =
+    \\## [Unreleased]
+    \\
+    \\### Added
+    \\
+    \\- `expand`: substitution into a document.
+    \\
+    \\### Changed
+    \\
+    \\- `expand(*Doc)` takes a context.
     \\
 ;
 
