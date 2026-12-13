@@ -22,7 +22,9 @@
 //! one unreleased feature, and a reader has to work out which one is true. The
 //! subject is the root of each backticked identifier a bullet names, so
 //! `dotenv.Entry` and `dotenv` are one subject and `expand(*Doc)` is
-//! `expand`.
+//! `expand`. A file name is not an identifier: `build.zig` is where a build is
+//! configured, not a subject called `build`, so it names none, and two bullets
+//! about different things do not collide through a mention of the same file.
 //!
 //! `just lint` runs `--self-test` first, over the fixtures below, and then the
 //! real file. A validator that is itself unvalidated is not a gate: the fixtures
@@ -65,6 +67,18 @@ const stoplist = [_][]const u8{
     "std", "true",      "false", "null",  "void", "none",
     "any", "undefined", "u8",    "u16",   "u32",  "u64",
     "i32", "i64",       "usize", "isize", "f32",  "f64",
+};
+
+/// The extensions that make a backticked span a file name. A file is not the
+/// feature a bullet is about, and its root is not its subject: `build.zig`
+/// read as `build` made a Fixed bullet about framework paths collide with an
+/// Added bullet about something else that named the same file, so the fix was
+/// to take the backticks off the file name instead of teaching the rule what
+/// one is. `build.zig.zon` names the same file again.
+const file_extensions = [_][]const u8{
+    "zig",  "zon", "md", "toml", "json", "jsonc", "yaml", "yml", "txt",
+    "lock", "sh",  "py", "rs",   "c",    "h",     "mp4",  "gz",  "br",
+    "zst",
 };
 
 /// The two lines the Unreleased rule prints: the contradiction, then the one
@@ -298,10 +312,13 @@ fn append(log: []u8, comptime format: []const u8, args: anytype) usize {
 /// The subject of one backticked identifier: its root, up to the first
 /// character that is not a letter, a digit, an underscore, or a hyphen, so
 /// `dotenv.Entry` is `dotenv`, `expand(*Doc)` is `expand`, and
-/// `quic-io` is `quic-io`. A root under three characters, or one on the
-/// stoplist, names a type or a language constant rather than a feature, and
-/// comes back empty.
+/// `quic-io` is `quic-io`. A file name has no subject, because the file is
+/// not the feature: `build.zig` and `build.zig.zon` both come back empty. A
+/// root under three characters, or one on the stoplist, names a type or a
+/// language constant rather than a feature, and comes back empty too.
 fn subject(identifier: []const u8) []const u8 {
+    if (isFileName(identifier)) return "";
+
     var end: usize = 0;
     while (end < identifier.len) : (end += 1) {
         const character = identifier[end];
@@ -317,6 +334,19 @@ fn subject(identifier: []const u8) []const u8 {
         if (mem.eql(u8, root, stop)) return "";
     }
     return root;
+}
+
+/// True when `identifier` names a file: its last dot-separated segment is one
+/// of `file_extensions`, so `build.zig`, `build.zig.zon`, `Cargo.toml` and
+/// `README.md` are files. `dotenv.Entry`'s last segment is `Entry`, so it is
+/// an identifier, and a span with no dot in it cannot be a file name.
+fn isFileName(identifier: []const u8) bool {
+    const dot = mem.findScalarLast(u8, identifier, '.') orelse return false;
+    const extension = identifier[dot + 1 ..];
+    for (file_extensions) |known| {
+        if (mem.eql(u8, extension, known)) return true;
+    }
+    return false;
 }
 
 /// Run the fixtures and fail when a rule stops rejecting, or a good file starts
@@ -338,6 +368,9 @@ fn selfTest() void {
         .{ .name = "a section this file does not use", .text = unknown, .failures = 1 },
         .{ .name = "one section twice in a release", .text = duplicate, .failures = 1 },
         .{ .name = "a change to something this block adds", .text = contradiction, .failures = 1 },
+        // A file name is not a subject, so one file in both sections is not a
+        // contradiction. Every file name here appears in both.
+        .{ .name = "a file name in both sections", .text = file_name, .failures = 0 },
         .{ .name = "different subjects across Added and Changed", .text = apart, .failures = 0 },
         .{ .name = "a released section is not checked", .text = released, .failures = 0 },
     };
@@ -441,6 +474,25 @@ const contradiction =
     \\### Changed
     \\
     \\- `dotenv.Entry` gains a field.
+    \\
+;
+
+// A file name is not the subject its root looks like: `build.zig` names a
+// file, not the `build` an Added bullet introduced, and neither does
+// `build.zig.zon`, `Cargo.toml` or `README.md`. Each of them is named in both
+// sections, so a file name read as a subject puts this at four failures.
+const file_name =
+    \\## [Unreleased]
+    \\
+    \\### Added
+    \\
+    \\- `build.zig`: a step that writes the file.
+    \\- `Cargo.toml` and `README.md` document the build.
+    \\
+    \\### Changed
+    \\
+    \\- `build.zig` takes a step for the file the runner writes.
+    \\- `build.zig.zon` gains a field; so do `Cargo.toml` and `README.md`.
     \\
 ;
 
