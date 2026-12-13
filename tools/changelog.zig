@@ -14,12 +14,21 @@
 //! - a `###` heading with no blank line before it,
 //! - a `###` heading this file does not use,
 //! - the same section twice in one release,
-//! - inside Unreleased, a bullet that changes a subject the same block adds.
+//! - inside Unreleased, a bullet that changes a subject the same block adds
+//!   and no earlier release introduced.
 //!
 //! The last is not structural but a contradiction. Nothing in that block has
 //! been released, so nothing in it can have changed: a `Changed` entry for a
 //! subject the same block's `Added` entry introduces is two descriptions of
-//! one unreleased feature, and a reader has to work out which one is true. The
+//! one unreleased feature, and a reader has to work out which one is true. A
+//! subject an earlier release's `Added` entry names, though, has shipped, and
+//! a change to shipped API is a change even when it names a member of a module
+//! this block adds: `mem.isShellNameByte` shipped in 0.8.0 and moved to
+//! `shell.isNameByte` in a block that adds `shell`, and folding the rename
+//! into the module's addition would drop it. So a Changed bullet is a fold
+//! only when none of the subjects it names shipped; the released subject
+//! counts when it is the changed one or a prefix of it, which is how
+//! `dotenv.Entry` is shipped API once a release added `dotenv`. The
 //! subject is the dotted path each backticked identifier names, compared at a
 //! segment boundary: `dotenv` and `dotenv.Entry` are one subject, because the
 //! change is to a member of what the block adds, while `image.resize` and
@@ -67,6 +76,13 @@ const log_capacity = 8192;
 /// is a gate, not a parser, and an unreleased release with 256 added subjects
 /// has other problems.
 const subject_capacity = 256;
+
+/// Room for the subjects the released blocks' `Added` sections name. The
+/// largest changelog in this family names fewer than 300, so this fits every
+/// release those files still describe without putting a large table on the
+/// stack. A file that overflows stops collecting: the rule is a gate, not a
+/// parser.
+const shipped_capacity = 1024;
 
 /// Roots that name a type or a language constant rather than a feature, where
 /// `added` and `changed` can both be true and neither one is news.
@@ -119,9 +135,63 @@ const Subject = struct {
     section: []const u8,
 };
 
+/// The subjects the released blocks' `Added` sections name: what has shipped.
+/// A Changed bullet that names one is a change to shipped API, not part of
+/// what this block introduces.
+const Shipped = struct {
+    paths: [shipped_capacity][]const u8 = undefined,
+    count: usize = 0,
+
+    /// Record the subjects `bullet` names.
+    fn record(self: *Shipped, bullet: []const u8) void {
+        var subjects: Subjects = .{ .rest = bullet };
+        while (subjects.next()) |path| {
+            // Full: stop collecting and keep checking. The rule is a gate, not
+            // a parser.
+            if (self.count == self.paths.len) return;
+            self.paths[self.count] = path;
+            self.count += 1;
+        }
+    }
+
+    /// True when a released `Added` bullet names `path`, or a subject that is
+    /// a prefix of it. The direction matters: `dotenv` covers `dotenv.Entry`,
+    /// because the member shipped with the module, while a member cannot make
+    /// the whole namespace shipped.
+    fn introduced(self: *const Shipped, path: []const u8) bool {
+        for (self.paths[0..self.count]) |shipped| {
+            if (shipped.len > path.len) continue;
+            if (sameSubject(shipped, path)) return true;
+        }
+        return false;
+    }
+};
+
+/// Walk the backticked identifiers in one bullet, yielding each subject and
+/// skipping the spans that name none.
+const Subjects = struct {
+    rest: []const u8,
+
+    fn next(self: *Subjects) ?[]const u8 {
+        while (mem.findScalar(u8, self.rest, '`')) |open| {
+            self.rest = self.rest[open + 1 ..];
+            const stop = mem.findScalar(u8, self.rest, '`') orelse {
+                self.rest = "";
+                return null;
+            };
+            const span = self.rest[0..stop];
+            self.rest = self.rest[stop + 1 ..];
+            const path = subject(span);
+            if (path.len != 0) return path;
+        }
+        return null;
+    }
+};
+
 /// The Unreleased block while it is open: the subjects its `Added` bullets
-/// name, and the subjects its other five sections name. Nothing outside the
-/// block is kept, because nothing outside it can contradict an addition.
+/// name, and the subjects its other five sections name. What earlier releases
+/// added is kept in `Shipped`, because it is what says a Changed bullet is
+/// about shipped API rather than a feature this block introduces.
 const Block = struct {
     /// Set by a `## [Unreleased]` heading, cleared by any other release
     /// heading.
@@ -142,13 +212,8 @@ const Block = struct {
         const into = if (index == 0) &self.added else &self.changed;
         const count = if (index == 0) &self.added_count else &self.changed_count;
 
-        var rest = bullet;
-        while (mem.findScalar(u8, rest, '`')) |open| {
-            rest = rest[open + 1 ..];
-            const stop = mem.findScalar(u8, rest, '`') orelse return;
-            const path = subject(rest[0..stop]);
-            rest = rest[stop + 1 ..];
-            if (path.len == 0) continue;
+        var subjects: Subjects = .{ .rest = bullet };
+        while (subjects.next()) |path| {
             // Full: stop collecting and keep checking. The rule is a gate, not
             // a parser.
             if (count.* == into.len) return;
@@ -158,13 +223,17 @@ const Block = struct {
     }
 
     /// Report the contradictions collected here, once, at the end of the block.
-    /// Nothing is collected outside Unreleased, so a released block has nothing
-    /// to say: what a release adds is what the next release may change, which is
-    /// the process and not a contradiction.
-    fn close(self: *const Block, log: []u8) Finding {
+    /// A Changed bullet that names shipped API is a change, not a fold: the
+    /// rename of a function an earlier release added is not part of a module
+    /// this block introduces. Nothing is collected outside Unreleased, so a
+    /// released block has nothing to say: what a release adds is what the next
+    /// release may change, which is the process and not a contradiction.
+    fn close(self: *const Block, log: []u8, shipped: *const Shipped) Finding {
         var failures: u32 = 0;
         var used: usize = 0;
         for (self.changed[0..self.changed_count]) |change| {
+            if (self.shippedBullet(shipped, change.line)) continue;
+
             const added_line = for (self.added[0..self.added_count]) |addition| {
                 if (sameSubject(addition.path, change.path)) break addition.line;
             } else continue;
@@ -189,6 +258,18 @@ const Block = struct {
 
         return .{ .failures = failures, .used = used };
     }
+
+    /// True when any subject on the bullet at `line` shipped in an earlier
+    /// release. One shipped name is enough: a bullet that moves
+    /// `mem.isShellNameByte` to `shell.isNameByte` is about the old name even
+    /// though it also names the new module's member.
+    fn shippedBullet(self: *const Block, shipped: *const Shipped, line: u32) bool {
+        for (self.changed[0..self.changed_count]) |change| {
+            if (change.line != line) continue;
+            if (shipped.introduced(change.path)) return true;
+        }
+        return false;
+    }
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -211,6 +292,34 @@ pub fn main(init: std.process.Init) !void {
     std.process.exit(1);
 }
 
+/// Collect the subjects the `Added` bullets of every released block name.
+/// Unreleased is not a release: what it adds is what the contradiction rule is
+/// checking. This walks the file before `check` does, because the Unreleased
+/// block closes before the releases below it are read, and those are the
+/// earlier releases a change is measured against.
+fn collectShipped(text: []const u8, shipped: *Shipped) void {
+    var unreleased = false;
+    var added = false;
+
+    var lines = mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const trimmed = mem.trimEnd(u8, line, " \r");
+        if (mem.startsWith(u8, trimmed, "## ")) {
+            unreleased = mem.eql(u8, trimmed, "## [Unreleased]");
+            added = false;
+            continue;
+        }
+        if (mem.startsWith(u8, trimmed, "### ")) {
+            added = mem.eql(u8, trimmed[4..], "Added");
+            continue;
+        }
+        if (unreleased or !added) continue;
+        const bullet = mem.trimStart(u8, trimmed, " ");
+        if (!mem.startsWith(u8, bullet, "- ")) continue;
+        shipped.record(bullet);
+    }
+}
+
 /// Count the structural failures in `text`, writing the messages into `log`.
 fn check(text: []const u8, log: []u8) Report {
     var failures: u32 = 0;
@@ -218,6 +327,8 @@ fn check(text: []const u8, log: []u8) Report {
     var seen: [sections.len]bool = @splat(false);
     var release: u32 = 1;
     var block: Block = .{};
+    var shipped: Shipped = .{};
+    collectShipped(text, &shipped);
 
     var lines = mem.splitScalar(u8, text, '\n');
     var previous: []const u8 = "";
@@ -230,7 +341,7 @@ fn check(text: []const u8, log: []u8) Report {
         // block: what it collected is due before the next heading's bullets
         // mean anything.
         if (mem.startsWith(u8, trimmed, "## ")) {
-            const closed = block.close(log[used..]);
+            const closed = block.close(log[used..], &shipped);
             failures += closed.failures;
             used += closed.used;
 
@@ -302,7 +413,7 @@ fn check(text: []const u8, log: []u8) Report {
 
     // A file that ends inside Unreleased owes the report its heading would
     // have given; one that ended the block earlier has already given it.
-    const ended = block.close(log[used..]);
+    const ended = block.close(log[used..], &shipped);
     failures += ended.failures;
     used += ended.used;
 
@@ -400,6 +511,13 @@ fn selfTest() void {
         .{ .name = "a section this file does not use", .text = unknown, .failures = 1 },
         .{ .name = "one section twice in a release", .text = duplicate, .failures = 1 },
         .{ .name = "a change to something this block adds", .text = contradiction, .failures = 1 },
+        // `shell` is new in this block, but the Changed bullet moves
+        // `mem.isShellNameByte`, which shipped in 0.8.0. A prefix match on the
+        // new module must not turn the rename into part of what it adds.
+        .{ .name = "a change to a subject an earlier release added", .text = shipped_rename, .failures = 0 },
+        // `dotenv` shipped in 0.8.0, so its member `dotenv.Entry` is shipped
+        // API even though this block is the first to name the member.
+        .{ .name = "a member of a subject an earlier release added", .text = shipped_member, .failures = 0 },
         // A file name is not a subject, so one file in both sections is not a
         // contradiction. Every file name here appears in both.
         .{ .name = "a file name in both sections", .text = file_name, .failures = 0 },
@@ -517,6 +635,50 @@ const contradiction =
     \\### Changed
     \\
     \\- `dotenv.Entry` gains a field.
+    \\
+;
+
+// `shell` is new in this block, but `mem.isShellNameByte` shipped in 0.8.0.
+// The Changed bullet moves the shipped function to `shell.isNameByte`, so a
+// prefix match on the new module would report the rename as part of what the
+// module adds. One shipped name makes the bullet a change.
+const shipped_rename =
+    \\## [Unreleased]
+    \\
+    \\### Added
+    \\
+    \\- `shell`: quote a byte string as one shell word.
+    \\
+    \\### Changed
+    \\
+    \\- `mem.isShellNameByte` moved to `shell.isNameByte`; `shell.quote`, `shell.word`, `shell.next`, `shell.expand`.
+    \\
+    \\## [0.8.0] - 2026-12-09
+    \\
+    \\### Added
+    \\
+    \\- `mem.findWord` and `mem.isShellNameByte`: a word walk and its class.
+    \\
+;
+
+// `dotenv` shipped in 0.8.0 and this block is the first to name its member, so
+// `dotenv.Entry` is shipped API: a change to it is a change, not a fold.
+const shipped_member =
+    \\## [Unreleased]
+    \\
+    \\### Added
+    \\
+    \\- `dotenv.Entry`: a quoted field.
+    \\
+    \\### Changed
+    \\
+    \\- `dotenv.Entry` gains a field.
+    \\
+    \\## [0.8.0] - 2026-12-09
+    \\
+    \\### Added
+    \\
+    \\- `dotenv`: a parser.
     \\
 ;
 
