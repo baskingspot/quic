@@ -24,7 +24,10 @@
 //! `dotenv.Entry` and `dotenv` are one subject and `expand(*Doc)` is
 //! `expand`. A file name is not an identifier: `build.zig` is where a build is
 //! configured, not a subject called `build`, so it names none, and two bullets
-//! about different things do not collide through a mention of the same file.
+//! about different things do not collide through a mention of the same file. A
+//! command-line flag and an ABI symbol name none either: `-fno-llvm` and
+//! `__udivti3` are not features a release adds, and a rule that read them as
+//! subjects asked a writer to take the backticks off correct prose.
 //!
 //! `just lint` runs `--self-test` first, over the fixtures below, and then the
 //! real file. A validator that is itself unvalidated is not a gate: the fixtures
@@ -314,10 +317,16 @@ fn append(log: []u8, comptime format: []const u8, args: anytype) usize {
 /// `dotenv.Entry` is `dotenv`, `expand(*Doc)` is `expand`, and
 /// `quic-io` is `quic-io`. A file name has no subject, because the file is
 /// not the feature: `build.zig` and `build.zig.zon` both come back empty. A
-/// root under three characters, or one on the stoplist, names a type or a
-/// language constant rather than a feature, and comes back empty too.
+/// command-line flag and an ABI symbol have none either: `-fno-llvm`,
+/// `-ffuzz` and `__udivti3` are how something is built, and what the linker
+/// resolves, not what a bullet adds or changes. A root under three characters,
+/// or one on the stoplist, names a type or a language constant rather than a
+/// feature, and comes back empty too.
 fn subject(identifier: []const u8) []const u8 {
     if (isFileName(identifier)) return "";
+    // A flag is not a feature, and neither is a symbol the linker uses.
+    if (mem.startsWith(u8, identifier, "-")) return "";
+    if (mem.startsWith(u8, identifier, "__")) return "";
 
     var end: usize = 0;
     while (end < identifier.len) : (end += 1) {
@@ -371,6 +380,10 @@ fn selfTest() void {
         // A file name is not a subject, so one file in both sections is not a
         // contradiction. Every file name here appears in both.
         .{ .name = "a file name in both sections", .text = file_name, .failures = 0 },
+        // Nor is a flag or an ABI symbol: each of these names one in both
+        // sections, and neither mention is a change to a feature.
+        .{ .name = "a flag in both sections", .text = flag, .failures = 0 },
+        .{ .name = "an ABI symbol in both sections", .text = abi_symbol, .failures = 0 },
         .{ .name = "different subjects across Added and Changed", .text = apart, .failures = 0 },
         .{ .name = "a released section is not checked", .text = released, .failures = 0 },
     };
@@ -493,6 +506,37 @@ const file_name =
     \\
     \\- `build.zig` takes a step for the file the runner writes.
     \\- `build.zig.zon` gains a field; so do `Cargo.toml` and `README.md`.
+    \\
+;
+
+// A command-line flag is not a feature. `-fno-llvm` in an Added bullet and
+// again in a Changed one is one build flag named twice, not two descriptions of
+// one unreleased feature, and the fix is not to take the backticks off it.
+const flag =
+    \\## [Unreleased]
+    \\
+    \\### Added
+    \\
+    \\- `bs build` passes `-fno-llvm` through to the link.
+    \\
+    \\### Changed
+    \\
+    \\- A `@call(.always_tail)` refused under `-fno-llvm` is `bad-call`.
+    \\
+;
+
+// Neither is an ABI symbol: `__udivti3` is what compiler_rt exports and the
+// linker resolves, so naming it in both sections says nothing about a release.
+const abi_symbol =
+    \\## [Unreleased]
+    \\
+    \\### Added
+    \\
+    \\- A release build links no runtime that pulls `__udivti3` in.
+    \\
+    \\### Changed
+    \\
+    \\- compiler_rt's `__udivti3` is listed under its C name.
     \\
 ;
 
