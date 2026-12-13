@@ -57,7 +57,14 @@ All notable changes to quic are recorded here. The format follows
 - `grease_quic_bit` (RFC 9287 §3) is encoded and decoded as transport
   parameter `0x2ab2`. It is sent empty, a non-empty value is
   `TRANSPORT_PARAMETER_ERROR`, and advertising it makes the machine accept
-  packets whose QUIC bit is clear.
+  packets whose QUIC bit is clear: `packet.parse`, `parseInvariant`,
+  `parseLong`, and `parseShort` do not check the fixed bit (0x40), because
+  whether a peer may clear it is connection state, and `Conn` refuses a clear
+  one with `Conn.Error.FixedBitZero` on all three receive paths that can carry
+  it — `Conn.feed` through `locate`, `Opening.fromDatagram` for a server's
+  first Initial, which takes the advertisement as an argument, and
+  `Conn.onRetry`, which answers `Outcome.ignored`. A connection that did not
+  advertise discards every one of them.
 - `Config.grease_outbound` clears the QUIC bit (0x40) on this endpoint's own
   packets once the peer's parameters arrive and say it advertised
   `grease_quic_bit` (RFC 9287 §3.1). `quic-io` draws the deciding coin per
@@ -76,9 +83,50 @@ All notable changes to quic are recorded here. The format follows
 - `SizingLimits.connections` runs that many connections on one endpoint. Loss
   recovery, TLS drivers, handshake flights, crypto, connection IDs, parameters,
   records, and stream tables are per connection. `listen` starts the socket
-  loop immediately, and `accept` returns established connections oldest first.
-  Closed cores are reusable, and old handles cannot act on a later connection.
-  Values above `Socket.max_connections` return `error.TooManyConnections`.
+  loop immediately, and `accept` returns established connections oldest first,
+  taking one only from a first datagram whose packet opens under the Initial
+  keys: one that does not (a bad tag, a Length past the datagram) is dropped
+  with the endpoint still listening and no peer set, so the next datagram,
+  from anyone, is a first attempt. That is not address validation — the
+  Initial keys are derived from a public connection ID, so a forger who
+  computes them still takes the connection until Retry lands. Closed cores are
+  reusable, and old handles cannot act on a later connection. Values above
+  `Socket.max_connections` return `error.TooManyConnections`.
+- `quic-io` streams are pooled, and the endpoint's `listen(allocator, config)`
+  and `connect(allocator, config)` take a `mem.Allocator`, with
+  `error.OutOfMemory` as their one failure. The stream table (736 bytes per
+  `streams`) is allocated in `listen` or `connect`, and each stream's buffers
+  are a `Sizing.StreamSlot` (8,192 bytes by default) from a
+  `std.heap.MemoryPool`, taken while the stream lives and returned to the pool,
+  not the allocator, when it is freed. `SizingLimits.preheat` (default 0) fills
+  the pool up front, and `SizingLimits.peer_initial` (default 1) is the
+  `initial_max_streams_bidi` advertised when the parameters name no stream
+  count, where `streams` used to be the answer. Each `acceptStream` grants the
+  peer one more stream once a slot backs it, and grants nothing if the pool
+  cannot grow, so nothing a peer sends makes an endpoint allocate;
+  `Connection.openStream` can return `error.OutOfMemory`, and the connection
+  goes on.
+- `quic-io`'s handshake and CRYPTO buffers: the TLS flights (`quic-tls`'s
+  `Flight`: what the driver composes, the peer's Initial and Handshake
+  reassembly, the ServerHello) and a server's certificate chain are allocated
+  from that allocator and freed at `deinit`, the chain taking exactly the DER
+  bytes it decodes to, and one longer than `SizingLimits.tls.chain` is still
+  `error.NoSpace` from `listen`. `SizingLimits.crypto` sizes the Initial and
+  Handshake CRYPTO buffers only: the application level receives into
+  `SizingLimits.tls.post_handshake` bytes, so a post-handshake message longer
+  than that ends the connection with `error.NoSpace` (as it already did in the
+  driver), and it sends nothing, so a CRYPTO message queued there (tls's answer
+  to a KeyUpdate, which QUIC forbids) is `error.NoSpace` before any of it is
+  framed. `Sizing(.{})` is 44,192 bytes: 104,648 while every stream's buffers
+  were inline, 68,936 once the stream table and those buffers came from a
+  `MemoryPool`, 61,256 once the application-level CRYPTO buffers followed what
+  their level carries, and 44,192 once the TLS flights and the certificate
+  chain moved onto the allocator. `Sizing.fixed_buffer_bytes` is gone: a
+  `FixedBufferAllocator` over memory aligned to `allocation_alignment` takes
+  exactly `listenBytes(chain)` or `connect_bytes`, or `allocation_bytes` when
+  the certificate is only known at run time, and one byte less is
+  `error.OutOfMemory`. A `FixedBufferAllocator` with enough `preheat` is a
+  heap-free endpoint through the same API; the hq examples run that way.
 - `quic_io.Stream.reset(code)` and `Stream.stopSending(code)` put an
   application error code on RESET_STREAM (§19.4) and STOP_SENDING (§19.5), so
   a protocol above QUIC can send its own code, such as HTTP/3's
@@ -101,9 +149,14 @@ All notable changes to quic are recorded here. The format follows
   `quic.StorageLimits` (streams, stream_ring, sent_packets, crypto, datagram),
   with no allocator. `config(.{ .role, .connection_id, .tls, .parameters })`
   returns a complete `Conn.Config`, transport parameters encoded with the
-  windows the limits decide; `opening(datagram)` reads a server's identity
-  into it and `recoveryDriver()` times its loss state. It must not move once
-  `config` is called.
+  windows the limits decide and the machine's `grease_quic_bit` flag set from
+  the same `TransportParameters` it encodes; `opening(datagram)` reads a
+  server's identity into it, taking the `grease_quic_bit` advertisement as an
+  argument, and `recoveryDriver()` times its loss state.
+  `Conn.ownParametersAgree` asserts the flag and the encoding agree, so a
+  caller that advertises without accepting panics at `installSpaces` instead
+  of closing a peer that greased correctly. It must not move once `config` is
+  called.
 - `Conn.allowStreams(direction, count)`: the caller grants the peer more
   streams (§4.6) beyond the credit `Conn.closeStream` gives back. The raise is
   owed as MAX_STREAMS and owed again if the packet carrying it is lost (§13.3).
@@ -116,16 +169,22 @@ All notable changes to quic are recorded here. The format follows
   bytes, and it spends no new connection credit), and a lost HANDSHAKE_DONE,
   MAX_DATA, MAX_STREAM_DATA, or MAX_STREAMS is owed again with its current
   value until a copy is acknowledged. ACK, PING, and PADDING are never resent,
-  and a space whose keys are gone resends nothing. What a caller does: give
-  `Conn.Loss` a `sent_streams` table of `Conn.SentStreams` (112 bytes each,
-  one per `sent_app` slot), and hand the packets a loss timer declares
-  (`RecoveryDriver.poll`) to `Conn.onPacketsLost`; losses an acknowledgment
+  and a space whose keys are gone resends nothing. What a caller does:
+  `Conn.Loss` requires a `sent_streams` table of `Conn.SentStreams` (112 bytes
+  each, one per `sent_app` slot), and the packets a loss timer declares
+  (`RecoveryDriver.poll`) go to `Conn.onPacketsLost`; losses an acknowledgment
   declares are handled inside `feed`. A full `sent_streams` is `error.NoSpace`
   from `writeStreams` before anything is sealed. `quic-io` does both, so its
-  connections now survive a lost packet of stream data or flow control.
+  connections survive a lost packet of stream data or flow control, and it
+  fires its loss timers before it parks, flushing what they made owed: a lost
+  tail of stream data, a HANDSHAKE_DONE, or a MAX_* frame goes out when the
+  timer fires, not at the sender's next wake or after an unrelated datagram or
+  the idle timeout.
 - `Conn.writeFlowControl` seals every frame `Conn.flowControlOwed` reports in
   one 1-RTT packet and records which packet carried the newest of each, which
-  is what lets a loss of it be repaired.
+  is what lets a loss of it be repaired. It does the recording itself:
+  `Conn.onFlowControlSent` is gone, because only the machine knows the packet
+  number a raise went out under.
 - `Conn.Opening.authenticate`: opens a first Initial's packet under the keys its
   Destination Connection ID seeds, in a copy, before any `Conn` is built, so a
   server can tell a packet that opens from a header that merely parses.
@@ -153,22 +212,71 @@ All notable changes to quic are recorded here. The format follows
   handshake on loopback UDP. `just interop-hq` builds both (`zig build hq-bin`), runs them against the self-signed certificate in `tests/fixtures`,
   and fails unless the client prints the body. Both bound every wait and print
   `TIMEOUT` and exit 1 when the handshake stalls.
-- The `quic-io` module: the socket half of a connection, over `std.Io`. It
-  binds or takes a UDP socket, waits for one datagram at a time with a caller's
-  timeout, feeds it to `Conn`, and flushes whatever the machine owes (handshake
-  bytes, then acknowledgments). It learns the peer's address from the first
-  datagram it accepts and keeps it. The machine stays sans-I/O and
-  allocator-free; this module owns no policy and no timer.
+- The `quic-io` module: the socket half of a connection, over `std.Io`, in the
+  shape `std.Io.net` has (docs/slop/api-sketch.md). A caller declares one
+  `quic_io.Endpoint(quic_io.Sizing(.{ ... }))` per connection, in place (static
+  or file scope: it holds every buffer and must not move); a server calls
+  `listen(.{ .io, .socket, .certificate, .key, .alpn, .parameters })` and then
+  `accept(io)`, a client calls `connect(.{ .io, .socket, .peer, .alpn, .trust,
+  .parameters })`, and both return a `Connection` once the handshake is done.
+  The old shell is gone: `Connection.init`, `Connection.Config`,
+  `Connection.Accepting`, `accept(accepting, now, timeout)`, `receive`,
+  `flush`, and `established`. It binds or takes a UDP socket, waits for one
+  datagram at a time with a caller's timeout, opens every packet the datagram
+  carries and not only the first (a client's first flight coalesces Initial and
+  Handshake, RFC 9000 §12.2), feeds each one to `Conn`, and flushes whatever
+  the machine owes (handshake bytes, then acknowledgments). It learns the
+  peer's address from the first datagram it accepts and keeps it, dropping
+  datagrams from anywhere else: following a new address is migration, and
+  migration requires the path validation of RFC 9000 §9.3, which this layer
+  does not do. `parameters` is a `TransportParameters` value, not bytes: the
+  windows, the stream counts (all bidirectional when you set neither),
+  `max_udp_payload_size`, and the connection IDs are filled in from the sizing
+  and the handshake, and `max_idle_timeout` is what bounds a stalled handshake
+  — without it, `accept` and `connect` wait until canceled. It builds the TLS
+  handshake itself, so a caller no longer sizes or builds a driver: `listen`
+  takes `.certificate` and `.key` (PEM bytes, decoded into the endpoint, so
+  they need not outlive the call) and `.alpn`, and returns
+  `error.InvalidCertificate`, `error.InvalidKey`, or `error.NoSpace`;
+  `connect` takes `.server_name`, `.alpn`, and `.trust`, which is required —
+  `.insecure` accepts a chain with no trust anchor (self-signed demos and
+  tests) and `.{ .verify = policy }` checks it. The `.driver` field is gone
+  from both, and with it every program-side buffer: the hq examples lose their
+  42-line `Tls` wrapper and their `baskingspot/tls` import. The one knob is
+  `SizingLimits.tls`, four numbers (`chain`, `alpn`, `parameters`,
+  `post_handshake`) with defaults. `quic-io` imports `quic-tls`, so it needs
+  the TLS build and is absent under `-Dno-tls`; `quic` stays free of crypto,
+  and a program that wants its own `quic.handshake.Driver` (a stub, say) builds
+  a `quic.Conn` directly. Its `Core.Storage` holds only the RESET_STREAM and
+  STOP_SENDING records `quic-io` composes itself. The machine stays sans-I/O
+  and allocator-free.
 - `quic-io` has a loopback test with two real sockets: one seals an Initial,
   the other receives it and sends back the acknowledgment it owes.
 - The `quic-tls` module: a real TLS 1.3 driver for `Conn.tls`, over
-  `baskingspot/tls`'s step core. It is built by default and `-Dno-tls` leaves it out. It carries transport parameters both ways
-  (RFC 9001 §8.2), reports handshake and application secrets per level, ALPN,
-  and a server's confirmation, and maps a peer's TLS alert to its CRYPTO_ERROR
-  code (§20.1 of RFC 9000). `tests/tls_loopback.zig` runs a full handshake
-  between two `Conn`s with real certificates and exchanges a stream each way.
-  HelloRetryRequest, 0-RTT, post-handshake key updates and tickets, and client
-  authentication are refused with named errors, not emulated.
+  `baskingspot/tls`'s step core. It is built by default and `-Dno-tls` leaves
+  it out. It carries transport parameters both ways (RFC 9001 §8.2), reports
+  handshake and application secrets per level, ALPN, and a server's
+  confirmation, and maps a peer's TLS alert to its CRYPTO_ERROR code (§20.1 of
+  RFC 9000). `tests/tls_loopback.zig` runs a full handshake between two `Conn`s
+  with real certificates and exchanges a stream each way. HelloRetryRequest,
+  0-RTT, post-handshake key updates and tickets, and client authentication are
+  refused with named errors, not emulated. A driver's storage is
+  `Storage(limits)`: it owns the engine and every buffer the engine needs,
+  derived from four numbers (`chain`, `alpn`, `parameters`,
+  `post_handshake`), with no allocator. A caller writes `var storage:
+  driver.Storage(.{}) = undefined; storage.init();`, then
+  `storage.credentials(certificate_pem, key_pem)` for a server, then
+  `storage.start(config, random)` for the `quic.handshake.Driver`, and
+  `storage.deinit()` after; a limit exceeded is `error.NoSpace`, where the
+  engine formerly reported `HandshakeFailed` for a ClientHello that did not fit
+  its buffer. `Fixed(limits)` is the part the limits fix before any certificate
+  exists, and `Fixed.start` takes the handshake's buffers as a `Flight` of
+  `Flight.lengths(limits, role, chain)`; the engine is `storage.fixed.engine`,
+  and the slice-by-slice struct a `Tls` engine sits over is now `Buffers`
+  (`Tls.init(buffers, config, random)`, unchanged). `quic-tls` also exports
+  `Credentials` and `Trust`. `Storage(.{})` is 23,760 bytes, 22,720 before a
+  flight was sized for the transport parameters extension the
+  EncryptedExtensions carries too (RFC 9001 §8.2).
 - `Conn.clientConfig` builds a client's configuration from the name it invents
   for the server, its own connection ID, and its loss state, mirroring
   `Opening.serverConfig`. The two numbers the Initial keys depend on cannot
@@ -181,22 +289,46 @@ All notable changes to quic are recorded here. The format follows
   in one call, lowest first, as `Conn.flowControlOwed` does for the window
   frames. `ackOwed` and `writeAck` still take a space; the summary removes the
   loop where a caller either knew the three-space enum or forgot one.
+  `Conn.writeAck` sizes both of its buffers from `Conn.range_capacity` rather
+  than one received range, so eight fragments fit without overflowing the
+  varint scratch into a panic.
 - `Conn.installSpaces` installs the packet number spaces the TLS driver has
   reported secrets for, hands over the transport parameters once, and discards
-  the Handshake keys on confirmation. It is separate from `writeHandshake`, which
-  now calls it and then drains a message: a server with nothing to send installs
-  its 1-RTT keys with `installSpaces` instead of calling a write function and
-  getting null.
+  the Handshake keys on confirmation. It is separate from `writeHandshake`,
+  which calls it and then drains a message: a server with nothing to send
+  installs its 1-RTT keys with `installSpaces` instead of calling a write
+  function and getting null. It asks the driver for its cipher suite only where
+  a traffic secret exists to protect with the answer: a client's driver cannot
+  know the negotiated suite before ServerHello, so a placeholder answer cannot
+  refuse the connection over a suite nobody chose, and the refusal happens at
+  the moment a secret arrives.
 - `Conn.joinStream` takes up the sending half of a stream the peer opened. It is
   a different act from `Conn.openStream`, which now opens only the stream IDs
   this endpoint initiates and refuses the peer's with `error.WrongDirection`;
   joining answers on the peer's stream and a one-way one is refused the same
   way. A caller that sent on a peer's stream by calling `openStream(id, limit)`
   calls `joinStream(id)`.
-- `Conn.Config.send_streams` carries the peer's three initial per-stream limits
-  from its transport parameters (`initial_max_stream_data_bidi_remote`,
-  `bidi_local`, and `uni`), so opening or joining a stream takes its limit from
-  the machine instead of a number handed in again at each call.
+- `Conn` parses and adopts the peer's transport parameters from the handshake
+  itself, so `Config.send_limit`, `Config.send_streams`,
+  `Config.peer_max_streams`, and `Config.max_ack_delay` are gone: the driver's
+  parameters set those limits. Read what was adopted from `Conn.peer` (a
+  `Conn.PeerParameters`, null until the handshake delivers it), which carries
+  the peer's three initial per-stream limits
+  (`initial_max_stream_data_bidi_remote`, `bidi_local`, and `uni`), the
+  connection-wide allowance, the stream counts, and `max_ack_delay`, so opening
+  or joining a stream takes its limit from the machine instead of a number
+  handed in again at each call. A machine with no driver sets `Config.peer`
+  instead, and passing both with a driver is an assertion. `installSpaces` and
+  `writeHandshake` return `error.TransportParameter` when the parameters are
+  missing at the 1-RTT secrets, will not decode, or contradict the connection
+  IDs of §7.3, and the caller closes with TRANSPORT_PARAMETER_ERROR (0x08). A
+  driver must carry this endpoint's own parameters with
+  `initial_source_connection_id` set (a server also sets
+  `original_destination_connection_id`), and the encoded `initial_max_data`
+  and `initial_max_streams_*` must equal `receive_limit` and `max_streams_*`,
+  which `installSpaces` asserts. An ACK's delay is scaled by the peer's
+  `ack_delay_exponent`; `Config.ack_delay_exponent` is only the one this
+  endpoint advertises.
 - `Conn.writeStreams` reports `Packet.remaining`: the payload room the packet was
   given and did not use, when the offer list ran out before the room did. The
   congestion window is the caller's, so the machine cannot say how much of it is
@@ -229,12 +361,27 @@ All notable changes to quic are recorded here. The format follows
   `docs/slop/connection-machine.md`.
 - `Conn.writeStreams` packs several streams into one packet from the caller's
   ordered offer list, up to the caller's payload budget, the peer's
-  connection-wide allowance, and the output buffer, and describes what it wrote so
-  a lost packet can be answered from the caller's own record of it.
+  connection-wide allowance, and the output buffer, and describes what it wrote
+  so a lost packet can be answered from the caller's own record of it. It
+  replaces `Conn.writeStream`, which is removed, not deprecated: a caller that
+  wrote `writeStream(id, max_len, frames, out, now)` writes
+  `writeStreams(.{ .offers = &.{ .{ .stream_id = id, .length = max_len } },
+  ... })` and gets the packet's number, length, and carried frames back instead
+  of a bare byte count. `Conn.Packing.written` holds one record per STREAM
+  frame rather than one per offer: a packet carries at most
+  `Conn.stream_frames_per_packet` (four), and an offer with lost ranges takes
+  one frame per range, so a shorter list stops the packet early and `consumed`
+  says where to resume.
 
 - `varint` decodes and writes the RFC 9000 §16 variable-length integer, in all
   four widths. `decodeMinimal` rejects a width wider than the value needs, which
-  is what the frame type requires.
+  is what the frame type requires, and owns `error.NonMinimal` with its own
+  `DecodeError`; `decode` returns `varint.Error`, which is `error{Truncated}`
+  alone, so the three callers that carried an `unreachable` arm for it no longer
+  need one. `varint.size` takes a `u62` instead of a `u64`, so the value it
+  measures must have an encoding: a caller passing a `u64` adds `@intCast`
+  after its own range check, and `varint.write` stays the one place that
+  refuses `error.Overflow`.
 - `Cursor` and `Writer` read and write caller-owned bytes at a `u32`
   position.
 - `packet` reads and writes every RFC 9000 §17 header: Initial, 0-RTT,
@@ -249,22 +396,35 @@ All notable changes to quic are recorded here. The format follows
 - `error_code` has the RFC 9000 §20.1 transport codes, the CRYPTO_ERROR block,
   and `error_code.forFrameError`, which names the code that closes a connection
   over a frame that will not decode.
-- `InitialSpace` is no longer exported from the package. It is an Initial-level
-  prototype, and the per-space type that replaces it will own the state
-  `Recovery` already has.
+- `InitialSpace` is deleted: it was the Initial-level prototype the machine
+  replaced, unexported since then and unused, and not a connection of its own —
+  no handshake, no retransmission, no loss recovery, no Retry. Its work is
+  `Conn`'s: deriving both Initial keys from the connection ID, sealing and
+  opening Initial packets, tracking the packet number in each direction, and
+  turning what it received into an ACK frame. It carried the second
+  `largest_acked` this package spent a note arguing against; its range-table
+  tests moved to `Conn.Space.record`, its receive path fuzzing became a target
+  over `Conn.Datagram`, and `AGENTS.md` records where the job lives now.
 - `Conn.flowControlOwed` reports the MAX_DATA and MAX_STREAM_DATA frames the
-  application's reads have made due, and `Conn.onFlowControlSent` records the
-  raises after the caller puts them on the wire. A frame that never left does
-  not widen a window.
-- `Conn` begins the connection machine: it derives the Initial keys, seals and
+  application's reads have made due, and `Conn.writeFlowControl` seals them and
+  records the raises. A frame that never left does not widen a window.
+- `Conn` is the connection machine: it derives the Initial keys, seals and
   opens Initial packets, tracks packet numbers both ways, records the ranges it
-  received, and builds the ACK frame it owes. It has no handshake, streams,
-  congestion, coalescing, or timers yet, and the A.2 client Initial is its
-  golden test.
+  received, and builds the ACK frame it owes, and the A.2 client Initial is its
+  golden test. It records a packet's number and range only after its frames
+  parse, so a packet with a frame that will not parse is never acknowledged. An
+  ACK-only packet is not ack-eliciting and is not recorded, so `acksOwed`
+  answers false for it and `quic-io` does not acknowledge it back: two
+  endpoints that acknowledged each other's acknowledgments would refresh the
+  peer's idle timer forever, and `error.IdleTimeout` could never fire while the
+  application made no progress (RFC 9000 §13.2.1).
+  `Conn.Opened.ack_eliciting` says which a packet was, true unless every frame
+  in it was ACK, PADDING, or CONNECTION_CLOSE.
 - `just interop` builds `tools/interop.zig` and runs it against `quiche-client`:
   a Retry it must echo back, and a version list it must not negotiate. It skips
   with the build command when quiche-client is absent, which is the only path
-  that has run here.
+  that has run here. Its step installs the binary it builds, as the other
+  developer tool's step does, so `./zig-out/bin/interop` exists.
 - `StreamTable` is a fixed-capacity id-to-slot table over caller storage: it
   keeps slots sorted by stream ID for a binary lookup, refuses a stream past
   capacity with `error.TableFull`, and never evicts or owns a stream's buffers.
@@ -287,11 +447,25 @@ All notable changes to quic are recorded here. The format follows
   out segments bounded by the peer's limit, emits the zero-length FIN at the
   final size, tracks out-of-order acknowledgments to a contiguous offset, and
   answers a STOP_SENDING with a reset when §3.5 requires one.
+  `SendStream.write` returns `Error!void`: it appends every byte it is given or
+  refuses the whole write with `error.NoSpace`, so a short write cannot exist
+  and a caller has no count to check; a caller that ignored the count it used
+  to return was writing an empty stream and closing it. `SendStream.onAck` with
+  a length of zero — the acknowledgment of a FIN sent on its own (RFC 9000
+  §19.8) — moves Data Sent to Data Recvd once everything before it is
+  acknowledged, so a stream finished after its data went out reaches a terminal
+  state and `Conn.closeStream` frees it. `SendStream.end` is
+  `SendStream.finish`, and it can no longer publish a truncated stream because
+  nothing can be truncated.
 - `ReceiveStream` reassembles out-of-order data into a contiguous stream in a
   ring the caller owns, enforces the §4.1 stream limit as FLOW_CONTROL_ERROR,
   pins the §4.5 final size, and reports the MAX_STREAM_DATA it owes.
 - `FlowControl` is the connection-level §4.1 counter for both directions, and
   `stream_id` is the §2.1 arithmetic for the four stream kinds.
+  `FlowControl.nextLimit` raises the limit by the window the receiver keeps
+  open, not by a fixed 16 KiB: `FlowControl` remembers its window, and a raise
+  is due once half of it is consumed, so a caller that read a few bytes owes no
+  frame for every read call.
 - `Congestion` is the NewReno part of RFC 9002 §7 that is about correctness:
   bytes in flight, the §7.2 initial and minimum window, slow start, congestion
   avoidance with a carried residue, and one window reduction per recovery
@@ -304,15 +478,15 @@ All notable changes to quic are recorded here. The format follows
   estimation with the A.7 update order, the packet and time thresholds, and the
   probe timeout with backoff and the client's two-probe rule. No congestion
   control (§7), no timers of its own, no I/O. `SentPacket` carries
-  `sent_bytes`, and the events carry the records plus byte totals, which is what
-  a controller reads.
+  `sent_bytes`, and the events carry the records plus byte totals, which is
+  what a controller reads. `Recovery.Events` takes the caller's storage:
+  `Recovery.Events.init(acked, lost)` replaces the fixed 64-record arrays, so a
+  space is not limited to 64 packets in flight, and a report smaller than the
+  sent table is `error.NoSpace` from `onAckReceived` or `onTimeout`, refused
+  before anything moves. There is no `Recovery.sent_packets_max`.
 - `Recovery` now decides persistent congestion (RFC 9002 §7.6.2) and reports it
   with the loss event, using the §7.6.1 duration that always includes
   `max_ack_delay`.
-- `InitialSpace` is the Initial-level driver: it derives both Initial keys from
-  the connection ID, seals and opens Initial packets, tracks the packet number
-  in each direction, and turns what it received into an ACK frame. It is not a
-  connection: no handshake, no retransmission, no loss recovery, no Retry.
 - `protection.deriveKeys` takes the traffic secret as a slice and refuses one
   whose length does not match the suite, instead of assuming 32 bytes.
 - `protection` seals and opens RFC 9001 §5 packets: Initial keys from the
@@ -330,7 +504,7 @@ All notable changes to quic are recorded here. The format follows
   connection-wide receive window counts the highest offset reached (§4.1). A
   table with no free slot is `error.StreamLimit`, which the caller closes the
   connection with (STREAM_LIMIT_ERROR, §4.6), not a dropped packet. `Conn.stream`
-  hands the caller the stream halves, `Conn.writeStream` seals the next
+  hands the caller the stream halves, `Conn.writeStreams` seals the next
   `SendStream` segment into a packet clamped by the peer's connection allowance,
   and `Conn.onMaxData` raises that allowance. `Conn.Config` gained `stream_slots`,
   `streams`, `receive_limit`, and `send_limit`; `Conn.Stream` is the caller's
@@ -341,15 +515,23 @@ All notable changes to quic are recorded here. The format follows
   or a runtime table overflow.
 - `Conn` parses the frames of every packet it opens. CRYPTO frames are
   reassembled per level and handed to the TLS driver in order; PADDING is
-  consumed; every other frame comes back to the caller as `Conn.Opened.frames`,
-  borrowed from the payload and in wire order, because the machine has no home
-  for it yet. A frame that will not parse is a connection error (§12.4) and not
-  a dropped packet: only a packet that will not unprotect is dropped.
+  consumed; every frame the machine has no home for comes back to the caller as
+  `Conn.Opened.frames`, borrowed from the payload and in wire order.
+  `Conn.Opened` is `space`, the parsed `frames`, and `payload`, and `Conn.feed`
+  and `Conn.Datagram.next` take the caller's array for the frames the machine
+  did not act on; `Conn.Config.crypto` is the CRYPTO reassembly storage per
+  level. A STREAM frame is not handed back, because the machine has a home for
+  it, and a STREAM frame in an Initial or Handshake packet is
+  `error.WrongFrameSpace` (§12.4). A frame that will not parse is a connection
+  error (§12.4) and not a dropped packet: only a packet that will not unprotect
+  is dropped.
 - `CryptoStream` reassembles one encryption level's CRYPTO stream (RFC 9000
   §19.6) over a ring the caller owns: bytes that arrive past a gap wait there,
   and every run that becomes contiguous comes back as one or two borrowed
   slices. A frame that would put the end of the stream further past what the
-  ring holds is `error.NoSpace`, never a silent truncation.
+  ring holds is `error.NoSpace`, never a silent truncation, and the run is
+  booked before the bytes are copied, so `error.TooManyGaps` leaves the ring as
+  it found it.
 - `handshake.Suite` names the five TLS 1.3 cipher suites, and
   `handshake.VTable.suite` is a required call: the machine derives keys for the
   suite the driver reports or refuses with `error.UnsupportedCipherSuite`. It
@@ -374,24 +556,52 @@ All notable changes to quic are recorded here. The format follows
   9000 §17.2.2.1): the key material is zeroed, the space becomes absent, and a
   packet that arrives for it afterwards is `error.NoKeys` for the datagram walk
   to drop. `Conn.Space.discard` is the same at the space level, for a caller
-  that holds a copy.
+  that holds a copy. A discarded space takes its loss state with it: the
+  space's `Recovery.Space` lives in the caller's `Loss.spaces`, and
+  `Conn.discard` empties it before the keys (RFC 9002 §6.4), so a timer a
+  caller's `RecoveryDriver` already holds for that space has nothing to fire.
+  `Recovery.Space.discard` marks the space discarded, which is what stops
+  §6.2.2.1's anti-deadlock probe from re-arming itself forever.
 - `Conn` carries the connection IDs, not each space: `Conn.Space` holds keys,
   counters, and received ranges only. A discarded space no longer takes the
   connection's identity with it, so a space can be created after another one is
-  gone.
-- `Conn` drives loss recovery. `Conn.Config` takes `loss`, a `Conn.Loss` of the
-  caller's `Recovery`, its three sent-packet tables, and `max_ack_delay`,
-  `ack_delay_exponent`, and `peer_address_validated`. Each `Conn.Space` holds a
-  `Recovery.Space` over the table for its packet number space, an incoming ACK
-  is acted on instead of handed back (`onAckReceived`, so the RTT sample, the
-  cleared packets, and the loss set land in the caller's `Recovery.Events`), and
+  gone. `Conn` holds the three packet number spaces of RFC 9000 §12.3 and picks
+  one from the packet's form and type: `Conn.feed`, `Conn.writeFrames`,
+  `Conn.writeAck`, and `Conn.ackOwed` take the space they act on, and a space
+  without traffic keys is `error.NoKeys`. `Conn.initial` is `?Conn.Space`,
+  because RFC 9000 §17.2.2.1 discards the Initial keys at the two moments it
+  names — a client's first Handshake packet sent, a server's first one
+  processed — so a late Initial packet after that is dropped by the datagram
+  walk, and all three spaces follow the same rule: absent means no keys.
+  `Conn.writeAck` with nothing received is `error.NothingToAcknowledge`, and
+  `Conn.feed`'s error set has no `NotInitial`.
+- `Conn` drives loss recovery. `Conn.Config` takes `loss`, a `Conn.Loss` of
+  the caller's `Recovery`, its three sent-packet tables, and `max_ack_delay`,
+  `ack_delay_exponent`, and `peer_address_validated`. `Conn.Loss` carries
+  `spaces`, the caller's storage for the three `Recovery.Space` values, and
+  each `Conn.Space.recovery` is a pointer into it, so loss state lives outside
+  the connection and a `RecoveryDriver` built over the caller's storage keeps
+  working when a `Conn` moves; `conn.app.?.recovery` is the same syntax through
+  the pointer. Each `Conn.Space` holds a `Recovery.Space` over the table for its
+  packet number space, an incoming ACK is acted on instead of handed back
+  (`onAckReceived`, so the RTT sample, the cleared packets, and the loss set
+  land in the caller's `Recovery.Events`, where `ackedPackets()` and
+  `lostPackets()` report them after `feed`), and an acknowledgment of a packet
+  number this endpoint never sent is `error.InvalidAckRange` (§19.3.1 of RFC
+  9000). `Conn.recoveryOptions` is public, because the driver takes the options
+  on every call and the connection is where the peer's `max_ack_delay`, the
+  validated flag, and the driver's confirmation are;
   `Conn.onPeerAddressValidated` is the caller's half of the §6.2.1 rule.
-- `Conn.Write` says what the caller knows about a packet the machine is sealing:
-  its send time, whether it is ack-eliciting (§13.2.1), and whether it is in
-  flight (§7.1 of RFC 9002). `Conn.writeFrames` records every such packet in the
-  sent table, which is what an acknowledgment and the loss timer act on. An
-  ACK-only packet (`Conn.Write.acknowledgment`) is neither, so it takes no room
-  in the table.
+- `Conn.Write` says what the caller knows about a packet the machine is
+  sealing: its send time, whether it is ack-eliciting (§13.2.1), and whether it
+  is in flight (§7.1 of RFC 9002). `Conn.writeFrames` records every such packet
+  in the sent table, which is what an acknowledgment and the loss timer act on.
+  An ACK-only packet (`Conn.Write.acknowledgment`) is neither, so it takes no
+  room in the table. The machine holds no clock: `Conn.feed`,
+  `Conn.Datagram.next`, `Conn.writeFrames`, `Conn.writeAck`,
+  `Conn.writeStreams`, and `Conn.writeHandshake` take `now` (§5.1 of RFC 9002),
+  and `feed` and `Datagram.next` also take the caller's `Recovery.Events`,
+  which describes the one call.
 - `Conn.close` seals a CONNECTION_CLOSE (§19.19) in the highest-numbered space
   that has keys, a transport code (§20.1) or the application's own, with the
   optional diagnostic reason, and puts the connection in the closing state.
@@ -429,7 +639,7 @@ All notable changes to quic are recorded here. The format follows
 - `Conn.closeStream` frees a stream's slot once both halves are finished and
   returns the credit the peer spent on it, which `Conn.flowControlOwed` now
   offers as a MAX_STREAMS frame (RFC 9000 §4.6, §19.11) and
-  `Conn.onFlowControlSent` records. A stream this endpoint opened frees its slot
+  `Conn.writeFlowControl` records. A stream this endpoint opened frees its slot
   and grants nothing, because no credit was spent on it. A stream that is not
   finished is `error.StreamState` rather than a freed slot, so a peer's next
   frame cannot reopen it over the same buffers. `Conn.Config` gained
@@ -466,20 +676,6 @@ All notable changes to quic are recorded here. The format follows
   1.3 flight may carry a 4,627-byte ML-DSA CertificateVerify: with the default
   limits and the fixture's 411-byte chain, `Sizing(.{}).listenBytes(411)` goes
   from 26,032 to 34,312 and `allocation_bytes` from 33,408 to 41,680.
-- The fixed bit (0x40) is no longer checked by `packet.parse`,
-  `parseInvariant`, `parseLong`, or `parseShort`. Whether a peer may clear it
-  depends on whether this endpoint advertised `grease_quic_bit` (RFC 9287 §3),
-  which is connection state, so the refusal moved to the machine and is now
-  `Conn.Error.FixedBitZero`. It is enforced on all three receive paths that can
-  carry a cleared bit: `Conn.feed` through `locate`, `Opening.fromDatagram` for
-  a server's first Initial, which now takes the advertisement as an argument,
-  and `Conn.onRetry`, which answers `Outcome.ignored`. A connection that did not
-  advertise still discards every one of them.
-- `Storage.opening` takes the `grease_quic_bit` advertisement, and
-  `Storage.config` sets the machine's flag from the same `TransportParameters`
-  it encodes. `Conn.ownParametersAgree` now asserts the two agree, so a caller
-  that advertises without accepting panics at `installSpaces` instead of closing
-  a peer that greased correctly.
 - `-Dcrypto` is forwarded to `baskingspot/tls` only when set. Unset follows
   tls's own default, so quic and a consumer that also depends on tls resolve
   one shared tls package. Setting `auto`, `native`, `openssl`, `aws-lc`, or
@@ -489,83 +685,6 @@ All notable changes to quic are recorded here. The format follows
   The tls pin is the v0.6.1 release,
   `https://baskingspot.dev/tls/v0.6.1.tar.gz`, so an unset build is native. A
   consumer that also depends on tls must pin the same version.
-- `quic-io`'s TLS handshake buffers come from the allocator `listen` and
-  `connect` take, and `Sizing(.{})` drops from 61,256 to 44,192 bytes. The
-  flights (`quic-tls`'s `Flight`: what the driver composes, the peer's Initial
-  and Handshake reassembly, the ServerHello) and a server's certificate chain
-  are allocated there and freed at `deinit`; the chain takes exactly the DER
-  bytes it decodes to, and one longer than `SizingLimits.tls.chain` is still
-  `error.NoSpace` from `listen`. `Sizing.fixed_buffer_bytes` is gone: a
-  `FixedBufferAllocator` over memory aligned to `allocation_alignment` takes
-  exactly `listenBytes(chain)` or `connect_bytes`, or `allocation_bytes` when
-  the certificate is only known at run time, and one byte less is
-  `error.OutOfMemory`.
-- `quic-tls`: `Fixed(limits)` is the part of a driver's storage the limits fix
-  before any certificate exists, and `Fixed.start` takes the handshake's
-  buffers as a `Flight` of `Flight.lengths(limits, role, chain)`.
-  `Storage(limits)` still holds everything inline, with no allocator, and its
-  engine is now `storage.fixed.engine`. `Tls.init` still takes `Buffers`.
-- `quic-tls` sizes a flight with the transport parameters extension the
-  EncryptedExtensions carries (RFC 9001 §8.2), which it left out, so
-  `Storage(.{})` grows from 22,720 to 23,760 bytes.
-- `quic-io`'s application-level CRYPTO buffers follow what that level
-  carries, and `Sizing(.{})` drops from 68,936 to 61,256 bytes.
-  `SizingLimits.crypto` now sizes the Initial and Handshake levels only. The
-  application level receives into `SizingLimits.tls.post_handshake` bytes, so
-  a post-handshake message longer than that ends the connection with
-  `error.NoSpace`, as it already did in the driver; and it sends nothing, so a
-  CRYPTO message queued there (tls's answer to a KeyUpdate, which QUIC
-  forbids) is `error.NoSpace` before any of it is framed.
-- `quic-io` streams are pooled. `Endpoint.listen(allocator, config)` and
-  `Endpoint.connect(allocator, config)` take an `mem.Allocator`, and
-  `error.OutOfMemory` is their one new failure. `Sizing(.{})` drops from
-  104,648 to 68,936 bytes: the stream table (736 bytes per `streams`) is
-  allocated in `listen` or `connect`, and each stream's buffers are a
-  `Sizing.StreamSlot` (8,192 bytes by default) from a
-  `std.heap.MemoryPool`, taken while the stream lives and returned to the pool,
-  not the allocator, when it is freed. `SizingLimits.preheat` (default 0) fills
-  the pool up front; `SizingLimits.peer_initial` (default 1) is the
-  initial_max_streams_bidi advertised when the parameters name no stream
-  count, which was `streams`. Each `acceptStream` grants the peer one more
-  stream once a slot backs it, and grants nothing if the pool cannot grow, so
-  nothing a peer sends makes an endpoint allocate. `Connection.openStream` can
-  return `error.OutOfMemory`, and the connection goes on. A
-  `FixedBufferAllocator` over `Sizing.fixed_buffer_bytes` with enough
-  `preheat` is the old heap-free endpoint through the same API (see
-  `Endpoint.listen`); the hq examples run that way.
-- `quic-io` builds the TLS handshake, and a caller no longer sizes or builds a
-  driver. `Endpoint.listen` takes `.certificate` and `.key` (PEM bytes, decoded
-  into the endpoint, so they need not outlive the call) and `.alpn`, and
-  returns an error: `error.InvalidCertificate`, `error.InvalidKey`, or
-  `error.NoSpace`. `Endpoint.connect` takes `.server_name`, `.alpn`, and
-  `.trust`, which is required: `.insecure` accepts a chain with no trust anchor
-  (self-signed demos and tests), `.{ .verify = policy }` checks it. The
-  `.driver` field is gone from both, and with it every program-side buffer: the
-  hq examples lose their 42-line `Tls` wrapper and their `baskingspot/tls`
-  import. The one knob is `SizingLimits.tls`, four numbers (`chain`, `alpn`,
-  `parameters`, `post_handshake`) with defaults. `quic-io` now imports
-  `quic-tls`, so it needs the TLS build and is absent under `-Dno-tls`; `quic`
-  stays free of crypto, and a program that wants its own `quic.handshake.Driver`
-  (a stub, say) builds a `quic.Conn` directly.
-- `quic-tls`: `Storage(limits)` replaces the slice-by-slice `Storage` struct,
-  which is now `Buffers` (`Tls.init(buffers, config, random)` is unchanged).
-  `Storage(.{ .chain, .alpn, .parameters, .post_handshake })` owns the engine
-  and every buffer the engine needs, derived from those four. A caller writes
-  `var storage: driver.Storage(.{}) = undefined; storage.init();`, then
-  `storage.credentials(certificate_pem, key_pem)` for a server, then
-  `storage.start(config, random)` for the `quic.handshake.Driver`, and
-  `storage.deinit()` after. A limit exceeded is `error.NoSpace`, where the
-  engine formerly reported `HandshakeFailed` for a ClientHello that did not fit
-  its buffer. `quic-tls` also exports `Credentials` and `Trust`.
-- `Conn.onFlowControlSent` is gone: `Conn.writeFlowControl` seals the owed
-  frames and records the raises itself, because only the machine knows which
-  packet number they went out under. `Conn.Loss` requires `sent_streams`.
-  `Conn.Packing.written` holds one record per STREAM frame rather than one per
-  offer: a packet carries at most `Conn.stream_frames_per_packet` (four), and
-  an offer with lost ranges takes one frame per range, so a shorter list stops
-  the packet early and `consumed` says where to resume. `quic-io`'s
-  `Core.Storage` loses `entries`; its records hold only the RESET_STREAM and
-  STOP_SENDING it composes itself.
 - TLS is now built by default. `zig build` and `zig build test` include the
   `quic-tls` driver, the loopback and seam suites, and the hq-interop examples,
   and resolve the `baskingspot/tls` dependency, which needs OpenSSL headers and
@@ -574,22 +693,6 @@ All notable changes to quic are recorded here. The format follows
   who wants no C toolchain must pass `-Dno-tls` to the `quic` dependency. QUIC
   requires TLS 1.3, so a package that cannot connect was a footgun. `just
   test-no-tls` runs the codec-only suites, and CI runs it as one extra job.
-- `quic-io` now mirrors `std.Io.net` (docs/slop/api-sketch.md), and the old
-  shell is gone: `Connection.init`, `Connection.Config`, `Connection.Accepting`,
-  `accept(accepting, now, timeout)`, `receive`, `flush`, and `established`.
-  Declare one `quic_io.Endpoint(quic_io.Sizing(.{ ... }))` per connection, in
-  place (static or file scope: it holds every buffer and must not move). A
-  server calls `listen(.{ .io, .socket, .certificate, .key, .alpn,
-  .parameters })` and then `accept(io)`; a client calls `connect(.{ .io,
-  .socket, .peer, .alpn, .trust, .parameters })`. Both return a `Connection`
-  once the handshake is done.
-- `quic-io` builds the TLS handshake itself (see the entry on `Storage`
-  below). `parameters` is a
-  `TransportParameters` value, not bytes. The windows, the stream counts (all
-  bidirectional when you set neither), `max_udp_payload_size`, and the
-  connection IDs are filled in from the sizing and the handshake.
-  `max_idle_timeout` is what bounds a stalled handshake. Without it, `accept`
-  and `connect` wait until canceled.
 - Streams are `Connection.openStream(io, .bidi | .uni)` and
   `Connection.acceptStream(io)`, then `Stream.read(io, [][]u8)` (0 is the FIN),
   `Stream.write(io, bytes)` (returns how much was queued, `error.NoSpace` once
@@ -612,22 +715,6 @@ All notable changes to quic are recorded here. The format follows
   whole Initial payload; a scratch sized only for the frames fails with
   `error.NoSpace`.
 
-- `Conn` parses and adopts the peer's transport parameters from the handshake
-  itself, so `Config.send_limit`, `Config.send_streams`,
-  `Config.peer_max_streams`, and `Config.max_ack_delay` are gone: delete them
-  and the driver's parameters set those limits. Read what was adopted from the
-  new `Conn.peer` (a `Conn.PeerParameters`, null until the handshake delivers
-  it); a machine with no driver sets `Config.peer` instead, and passing both
-  with a driver is an assertion. `installSpaces` and `writeHandshake` return
-  `error.TransportParameter` when the parameters are missing at the 1-RTT
-  secrets, will not decode, or contradict the connection IDs of §7.3, and the
-  caller closes with TRANSPORT_PARAMETER_ERROR (0x08). A driver must now carry
-  your own parameters with `initial_source_connection_id` set (a server also
-  sets `original_destination_connection_id`), and the encoded
-  `initial_max_data` and `initial_max_streams_*` must equal `receive_limit` and
-  `max_streams_*`, which `installSpaces` asserts. An ACK's delay is now scaled
-  by the peer's `ack_delay_exponent`, not `Config.ack_delay_exponent`, which is
-  only the one you advertise.
 - HANDSHAKE_DONE no longer appears in `Opened.frames`: a client confirms the
   handshake on the frame and discards its Handshake keys (§4.1.2 and §4.9.2 of
   RFC 9001), while a server that receives one gets `error.ProtocolViolation`
@@ -647,11 +734,10 @@ All notable changes to quic are recorded here. The format follows
 - MAX_STREAMS no longer appears in `Opened.frames`: the machine raises the
   credit the peer grants this endpoint, ignores a count that does not increase,
   and refuses a count that permits a stream id §17.1 cannot encode with
-  `error.StreamCountTooLarge` (FRAME_ENCODING_ERROR). `Conn.Config.peer_max_streams`
-  carries the peer's initial counts from its transport parameters, and
-  `Conn.openStream` refuses to exceed them with `error.NoStreamCredit` instead of
-  letting the peer close the connection later. A caller that opened streams
-  without setting the credit now has to set it.
+  `error.StreamCountTooLarge` (FRAME_ENCODING_ERROR). The peer's initial counts
+  come from its transport parameters, and `Conn.openStream` refuses to exceed
+  them with `error.NoStreamCredit` instead of letting the peer close the
+  connection later. A caller no longer sets the credit: the parameters do.
 - MAX_DATA and MAX_STREAM_DATA no longer appear in `Opened.frames`: the machine
   raises the connection-wide allowance and the stream's send limit, and a
   MAX_STREAM_DATA for a peer-initiated bidirectional stream opens it as §3.2
@@ -664,16 +750,6 @@ All notable changes to quic are recorded here. The format follows
   so the machine records the highest stream ordinal it has opened and tolerates
   a delayed frame below it (§3.3). The same record keeps a delayed STOP_SENDING
   for a closed stream from closing the connection.
-- `Conn.Loss` gained `spaces`, the caller's storage for the three
-  `Recovery.Space` values, and `Conn.Space.recovery` is now a pointer into it.
-  Loss state no longer lives inside the connection, so a `RecoveryDriver` built
-  over the caller's storage keeps working when a `Conn` moves. Every `Loss`
-  literal needs the new field; `Conn.Loss` is unchanged otherwise. A caller that
-  read `conn.app.?.recovery` directly now reads through the pointer, which is the
-  same syntax.
-- `Conn.recoveryOptions` is public: the driver takes the options on every call,
-  and the connection is where the peer's `max_ack_delay`, the validated flag, and
-  the driver's confirmation are.
 - RESET_STREAM and STOP_SENDING no longer appear in `Opened.frames`. The machine
   ends the receive half on a reset and resets the sending half on a stop, and
   reports both in `Opened.streams`: `Conn.StreamEvent` gained `reset`, and
@@ -682,73 +758,6 @@ All notable changes to quic are recorded here. The format follows
   receive-only stream in a STOP_SENDING, a send-only stream in a RESET_STREAM,
   and a STOP_SENDING for a locally initiated stream that was never opened are
   STREAM_STATE_ERROR.
-- `SendStream.write` returns `Error!void`: it appends every byte it is given or
-  refuses the whole write with `error.NoSpace`, so a short write cannot exist and
-  a caller has no count to check. `SendStream.end` is `SendStream.finish`, and it
-  can no longer publish a truncated stream because nothing can be truncated. A
-  caller that ignored the old return value was writing an empty stream and
-  closing it.
-- `Conn.writeStream` is removed, not deprecated: `Conn.writeStreams` replaces it
-  and returns the `Conn.Packet` description a resend queue needs. A caller that
-  wrote `writeStream(id, max_len, frames, out, now)` writes
-  `writeStreams(.{ .offers = &.{ .{ .stream_id = id, .length = max_len } }, ... })`
-  and gets the packet's number, length, and carried frames back instead of a
-  bare byte count.
-- `varint.decode` returns `varint.Error`, which is `error{Truncated}`. Its old
-  set named `error.NonMinimal`, which it never returned; `decodeMinimal` keeps
-  that and its own `DecodeError`. The three callers that carried an
-  `unreachable` arm for it lost the arm.
-- `InitialSpace` is deleted. It was the Initial-level prototype the machine
-  replaced, unexported since then and unused, and it carried the second
-  `largest_acked` this package spent a note arguing against. Its range-table
-  tests moved to `Conn.Space.record`, its receive path fuzzing became a target
-  over `Conn.Datagram`, and `AGENTS.md` says where the job lives now.
-- `Conn.Space` carries the loss state of its packet number space, and
-  `Conn.discard` empties it before the keys (RFC 9002 §6.4), so a timer a
-  caller's `RecoveryDriver` already holds for that space has nothing to fire.
-  `Recovery.Space.discard` marks the space discarded, which is what stops
-  §6.2.2.1's anti-deadlock probe from re-arming itself forever.
-- ACK frames no longer appear in `Conn.Opened.frames`: the machine acts on them.
-  A caller that read them from there reads `Recovery.Events.ackedPackets()` and
-  `lostPackets()` after `Conn.feed` instead, and an acknowledgment of a packet
-  number this endpoint never sent is `error.InvalidAckRange` (§19.3.1 of RFC
-  9000).
-- `Conn.feed`, `Conn.Datagram.next`, `Conn.writeFrames`, `Conn.writeAck`,
-  `Conn.writeStream`, and `Conn.writeHandshake` take `now`, because the machine
-  holds no clock and every sent packet has a time (§5.1 of RFC 9002). `feed` and
-  `Datagram.next` also take the caller's `Recovery.Events`, which describes the
-  one call.
-- `Recovery.Events` takes the caller's storage: `Recovery.Events.init(acked,
-  lost)` replaces the fixed 64-record arrays, so a space is no longer limited to
-  64 packets in flight. A report smaller than the sent table is
-  `error.NoSpace` from `onAckReceived` or `onTimeout`, refused before anything
-  moves. `Recovery.sent_packets_max` is gone.
-- `FlowControl.nextLimit` raises the limit by the window the receiver keeps open,
-  not by a fixed 16 KiB: `FlowControl` remembers its window, and a raise is due
-  once half of it is consumed. A caller that read a few bytes no longer owes a
-  frame for every read call.
-- `varint.size` takes a `u62` instead of a `u64`, so the value it measures must
-  have an encoding. A caller passing a `u64` adds `@intCast` after its own range
-  check, and `varint.write` stays the one place that refuses `error.Overflow`.
-- STREAM frames no longer appear in `Conn.Opened.frames`, because the machine
-  has a home for them. A STREAM frame in an Initial or Handshake packet is
-  `error.WrongFrameSpace` (§12.4).
-- `Conn.feed` and `Conn.Datagram.next` take a caller array for the frames the
-  machine did not act on, and `Conn.Opened` carries `space`, the parsed `frames`,
-  and `payload` instead of the raw payload alone. `Conn.Config` gained `crypto`,
-  the CRYPTO reassembly storage per level.
-- `Conn` discards the Initial keys at the two moments RFC 9000 §17.2.2.1 names:
-  a client's first Handshake packet sent, a server's first one processed. A
-  late Initial packet after that is dropped by the datagram walk.
-- `Conn.initial` is `?Conn.Space`, because RFC 9000 §17.2.2.1 discards the
-  Initial keys once a Handshake packet goes each way. All three spaces now
-  follow the same rule: absent means no keys.
-- `Conn` holds the three packet number spaces of RFC 9000 §12.3 and picks one
-  from the packet's form and type. `Conn.feed`, `Conn.writeFrames`,
-  `Conn.writeAck`, and `Conn.ackOwed` take the space they act on, and a space
-  without traffic keys is `error.NoKeys`. `Conn.feed` no longer returns
-  `error.NotInitial`, and `Conn.writeAck` with nothing received is
-  `error.NothingToAcknowledge`.
 
 ### Fixed
 
@@ -775,20 +784,6 @@ All notable changes to quic are recorded here. The format follows
   a STREAMS_BLOCKED count above 2^60 closes with FRAME_ENCODING_ERROR, and a
   frame cut short closes with FRAME_ENCODING_ERROR rather than INTERNAL_ERROR
   (RFC 9000 §12.4, §13.1, §19.14).
-- An ACK-only packet no longer owes an acknowledgment. `Conn` recorded every
-  packet that opened in its ACK ranges, ACK-only ones included, so `acksOwed`
-  answered true for them and the io layer acknowledged them back. Two endpoints
-  doing that acknowledge each other forever: every ACK-only packet refreshed the
-  peer's idle timer, and `error.IdleTimeout` could never fire while the
-  application made no progress (RFC 9000 §13.2.1). `Conn.Opened` now reports
-  `ack_eliciting`, true unless every frame in the packet was ACK, PADDING, or
-  CONNECTION_CLOSE, and only those packets are recorded.
-- `quic-io` sent what a loss timer declared lost only at the sender's next
-  wake, not when the timer fired: it flushed before it fired the timers, then
-  parked. With nothing else in flight no probe timer was armed to wake it, so a
-  lost tail of stream data, a HANDSHAKE_DONE, or a MAX_* frame waited for an
-  unrelated datagram or for the idle timeout. The sender now fires the timers
-  first and flushes what they made owed before it parks.
 - A FIN sent on its own and lost after the bytes before it were acknowledged
   was never sent again (RFC 9000 §3.1, §13.3). `SendStream` reached Data Recvd
   on the bytes alone, so the peer never learned the stream ended and both ends
@@ -800,30 +795,6 @@ All notable changes to quic are recorded here. The format follows
   report, and a peer that never heard the raise stayed blocked until the
   application read another half window. `quic-io` claimed the frame was owed
   again; it was not.
-- `quic-io`'s `Endpoint.accept` no longer gives its one connection to whoever
-  sends the first well-formed header (RFC 9000 §8.1). A first datagram whose
-  first packet does not open under the Initial keys (a bad tag, a Length past
-  the datagram) is dropped with the endpoint still listening and no peer set,
-  so the next datagram, from anyone, is a first attempt. The Initial keys are
-  derived from a public connection ID, so this is not address validation:
-  a forger who computes them still takes the connection until Retry lands.
-- `SendStream.onAck` with a length of zero, the acknowledgment of a FIN sent on
-  its own (RFC 9000 §19.8), now moves Data Sent to Data Recvd once everything
-  before it is acknowledged. It used to return early, so a stream finished after
-  its data went out never reached a terminal state and `Conn.closeStream`
-  refused it forever.
-- `quic-io` opens every packet a datagram carries, not only the first. A
-  client's first flight coalesces Initial and Handshake into one datagram
-  (RFC 9000 §12.2), and the shell used to hand the machine the Initial alone.
-- `quic-io` keeps the peer address it learned from the first datagram and drops
-  datagrams from anywhere else. Following a new address is migration, and
-  migration requires path validation (RFC 9000 §9.3), which this layer does not
-  do.
-- `Conn.installSpaces` asks the TLS driver for its cipher suite only where a
-  traffic secret exists to protect with the answer. A client's driver cannot
-  know the negotiated suite before ServerHello, so a placeholder answer used to
-  be able to refuse a connection over a suite nobody had chosen; the refusal
-  still happens, at the moment a secret arrives.
 - The machine installs the driver's secrets after every packet, not only when
   the caller writes: a 1-RTT packet coalesced behind the packet that carried the
   peer's Finished was dropped for lack of keys, even though the driver had just
@@ -831,9 +802,6 @@ All notable changes to quic are recorded here. The format follows
   `commitPacket`, so a coalesced flight works at every level. The new
   `handshake.Stub.app_secrets_after_feed` holds the application secrets until
   the first `feed`, which is a real driver's timing, so a test can see the bug.
-- `just interop` never built anything runnable: `interop-bin` compiled the tool
-  and installed nothing, so the recipe's `./zig-out/bin/interop` was always
-  missing. Both developer binaries are installed by their steps now.
 - A single ACK frame that covered more than 64 packets wrote past the fixed
   64-record `Recovery.Events` array, against a caller-owned sent table of any
   length. That was an assertion failure in a safe build and an out-of-bounds
@@ -844,14 +812,6 @@ All notable changes to quic are recorded here. The format follows
 - `transport.encode` panicked on a parameter value above 2^62 - 1, which has no
   varint encoding, and wrote a connection ID longer than 20 bytes that its own
   decoder refuses. Both are `error.InvalidValue` now.
-- `Conn` records a packet's number and range only after its frames parse, so a
-  packet with a frame that will not parse is never acknowledged. State that was
-  half-updated on an error path was the audit's first finding: `CryptoStream`
-  now books the run before it copies the bytes, so `error.TooManyGaps` leaves the
-  ring as it found it.
-- `Conn.writeAck` sized its buffers for a single received range, so eight
-  fragments could overflow the varint scratch into a panic. Both buffers now
-  follow `Conn.range_capacity`.
 - A packet whose reserved bits in byte 0 are set, after both header and packet
   protection are removed, now closes the connection with PROTOCOL_VIOLATION
   (RFC 9000 §17.2 and §17.3.1). `Conn` read byte 0 and never looked at the two
