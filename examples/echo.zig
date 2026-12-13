@@ -21,7 +21,11 @@ const quic_io = @import("quic-io");
 const Endpoint = quic_io.Endpoint(quic_io.Sizing(.{}));
 const alpn = "echo";
 /// §10.1: five quiet seconds end a connection, a handshake that stalls too.
-const parameters: quic.TransportParameters = .{ .max_idle_timeout = 5000 };
+const parameters: quic.TransportParameters = .{
+    .max_idle_timeout = 5000,
+    .disable_active_migration = false,
+    .grease_quic_bit = false,
+};
 
 /// File scope: an endpoint is built in place and must not move.
 var server: Endpoint = undefined;

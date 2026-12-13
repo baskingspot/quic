@@ -43,21 +43,24 @@ const Range = struct { start: u64, end: u64 };
 /// Bytes that are contiguous from the delivered offset, in order. Both empty
 /// means the stream is waiting on a gap.
 pub const Delivery = struct {
-    first: []const u8 = "",
-    second: []const u8 = "",
+    first: []const u8,
+    second: []const u8,
+
+    /// Nothing became contiguous: a duplicate, or a frame that closed no gap.
+    pub const empty: Delivery = .{ .first = "", .second = "" };
 };
 
 /// The ring, borrowed from the caller.
-ring: []u8 = "",
+ring: []u8,
 /// The offset of the next byte the driver has not been given.
-delivered: u64 = 0,
+delivered: u64,
 /// Runs past `delivered`, sorted by offset and never overlapping. Every byte in
 /// them is in the ring at its own offset's position.
 pending: [pending_capacity]Range = undefined,
-pending_len: u8 = 0,
+pending_len: u8,
 
 pub fn init(ring: []u8) CryptoStream {
-    return .{ .ring = ring };
+    return .{ .ring = ring, .delivered = 0, .pending = undefined, .pending_len = 0 };
 }
 
 /// The next offset the driver is owed: the length of the contiguous prefix.
@@ -72,12 +75,12 @@ pub fn received(self: *const CryptoStream) u64 {
 /// frame that adds nothing — a duplicate, or a range already delivered — returns
 /// an empty delivery, which is ordinary: CRYPTO data is retransmitted.
 pub fn onData(self: *CryptoStream, offset: u64, data: []const u8) Error!Delivery {
-    if (data.len == 0) return .{};
+    if (data.len == 0) return .empty;
     if (self.ring.len == 0) return error.NoSpace;
 
     const end = offset + data.len;
     if (end > varint.max) return error.OutOfRange;
-    if (end <= self.delivered) return .{};
+    if (end <= self.delivered) return .empty;
     if (end - self.delivered > self.ring.len) return error.NoSpace;
 
     // Everything below the delivered offset is already in the driver's hands.
@@ -100,7 +103,7 @@ pub fn onData(self: *CryptoStream, offset: u64, data: []const u8) Error!Delivery
         self.removeFirst();
     }
 
-    if (extent == self.delivered) return .{};
+    if (extent == self.delivered) return .empty;
     const delivery = self.slices(self.delivered, extent);
     self.delivered = extent;
     return delivery;

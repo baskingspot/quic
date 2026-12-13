@@ -88,7 +88,7 @@ pub fn main() !void {
         .role = .{ .server = try server_storage.opening(first, false) },
         .connection_id = &.{ 0x71, 0x72, 0x73, 0x74 },
         .tls = server_stub.driver(),
-        .parameters = .{ .initial_max_streams_bidi = 1 },
+        .parameters = .{ .initial_max_streams_bidi = 1, .disable_active_migration = false, .grease_quic_bit = false },
     }));
     _ = try feed(&server, &server_storage, first);
     server_stub.confirmed = true;

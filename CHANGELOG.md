@@ -648,6 +648,28 @@ All notable changes to quic are recorded here. The format follows
 
 ### Changed
 
+- A public data struct no longer defaults its fields, so a bare `.{}` or a
+  partial literal stops compiling and the defaults live in one named place.
+  `Conn.Stream.init` and `Conn.Stream.empty` build a stream slot,
+  `StreamTable.Slot.empty` and `io.Core.Slot.empty` a free slot,
+  `io.Core.Record.empty` a free record, `CryptoStream.Delivery.empty` a
+  delivery with nothing in it, `Recovery.Rtt.init` a fresh estimator,
+  `Recovery.init` a connection's loss state, `Recovery.Timer.unarmed` and
+  `RecoveryDriver.Deadline.unarmed` a timer with nothing to fire,
+  `Recovery.Timeout.loss` a loss timeout, and `Conn.StreamLimits.empty`,
+  `Conn.PeerStreamLimits.empty`, `Conn.SentStreams.empty`,
+  `Conn.CryptoStorage.empty`, `Conn.SentCrypto.empty`,
+  `Conn.StreamEvent.empty`, `Conn.PeerParameters.defaults`, and
+  `TransportParameters.empty` the zero of each. `TransportParameters`
+  requires `disable_active_migration` and `grease_quic_bit`, and
+  `Conn.Close` requires `application`, `frame_type`, and `reason`, so a
+  caller that left them out says what it means. The structs a caller hands
+  to a function as a bag of knobs (`Conn.Config`, `Conn.PeerParameters`,
+  `Recovery.Options`, `io.SizingLimits`, `io.Socket.Options`,
+  `packet.LongToWrite`, `packet.RetryToWrite`, `packet.ShortToWrite`,
+  `tls.Limits`, `tls.Stub`, `storage.Limits`, `storage.Setup`, and the
+  `Endpoint.listen`/`Endpoint.connect` configurations) keep their field
+  defaults.
 - A server now respects RFC 9000 §8.1's anti-amplification limit.
   `Conn.serverConfig` starts it unvalidated, `Conn.amplificationBudget`
   reports how many more bytes it may send — three times what it has received,

@@ -50,10 +50,16 @@ fn encodeParameters(comptime sender: TransportParameters.Role, comptime identity
 
 /// §7.3: a client names itself, and a server also echoes the connection ID the
 /// client first addressed.
-const client_parameters = encodeParameters(.client, .{ .initial_source_connection_id = &client_cid });
+const client_parameters = encodeParameters(.client, .{
+    .initial_source_connection_id = &client_cid,
+    .disable_active_migration = false,
+    .grease_quic_bit = false,
+});
 const server_parameters = encodeParameters(.server, .{
     .original_destination_connection_id = &dcid,
     .initial_source_connection_id = &dcid,
+    .disable_active_migration = false,
+    .grease_quic_bit = false,
 });
 
 test "RFC 9001 §4, a client and a server complete a TLS handshake through Conn" {
@@ -126,8 +132,8 @@ test "RFC 9001 §4, a client and a server complete a TLS handshake through Conn"
         .connection_id_storage = &client_cid_storage,
         .tls = client_driver.driver(),
         .transport_parameters = client_parameters,
-        .crypto = .{ .initial = &client_crypto_initial, .handshake = &client_crypto_handshake },
-        .crypto_sent = .{ .initial = &client_sent_initial, .handshake = &client_sent_handshake },
+        .crypto = .{ .initial = &client_crypto_initial, .handshake = &client_crypto_handshake, .app = "" },
+        .crypto_sent = .{ .initial = &client_sent_initial, .handshake = &client_sent_handshake, .app = "" },
         .stream_slots = &client_stream_slots,
         .streams = &client_streams,
         .receive_limit = 4096,
@@ -142,8 +148,8 @@ test "RFC 9001 §4, a client and a server complete a TLS handshake through Conn"
         .source_connection_id = &dcid,
         .tls = server_driver.driver(),
         .transport_parameters = server_parameters,
-        .crypto = .{ .initial = &server_crypto_initial, .handshake = &server_crypto_handshake },
-        .crypto_sent = .{ .initial = &server_sent_initial, .handshake = &server_sent_handshake },
+        .crypto = .{ .initial = &server_crypto_initial, .handshake = &server_crypto_handshake, .app = "" },
+        .crypto_sent = .{ .initial = &server_sent_initial, .handshake = &server_sent_handshake, .app = "" },
         .stream_slots = &server_stream_slots,
         .streams = &server_streams,
         .receive_limit = 4096,
@@ -255,7 +261,7 @@ const client_cid = [_]u8{0x7a};
 /// The caller's loss-recovery storage: the estimator, one slot per packet
 /// number space, and the sent tables (RFC 9002 §5, §6).
 const Loss = struct {
-    shared: quic.Recovery = .{},
+    shared: quic.Recovery = quic.Recovery.init(),
     spaces: [3]quic.Recovery.Space = undefined,
     sent_initial: [16]quic.Recovery.SentPacket = undefined,
     sent_handshake: [16]quic.Recovery.SentPacket = undefined,
@@ -323,12 +329,12 @@ var client_recv_bytes: [2][1024]u8 = undefined;
 var server_send_bytes: [2][1024]u8 = undefined;
 var server_recv_bytes: [2][1024]u8 = undefined;
 var client_streams: [2]Conn.Stream = .{
-    .{ .send_buffer = &client_send_bytes[0], .recv_buffer = &client_recv_bytes[0], .recv_limit_bytes = 1024 },
-    .{ .send_buffer = &client_send_bytes[1], .recv_buffer = &client_recv_bytes[1], .recv_limit_bytes = 1024 },
+    Conn.Stream.init(&client_send_bytes[0], &client_recv_bytes[0], 1024),
+    Conn.Stream.init(&client_send_bytes[1], &client_recv_bytes[1], 1024),
 };
 var server_streams: [2]Conn.Stream = .{
-    .{ .send_buffer = &server_send_bytes[0], .recv_buffer = &server_recv_bytes[0], .recv_limit_bytes = 1024 },
-    .{ .send_buffer = &server_send_bytes[1], .recv_buffer = &server_recv_bytes[1], .recv_limit_bytes = 1024 },
+    Conn.Stream.init(&server_send_bytes[0], &server_recv_bytes[0], 1024),
+    Conn.Stream.init(&server_send_bytes[1], &server_recv_bytes[1], 1024),
 };
 
 var payload: [1500]u8 = undefined;

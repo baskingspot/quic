@@ -65,6 +65,7 @@ pub const initial_rtt: Duration = ms(333);
 /// Which endpoint is asking, for the two places §6.2 treats them differently.
 pub const Side = enum { client, server };
 
+// ast-grep-ignore: public-struct-field-default -- options bag: a caller passes it to every call
 pub const Options = struct {
     /// The peer's `max_ack_delay`. §6.2.1 sets it to zero for the Initial and
     /// Handshake spaces, so a space's PTO ignores it; the RTT estimator uses it
@@ -93,8 +94,11 @@ pub const TimeoutKind = enum { loss, probe };
 /// A timer the caller should set, or the absence of one.
 pub const Timer = struct {
     kind: TimerKind,
-    /// When it should fire. Meaningless when `kind` is `.none`.
-    at: Duration = 0,
+    /// When it should fire. Zero when `kind` is `.none`.
+    at: Duration,
+
+    /// No timer is armed.
+    pub const unarmed: Timer = .{ .kind = .none, .at = 0 };
 };
 
 /// What a timeout asked for.
@@ -102,7 +106,10 @@ pub const Timeout = struct {
     kind: TimeoutKind,
     /// How many ack-eliciting packets to send for a probe (§6.2.4). Zero for a
     /// loss timeout, whose packets are in `Events.lost`.
-    probes: u8 = 0,
+    probes: u8,
+
+    /// The time threshold declared packets lost: nothing to probe.
+    pub const loss: Timeout = .{ .kind = .loss, .probes = 0 };
 };
 
 /// The sent packets a call reported. The records carry what a congestion
@@ -116,23 +123,32 @@ pub const Timeout = struct {
 /// must be at least as long as that table.
 pub const Events = struct {
     acked: []SentPacket,
-    acked_len: usize = 0,
-    acked_bytes: u32 = 0,
+    acked_len: usize,
+    acked_bytes: u32,
     lost: []SentPacket,
-    lost_len: usize = 0,
-    lost_bytes: u32 = 0,
+    lost_len: usize,
+    lost_bytes: u32,
     /// The send time of the largest lost packet, which is what a controller
     /// compares against its recovery period (§7.3.2).
-    largest_lost_sent_time: Duration = 0,
+    largest_lost_sent_time: Duration,
     /// §7.6.2: this acknowledgment established persistent congestion. The
     /// controller sets its window to the floor when it sees this.
-    persistent_congestion: bool = false,
+    persistent_congestion: bool,
 
     /// A report over the caller's storage.
     pub fn init(acked: []SentPacket, lost: []SentPacket) Events {
         assert(acked.len > 0);
         assert(lost.len > 0);
-        return .{ .acked = acked, .lost = lost };
+        return .{
+            .acked = acked,
+            .acked_len = 0,
+            .acked_bytes = 0,
+            .lost = lost,
+            .lost_len = 0,
+            .lost_bytes = 0,
+            .largest_lost_sent_time = 0,
+            .persistent_congestion = false,
+        };
     }
 
     /// Whether this report has a place for every record a table of `capacity`
@@ -192,18 +208,31 @@ pub const SentPacket = struct {
 /// The RTT estimator of §5.
 pub const Rtt = struct {
     /// §5.1: the time from sending the largest acknowledged packet to acking it.
-    latest: Duration = 0,
+    latest: Duration,
     /// §5.3: initialized to kInitialRtt before the first sample.
-    smoothed: Duration = initial_rtt,
+    smoothed: Duration,
     /// §5.3: initialized to kInitialRtt / 2.
-    variance: Duration = initial_rtt / 2,
+    variance: Duration,
     /// §5.2: the smallest sample seen. `first` says whether one exists.
-    min_rtt: Duration = 0,
-    first: bool = false,
+    min_rtt: Duration,
+    first: bool,
     /// When the first sample was taken. §7.6.2 requires a prior RTT sample to
     /// have existed when the packets that established persistent congestion
     /// were sent, so the time is needed, not only the fact.
-    first_sample_time: Duration = 0,
+    first_sample_time: Duration,
+
+    /// §5.3's initial state: no sample, and the estimator at kInitialRtt with
+    /// a variance of half of it.
+    pub fn init() Rtt {
+        return .{
+            .latest = 0,
+            .smoothed = initial_rtt,
+            .variance = initial_rtt / 2,
+            .min_rtt = 0,
+            .first = false,
+            .first_sample_time = 0,
+        };
+    }
 
     /// §5.3 read through A.7's pseudocode. `ack_delay` is already scaled by the
     /// peer's `ack_delay_exponent`; the caller decodes it from the ACK frame.
@@ -282,10 +311,15 @@ pub fn persistentPeriod(rtt: *const Rtt, max_ack_delay: Duration) Duration {
 
 /// The connection-wide half of loss recovery: everything the RFC measures per
 /// path rather than per packet number space (A.2, A.8).
-rtt: Rtt = .{},
+rtt: Rtt,
 /// §6.2.1: doubles the PTO period on each timeout, across every space, and
 /// resets on an acknowledgment that validates the peer's address.
-pto_count: u5 = 0,
+pto_count: u5,
+
+/// A connection's loss recovery with nothing measured and no timeout taken.
+pub fn init() Recovery {
+    return .{ .rtt = Rtt.init(), .pto_count = 0 };
+}
 
 /// A per-space loss detector over caller-owned sent-packet storage.
 ///
@@ -296,7 +330,18 @@ pto_count: u5 = 0,
 /// records as this table, or the call refuses with `error.NoSpace`.
 pub fn space(self: *Recovery, sent: []SentPacket) Space {
     assert(sent.len > 0);
-    return .{ .shared = self, .sent = sent };
+    return .{
+        .shared = self,
+        .sent = sent,
+        .sent_len = 0,
+        .largest_acked = null,
+        .loss_time = 0,
+        .last_ack_eliciting = 0,
+        .run_start = 0,
+        .run_last = 0,
+        .run_eliciting = 0,
+        .discarded = false,
+    };
 }
 
 /// The per-space half of loss recovery: the sent packets, the largest number
@@ -304,23 +349,23 @@ pub fn space(self: *Recovery, sent: []SentPacket) Space {
 pub const Space = struct {
     shared: *Recovery,
     sent: []SentPacket,
-    sent_len: usize = 0,
-    largest_acked: ?u64 = null,
+    sent_len: usize,
+    largest_acked: ?u64,
     /// §6.1.2: the earliest time an unacknowledged packet becomes lost, once a
     /// later packet is acknowledged. Zero means none.
-    loss_time: Duration = 0,
+    loss_time: Duration,
     /// When the last ack-eliciting packet in flight in this space was sent
     /// (§6.2.1).
-    last_ack_eliciting: Duration = 0,
+    last_ack_eliciting: Duration,
     /// The run of consecutive lost ack-eliciting packets, for §7.6.2.
-    run_start: Duration = 0,
-    run_last: u64 = 0,
-    run_eliciting: u32 = 0,
+    run_start: Duration,
+    run_last: u64,
+    run_eliciting: u32,
     /// §6.4: the keys this space was using are gone, and the loss state goes
     /// with them. A discarded space cannot send, so it must contribute no
     /// timer: the anti-deadlock probe of §6.2.2.1 is what would otherwise arm
     /// itself forever for a client that still doubts the peer's address.
-    discarded: bool = false,
+    discarded: bool,
 
     pub fn rtt(self: *const Space) *const Rtt {
         return &self.shared.rtt;
@@ -512,13 +557,13 @@ pub const Space = struct {
         // §6.4: the timers of a discarded space are reset, and nothing below
         // may re-arm one. Without this the anti-deadlock branch at the end
         // returns a probe at every call, forever.
-        if (self.discarded) return .{ .kind = .none };
+        if (self.discarded) return .unarmed;
         if (self.loss_time != 0) return .{ .kind = .loss, .at = self.loss_time };
 
         // A.8: with nothing ack-eliciting in flight, and a peer whose address is
         // validated, there is nothing to time out.
         if (!self.ackElicitingInFlight() and options.peer_address_validated) {
-            return .{ .kind = .none };
+            return .unarmed;
         }
 
         // §6.2.1: the period doubles with each timeout. The count is the
@@ -545,7 +590,7 @@ pub const Space = struct {
 
         if (self.loss_time != 0) {
             self.detectLost(now, events, options);
-            return .{ .kind = .loss };
+            return .loss;
         }
 
         // A.9: a client with nothing in flight arms a probe anyway, to unblock a
@@ -618,7 +663,7 @@ fn expectNumbers(records: []const SentPacket, expected: []const u64) !void {
 }
 
 const Harness = struct {
-    conn: Recovery = .{},
+    conn: Recovery = Recovery.init(),
     sent: [64]SentPacket = undefined,
 
     fn space(self: *Harness) Space {
@@ -627,7 +672,7 @@ const Harness = struct {
 };
 
 test "RFC 9002 §5.3, one sample initializes the estimator and ignores the delay" {
-    var rtt: Rtt = .{};
+    var rtt: Rtt = Rtt.init();
     try testing.expectEqual(initial_rtt, rtt.smoothed);
     try testing.expectEqual(initial_rtt / 2, rtt.variance);
 
@@ -641,7 +686,7 @@ test "RFC 9002 §5.3, one sample initializes the estimator and ignores the delay
 }
 
 test "RFC 9002 Appendix A.7, three samples move the average and the variance" {
-    var rtt: Rtt = .{};
+    var rtt: Rtt = Rtt.init();
 
     // First sample 80ms: smoothed 80, variance 40, min 80.
     rtt.onSample(0, ms(80), 0, .{});
@@ -660,7 +705,7 @@ test "RFC 9002 Appendix A.7, three samples move the average and the variance" {
 }
 
 test "RFC 9002 §5.3, a delay is subtracted only when it is plausible" {
-    var rtt: Rtt = .{};
+    var rtt: Rtt = Rtt.init();
     rtt.onSample(0, ms(80), 0, .{});
 
     // 100ms with a 10ms delay, handshake confirmed and max_ack_delay 25ms: the
@@ -672,7 +717,7 @@ test "RFC 9002 §5.3, a delay is subtracted only when it is plausible" {
 
     // A delay that would take the sample below min_rtt is not subtracted:
     // 60ms with a 50ms delay stays 60ms.
-    var second: Rtt = .{};
+    var second: Rtt = Rtt.init();
     second.onSample(0, ms(80), 0, .{});
     second.onSample(0, ms(60), ms(50), .{ .max_ack_delay = ms(25), .handshake_confirmed = true });
     try testing.expectEqual(ms(60), second.min_rtt);
@@ -680,14 +725,14 @@ test "RFC 9002 §5.3, a delay is subtracted only when it is plausible" {
 
     // Before the handshake is confirmed, max_ack_delay does not clamp the
     // delay, so a 200ms delay on a 300ms sample is subtracted in full.
-    var unconfirmed: Rtt = .{};
+    var unconfirmed: Rtt = Rtt.init();
     unconfirmed.onSample(0, ms(80), 0, .{});
     unconfirmed.onSample(0, ms(300), ms(200), .{ .max_ack_delay = ms(25) });
     try testing.expectEqual((7 * ms(80) + ms(100)) / 8, unconfirmed.smoothed);
 }
 
 test "RFC 9002 §6.1.2, the loss delay is 9/8 of the larger RTT and never rounds down" {
-    var rtt: Rtt = .{};
+    var rtt: Rtt = Rtt.init();
     rtt.onSample(0, ms(80), 0, .{});
     // smoothed 80, latest 80, so 9/8 of 80 is 90.
     try testing.expectEqual(ms(90), rtt.lossDelay());
@@ -698,13 +743,13 @@ test "RFC 9002 §6.1.2, the loss delay is 9/8 of the larger RTT and never rounds
 
     // A 1ns RTT scales to 1.125ns, which rounds up to 2, but the threshold
     // never goes below the 1ms timer granularity (§6.1.2).
-    var tiny: Rtt = .{};
+    var tiny: Rtt = Rtt.init();
     tiny.onSample(0, 1, 0, .{});
     try testing.expectEqual(granularity, tiny.lossDelay());
 
     // 1_000_003ns scales to 1_125_003.375ns. Truncating gives 1_125_003, which
     // would let a loss timer fire early; rounding up gives 1_125_004.
-    var awkward: Rtt = .{};
+    var awkward: Rtt = Rtt.init();
     awkward.onSample(0, 1_000_003, 0, .{});
     try testing.expectEqual(@as(Duration, 1_125_004), awkward.lossDelay());
 }
@@ -1097,7 +1142,7 @@ test "RFC 9000 §19.3.1, an ACK is read through its ranges" {
 }
 
 test "RFC 9002 §7.6.1, the persistent congestion duration always includes max_ack_delay" {
-    var rtt: Rtt = .{};
+    var rtt: Rtt = Rtt.init();
     rtt.smoothed = ms(1);
     rtt.variance = 0;
     // 1ms + max(0, 1ms granularity) + 1ms, times the threshold of 3.

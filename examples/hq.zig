@@ -32,7 +32,11 @@ pub const Endpoint = quic_io.Endpoint(Sizing);
 
 /// §10.1: five seconds of silence ends the connection, which is also what
 /// bounds a handshake that goes nowhere.
-pub const parameters: quic.TransportParameters = .{ .max_idle_timeout = 5000 };
+pub const parameters: quic.TransportParameters = .{
+    .max_idle_timeout = 5000,
+    .disable_active_migration = false,
+    .grease_quic_bit = false,
+};
 
 // -- Tests -------------------------------------------------------------------
 //
@@ -1213,7 +1217,11 @@ const idle_ms = 300;
 
 /// Both ends, because the effective timeout is the smaller of the two nonzero
 /// ones: naming it on one end would measure the other.
-const idle_parameters: quic.TransportParameters = .{ .max_idle_timeout = idle_ms };
+const idle_parameters: quic.TransportParameters = .{
+    .max_idle_timeout = idle_ms,
+    .disable_active_migration = false,
+    .grease_quic_bit = false,
+};
 
 /// Five idle timeouts, so both timers have fired with room to spare. Closing
 /// the connections turns a regression into a failed assertion rather than a

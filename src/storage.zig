@@ -31,6 +31,7 @@ const handshake = @import("handshake.zig");
 
 /// The numbers a caller chooses, as `quic-io`'s `SizingLimits` names them.
 /// Every other length follows from them.
+// ast-grep-ignore: public-struct-field-default -- options bag: passed to `Storage(limits)`
 pub const Limits = struct {
     /// Streams live at once, both directions and both initiators: the stream
     /// table's length, and so the most the advertised stream counts may sum to.
@@ -49,6 +50,7 @@ pub const Limits = struct {
 };
 
 /// Who the endpoint is and what it decides; `Storage.config` derives the rest.
+// ast-grep-ignore: public-struct-field-default -- options bag: passed to `Storage.config(setup)`
 pub const Setup = struct {
     role: Role,
     /// The version this endpoint speaks (RFC 9369), for a client; several
@@ -69,7 +71,7 @@ pub const Setup = struct {
     /// max_udp_payload_size, and the connection IDs §7.3 asks for are written
     /// over from the limits and `role`; the stream counts are the caller's, and
     /// together may not pass `streams`.
-    parameters: TransportParameters = .{},
+    parameters: TransportParameters = TransportParameters.empty,
     /// The peer's limits for a machine with no driver (`Conn.Config.peer`).
     peer: ?Conn.PeerParameters = null,
 };
@@ -230,11 +232,11 @@ pub fn Storage(comptime limits_given: Limits) type {
 
         /// Point what `config` hands out at its own storage.
         fn prepare(self: *Self) void {
-            self.loss_state = .{};
+            self.loss_state = Recovery.init();
             self.space_pointers = .{ &self.spaces[0], &self.spaces[1], &self.spaces[2] };
             self.events = .init(&self.acked, &self.lost);
             for (&self.streams, &self.send_buffers, &self.recv_buffers) |*entry, *send, *recv| {
-                entry.* = .{ .send_buffer = send, .recv_buffer = recv, .recv_limit_bytes = ring };
+                entry.* = Conn.Stream.init(send, recv, ring);
             }
         }
 
@@ -348,7 +350,7 @@ test "RFC 9000 §13.3, a Conn over Storage handshakes, resends a lost packet, an
         .role = .{ .server = try test_server.opening(first, false) },
         .connection_id = &server_id,
         .tls = server_stub.driver(),
-        .parameters = .{ .initial_max_streams_bidi = 1 },
+        .parameters = .{ .initial_max_streams_bidi = 1, .disable_active_migration = false, .grease_quic_bit = false },
     }));
     _ = try testFeed(&server, &test_server, first);
     server_stub.confirmed = true;
@@ -422,7 +424,7 @@ test "RFC 9368 §4, Storage.config encodes the version it is told to speak" {
     // The encoded parameter names it, and lists only it: §2.3 says a list of
     // one version is how a client that cannot switch disables compatible
     // negotiation.
-    var decoded: TransportParameters = .{};
+    var decoded: TransportParameters = TransportParameters.empty;
     try TransportParameters.decode(config.transport_parameters, .server, &decoded);
     const info = decoded.version_information.?;
     try testing.expectEqual(packet.Version.v2, info.chosen);
@@ -448,7 +450,7 @@ test "RFC 9368 §4, Storage.config encodes the version it is told to speak" {
         .connection_id = &.{0x5e},
     });
     try testing.expectEqual(packet.Version.v2, server_config.version);
-    var server_decoded: TransportParameters = .{};
+    var server_decoded: TransportParameters = TransportParameters.empty;
     try TransportParameters.decode(server_config.transport_parameters, .client, &server_decoded);
     try testing.expectEqual(packet.Version.v2, server_decoded.version_information.?.chosen);
 }

@@ -29,18 +29,21 @@ pub const Error = error{
 
 /// One stream: a sending half, a receiving half, or both.
 pub const Slot = struct {
-    id: u64 = 0,
-    send: ?*SendStream = null,
-    recv: ?*ReceiveStream = null,
+    id: u64,
+    send: ?*SendStream,
+    recv: ?*ReceiveStream,
+
+    /// A slot that names no stream: what a caller resets its storage to.
+    pub const empty: Slot = .{ .id = 0, .send = null, .recv = null };
 };
 
 slots: []Slot,
-len: usize = 0,
+len: usize,
 
 /// The table over the caller's storage. `storage.len` is the capacity and never
 /// changes.
 pub fn init(storage: []Slot) StreamTable {
-    return .{ .slots = storage };
+    return .{ .slots = storage, .len = 0 };
 }
 
 pub fn capacity(self: *const StreamTable) usize {

@@ -53,18 +53,18 @@ pub const Loss = struct {
 max_datagram_size: u32,
 /// Bytes in flight, as reported by `onPacketSent`, `onPacketAcked` and
 /// `onPacketsLost`.
-bytes_in_flight: u64 = 0,
+bytes_in_flight: u64,
 /// The congestion window in bytes (§7.1: "the controller's congestion window in
 /// bytes").
 window: u64,
 /// Slow start while `window < ssthresh`; §7.3.1 starts it at infinity.
-ssthresh: u64 = std.math.maxInt(u64),
+ssthresh: u64,
 /// §7.3.2: "The recovery period aims to limit congestion window reduction to
 /// once per round trip."
 recovery_start: ?Duration = null,
 /// §7.3.3's increase carries its remainder so the window grows by exactly one
 /// datagram per window, rather than drifting low.
-residue: u64 = 0,
+residue: u64,
 
 /// A controller for a path with this maximum datagram size.
 pub fn init(max_datagram_size: u32) Congestion {
@@ -73,10 +73,13 @@ pub fn init(max_datagram_size: u32) Congestion {
     const mds: u64 = max_datagram_size;
     return .{
         .max_datagram_size = max_datagram_size,
+        .bytes_in_flight = 0,
         .window = @min(
             initial_window_packets * mds,
             @max(initial_window_bytes, minimum_window_packets * mds),
         ),
+        .ssthresh = std.math.maxInt(u64),
+        .residue = 0,
     };
 }
 
@@ -316,7 +319,7 @@ test "RFC 9002 §7.3.2, Recovery's loss event halves the window exactly once" {
     const frame = @import("frame.zig");
     const ms = Recovery.ms;
 
-    var estimate: Recovery = .{};
+    var estimate: Recovery = Recovery.init();
     var sent: [16]Recovery.SentPacket = undefined;
     var space = estimate.space(&sent);
     var cc: Congestion = .init(1200);

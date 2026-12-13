@@ -187,6 +187,7 @@ pub const Driver = struct {
 /// It is part of the package rather than the test block because the machine
 /// cannot be run without a driver, and a caller testing its own socket and send
 /// loop against this package needs a handshake that does nothing.
+// ast-grep-ignore: public-struct-field-default -- options bag: a test double a caller fills in
 pub const Stub = struct {
     /// Messages `next` hands out, in order.
     outbox: []const Message = &.{},

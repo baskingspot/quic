@@ -74,16 +74,25 @@ pub const Handle = enum {
 /// same index.
 pub const Slot = struct {
     /// Bumped when a handle is released, so a stale `Stream` names nothing.
-    generation: u32 = 0,
+    generation: u32,
     /// Read waits on it; the receiver broadcasts it when the stream changes.
-    changed: Io.Condition = .init,
-    handle: Handle = .none,
+    changed: Io.Condition,
+    handle: Handle,
     /// A RESET_STREAM the sender owes: `Stream.reset`, `shutdown(.both)`, a
     /// peer's STOP_SENDING, or a lost one.
-    owe_reset: bool = false,
+    owe_reset: bool,
     /// A STOP_SENDING the sender owes: `Stream.stopSending`, `shutdown(.recv)`,
     /// or a lost one.
-    owe_stop: bool = false,
+    owe_stop: bool,
+
+    /// The slot of a stream nobody holds: what a fresh or reclaimed slot is.
+    pub const empty: Slot = .{
+        .generation = 0,
+        .changed = .init,
+        .handle = .none,
+        .owe_reset = false,
+        .owe_stop = false,
+    };
 };
 
 /// One frame this shell composed itself in a 1-RTT packet, which it has to send
@@ -99,8 +108,11 @@ pub const Entry = union(enum) {
 /// The owed frame one sent 1-RTT packet carried, by packet number. Each goes
 /// in a packet of its own, so a record holds one; `entry` null is free.
 pub const Record = struct {
-    packet_number: u64 = 0,
-    entry: ?Entry = null,
+    packet_number: u64,
+    entry: ?Entry,
+
+    /// No frame to resend: the record is free.
+    pub const empty: Record = .{ .packet_number = 0, .entry = null };
 };
 
 /// One stream's two buffers, which the pool hands out and takes back together.
@@ -121,22 +133,22 @@ pub const Pool = struct {
 /// The caller-owned buffers that belong to one connection.
 pub const Storage = struct {
     /// CRYPTO reassembly and replay at each encryption level.
-    crypto: Conn.CryptoStorage = .{},
-    crypto_sent: Conn.CryptoStorage = .{},
+    crypto: Conn.CryptoStorage,
+    crypto_sent: Conn.CryptoStorage,
     /// Scratch for the first Initial's two connection IDs.
-    connection_ids: []u8 = &.{},
-    adopted_id: []u8 = &.{},
+    connection_ids: []u8,
+    adopted_id: []u8,
     /// §17.2.5: where a Retry's token and Source Connection ID are copied, so
     /// they outlive the datagram they arrived in. Empty until a client sets it.
-    retry_storage: []u8 = &.{},
-    original_id: []u8 = &.{},
-    own_id: []u8 = &.{},
-    parameter_bytes: []u8 = &.{},
+    retry_storage: []u8,
+    original_id: []u8,
+    own_id: []u8,
+    parameter_bytes: []u8,
     /// The machine's stream-table slots, entries, and this shell's slots.
-    stream_slots: []StreamTable.Slot = &.{},
+    stream_slots: []StreamTable.Slot,
     /// `attach` sets the entries and shell slots, which have the same length.
-    streams: []Conn.Stream = &.{},
-    slots: []Slot = &.{},
+    streams: []Conn.Stream,
+    slots: []Slot,
     records: []Record,
 };
 
@@ -170,32 +182,32 @@ socket: *Socket,
 /// path, so it is dropped.
 peer: Io.net.IpAddress,
 storage: Storage,
-phase: Phase = .listening,
+phase: Phase,
 /// Meaningful once `phase` is `closed`.
-failure: Failure = error.ConnectionClosed,
+failure: Failure,
 /// This connection's destination connection ID as the socket's table keys it,
 /// or null while it is not in the table.
 route_key: ?u64 = null,
 /// The destination ID of the first Initial, for duplicate-Initial routing.
-initial_id: []const u8 = &.{},
+initial_id: []const u8,
 /// Incremented on reuse, so an old public handle names no later connection.
-generation: u64 = 0,
+generation: u64,
 /// Whether `accept` still owes the application this connection or its failure.
-accept_state: AcceptState = .none,
+accept_state: AcceptState,
 /// The machine, built in place by `begin`. The endpoint owns it beside this
 /// core, and neither moves after `begin`.
 conn: *Conn = undefined,
 recovery_spaces: [3]*Recovery.Space,
 recovery: RecoveryDriver = undefined,
 /// §10.1: when a packet last opened, which restarts the idle timer.
-received_at: Conn.Duration = 0,
+received_at: Conn.Duration,
 /// This endpoint's max_idle_timeout, in nanoseconds; zero is none.
 idle_timeout: Conn.Duration,
 /// How many streams this endpoint has opened, per direction.
-opened: Conn.StreamLimits = .{},
+opened: Conn.StreamLimits,
 pool: Pool,
 /// How many streams the peer has opened, per direction: each took one entry.
-peer_opened: Conn.StreamLimits = .{},
+peer_opened: Conn.StreamLimits,
 /// §4.6: how many streams the peer may have opened and the application not
 /// yet accepted, per direction, which `replenish` keeps it at.
 peer_backlog: Conn.StreamLimits,
@@ -219,17 +231,27 @@ pub fn init(self: *Core, options: Options) void {
     assert(options.socket.storage.scratch.len >= initial_payload_floor);
     assert(options.socket.storage.datagram_out.len > packet_overhead);
     assert(storage.streams.len == storage.slots.len);
-    for (storage.slots) |*slot| slot.* = .{};
-    for (storage.records) |*record| record.* = .{};
+    for (storage.slots) |*slot| slot.* = Slot.empty;
+    for (storage.records) |*record| record.* = Record.empty;
     self.* = .{
         .socket = options.socket,
         .peer = options.peer,
-        .conn = options.conn,
         .storage = storage,
-        .pool = options.pool,
-        .peer_backlog = options.peer_streams,
+        .phase = .listening,
+        .failure = error.ConnectionClosed,
+        .route_key = null,
+        .initial_id = &.{},
+        .generation = 0,
+        .accept_state = .none,
+        .conn = options.conn,
         .recovery_spaces = .{ &options.loss.spaces[0], &options.loss.spaces[1], &options.loss.spaces[2] },
+        .recovery = undefined,
+        .received_at = 0,
         .idle_timeout = options.idle_timeout_ms *| std.time.ns_per_ms,
+        .opened = Conn.StreamLimits.empty,
+        .pool = options.pool,
+        .peer_opened = Conn.StreamLimits.empty,
+        .peer_backlog = options.peer_streams,
     };
     self.recovery = .init(options.loss.shared, &self.recovery_spaces);
 }
@@ -241,8 +263,8 @@ pub fn init(self: *Core, options: Options) void {
 pub fn attach(self: *Core, streams: []Conn.Stream, slots: []Slot) void {
     assert(self.phase == .listening);
     assert(streams.len == slots.len);
-    for (streams) |*entry| entry.* = .{};
-    for (slots) |*slot| slot.* = .{};
+    for (streams) |*entry| entry.* = Conn.Stream.empty;
+    for (slots) |*slot| slot.* = Slot.empty;
     self.storage.streams = streams;
     self.storage.slots = slots;
 }
@@ -256,7 +278,7 @@ pub fn reset(self: *Core, loss: Conn.Loss) void {
         if (entry.send_buffer.len > 0) {
             self.pool.destroy(self.pool.context, .{ .send = entry.send_buffer, .recv = entry.recv_buffer });
         }
-        entry.* = .{};
+        entry.* = Conn.Stream.empty;
     }
     for (self.storage.slots) |*slot| {
         slot.generation +%= 1;
@@ -264,15 +286,15 @@ pub fn reset(self: *Core, loss: Conn.Loss) void {
         slot.owe_reset = false;
         slot.owe_stop = false;
     }
-    for (self.storage.records) |*record| record.* = .{};
+    for (self.storage.records) |*record| record.* = Record.empty;
     self.generation +%= 1;
     self.accept_state = .none;
     self.phase = .listening;
     self.initial_id = &.{};
     self.failure = error.ConnectionClosed;
     self.received_at = 0;
-    self.opened = .{};
-    self.peer_opened = .{};
+    self.opened = Conn.StreamLimits.empty;
+    self.peer_opened = Conn.StreamLimits.empty;
     self.recovery_spaces = .{ &loss.spaces[0], &loss.spaces[1], &loss.spaces[2] };
     self.recovery = .init(loss.shared, &self.recovery_spaces);
 }
@@ -336,7 +358,7 @@ pub fn close(self: *Core, io: Io, code: u64, generation: u64) void {
     // Nothing is a cancelation point while protection is blocked.
     self.flush() catch unreachable;
     if (self.phase == .closed) return;
-    self.sendClose(.{ .error_code = code, .application = true });
+    self.sendClose(.{ .error_code = code, .application = true, .frame_type = 0, .reason = "" });
     self.end(error.ConnectionClosed);
 }
 
@@ -632,7 +654,7 @@ fn onAcked(self: *Core, id: Conn.SpaceId, packets: []const Recovery.SentPacket) 
             },
             .stop_sending => {},
         }
-        self.storage.records[index] = .{};
+        self.storage.records[index] = Record.empty;
     }
     for (self.storage.slots) |*slot| slot.changed.broadcast(self.socket.io);
 }
@@ -841,7 +863,7 @@ fn place(entry: *Conn.Stream, buffers: Buffers) void {
 fn disarm(entry: *Conn.Stream) Buffers {
     assert(!entry.isOpen());
     const buffers: Buffers = .{ .send = entry.send_buffer, .recv = entry.recv_buffer };
-    entry.* = .{};
+    entry.* = Conn.Stream.empty;
     return buffers;
 }
 
@@ -1133,7 +1155,7 @@ fn resend(self: *Core, number: u64, now: Conn.Duration) Failure!void {
     const needed = try self.rewrite(&writer, entry);
     // The record is this frame's only memory of the packet that carried it, so
     // it is cleared only once the frame is sent again or handed back below.
-    self.storage.records[index] = .{};
+    self.storage.records[index] = Record.empty;
     if (!needed) return;
     // §8.1: a packet the budget cannot afford is not sent, and the frame goes
     // back to the slot that owed it rather than to a record no flush reads.
@@ -1204,7 +1226,12 @@ pub fn fail(self: *Core, err: Failure) void {
         // §10.2.2, §10.1, and §6.2: a draining connection, an idle one, and a
         // failed attempt all send nothing.
         error.ConnectionClosed, error.IdleTimeout, error.VersionNegotiation => {},
-        else => self.sendClose(.{ .error_code = self.transportCode(err) }),
+        else => self.sendClose(.{
+            .error_code = self.transportCode(err),
+            .application = false,
+            .frame_type = 0,
+            .reason = "",
+        }),
     }
     self.end(err);
 }
@@ -1425,11 +1452,11 @@ const LossFixture = struct {
     server: Conn = undefined,
     client_stub: quic.handshake.Stub = undefined,
     server_stub: quic.handshake.Stub = undefined,
-    client_loss: Recovery = .{},
-    server_loss: Recovery = .{},
+    client_loss: Recovery = Recovery.init(),
+    server_loss: Recovery = Recovery.init(),
     spaces: [2][3]Recovery.Space = undefined,
     sent: [2][3][8]Recovery.SentPacket = undefined,
-    sent_streams: [2][8]Conn.SentStreams = @splat(@splat(.{})),
+    sent_streams: [2][8]Conn.SentStreams = @splat(@splat(Conn.SentStreams.empty)),
     acked: [8]Recovery.SentPacket = undefined,
     lost: [8]Recovery.SentPacket = undefined,
     send_buffer: [64]u8 = undefined,
@@ -1491,6 +1518,15 @@ const LossFixture = struct {
 
     fn storage(self: *LossFixture) Storage {
         return .{
+            .crypto = Conn.CryptoStorage.empty,
+            .crypto_sent = Conn.CryptoStorage.empty,
+            .connection_ids = &.{},
+            .adopted_id = &.{},
+            .retry_storage = &.{},
+            .original_id = &.{},
+            .own_id = &.{},
+            .parameter_bytes = &.{},
+            .stream_slots = &.{},
             .streams = &self.streams,
             .slots = &self.slots,
             .records = &self.records,
@@ -1533,7 +1569,11 @@ const LossFixture = struct {
         // Each stub stands in for TLS: the same secrets on both ends, and the
         // other end's transport parameters. The server grants one stream of
         // each kind, and a 64-byte window on one.
-        const client_parameters = self.encode(0, .client, .{ .initial_source_connection_id = &self.client_id });
+        const client_parameters = self.encode(0, .client, .{
+            .initial_source_connection_id = &self.client_id,
+            .disable_active_migration = false,
+            .grease_quic_bit = false,
+        });
         const both: quic.handshake.Secrets = .{ .client = &secrets[0], .server = &secrets[1] };
         const app: quic.handshake.Secrets = .{ .client = &secrets[2], .server = &secrets[3] };
         const server_parameters = self.encode(1, .server, .{
@@ -1547,25 +1587,19 @@ const LossFixture = struct {
             .initial_max_stream_data_uni = 64,
             .initial_max_streams_bidi = 1,
             .initial_max_streams_uni = 1,
+            .disable_active_migration = false,
+            .grease_quic_bit = false,
         });
         self.client_stub = .{ .handshake_secrets = both, .app_secrets = app, .peer_parameters = server_parameters };
         self.server_stub = .{ .handshake_secrets = both, .app_secrets = app, .peer_parameters = client_parameters };
 
-        self.streams = .{.{ .send_buffer = &self.send_buffer, .recv_buffer = &self.recv_buffer }};
+        self.streams = .{Conn.Stream.init(&self.send_buffer, &self.recv_buffer, 0)};
         // The server's window is what the client may send it, so the bytes a
         // test writes from the client land in the server's ring. One stream of
         // each kind needs one entry each.
         self.server_streams = .{
-            .{
-                .send_buffer = &self.server_send_buffer,
-                .recv_buffer = &self.server_recv_buffer,
-                .recv_limit_bytes = 64,
-            },
-            .{
-                .send_buffer = &self.server_send_buffer_b,
-                .recv_buffer = &self.server_recv_buffer_b,
-                .recv_limit_bytes = 64,
-            },
+            Conn.Stream.init(&self.server_send_buffer, &self.server_recv_buffer, 64),
+            Conn.Stream.init(&self.server_send_buffer_b, &self.server_recv_buffer_b, 64),
         };
         self.socket.init(.{
             .io = io,
@@ -1585,7 +1619,7 @@ const LossFixture = struct {
             .loss = self.loss(0, &self.client_loss),
             .idle_timeout_ms = 0,
             .pool = no_pool,
-            .peer_streams = .{},
+            .peer_streams = Conn.StreamLimits.empty,
         });
         var config = Conn.clientConfig(&self.server_id, &self.client_id, self.loss(0, &self.client_loss));
         config.tls = self.client_stub.driver();

@@ -191,8 +191,11 @@ pub const Error = protection.Error ||
 /// is owed, which is why deciding is separate from raising here as it is for the
 /// data windows.
 pub const StreamLimits = struct {
-    bidi: u64 = 0,
-    uni: u64 = 0,
+    bidi: u64,
+    uni: u64,
+
+    /// No streams in either direction.
+    pub const empty: StreamLimits = .{ .bidi = 0, .uni = 0 };
 };
 
 /// Where loss recovery's state lives: the caller's, outside the connection.
@@ -259,11 +262,14 @@ pub const stream_frames_per_packet = 4;
 /// own buffer (`replayCrypto`), and the control frames need no record at all:
 /// see `Latest`.
 pub const SentStreams = struct {
-    packet_number: u64 = 0,
+    packet_number: u64,
     /// How many of `frames` are this packet's. Zero is a free record: a packet
     /// with no STREAM frame never takes one.
-    len: u8 = 0,
-    frames: [stream_frames_per_packet]Written = undefined,
+    len: u8,
+    frames: [stream_frames_per_packet]Written,
+
+    /// A record no packet holds.
+    pub const empty: SentStreams = .{ .packet_number = 0, .len = 0, .frames = undefined };
 
     pub fn written(self: *const SentStreams) []const Written {
         assert(self.len <= stream_frames_per_packet);
@@ -318,12 +324,15 @@ pub const Latest = union(enum) {
 /// kinds at once.
 pub const PeerStreamLimits = struct {
     /// initial_max_stream_data_bidi_remote: a stream this endpoint opens.
-    bidi_remote: u64 = 0,
+    bidi_remote: u64,
     /// initial_max_stream_data_bidi_local: a stream the peer opened and this
     /// endpoint sends on.
-    bidi_local: u64 = 0,
+    bidi_local: u64,
     /// initial_max_stream_data_uni: a one-way stream this endpoint opens.
-    uni: u64 = 0,
+    uni: u64,
+
+    /// Nothing the peer opened may be sent on: every limit at zero.
+    pub const empty: PeerStreamLimits = .{ .bidi_remote = 0, .bidi_local = 0, .uni = 0 };
 
     /// The limit for a stream this endpoint opens itself.
     fn forOpening(self: PeerStreamLimits, id: u64) u64 {
@@ -342,12 +351,13 @@ pub const PeerStreamLimits = struct {
 /// looks to learn the idle timeout or the largest datagram the peer accepts.
 /// Durations are nanoseconds, like the rest of this package; the wire carries
 /// milliseconds.
+// ast-grep-ignore: public-struct-field-default -- options bag: `Config.peer`, a caller's limits
 pub const PeerParameters = struct {
     /// initial_max_data: the connection-wide send allowance (§4.1).
     max_data: u64 = 0,
-    stream_data: PeerStreamLimits = .{},
+    stream_data: PeerStreamLimits = PeerStreamLimits.empty,
     /// initial_max_streams_bidi and initial_max_streams_uni (§4.6).
-    max_streams: StreamLimits = .{},
+    max_streams: StreamLimits = StreamLimits.empty,
     /// §5.3 of RFC 9002 bounds a reported ACK delay by this once the handshake
     /// is confirmed.
     max_ack_delay: Duration = 0,
@@ -363,6 +373,10 @@ pub const PeerParameters = struct {
     /// RFC 9287 §3.1: the peer will accept a cleared QUIC bit, so this endpoint
     /// may clear its own once it has this.
     grease_quic_bit: bool = false,
+
+    /// What a peer that sent no parameters has granted: nothing to send with,
+    /// and §18.2's defaults for the fields that describe the peer itself.
+    pub const defaults: PeerParameters = fromDecoded(&TransportParameters.empty);
 
     /// Apply the defaults of §18.2 to what a peer sent.
     ///
@@ -394,6 +408,7 @@ pub const PeerParameters = struct {
     }
 };
 
+// ast-grep-ignore: public-struct-field-default -- options bag: a caller passes it to `Conn.init`
 pub const Config = struct {
     role: Role,
     /// The version this connection speaks (RFC 9369). It selects the Initial
@@ -488,7 +503,7 @@ pub const Config = struct {
     /// Reassembly storage for the CRYPTO stream at each level (§19.6). The
     /// caller sizes it for the largest handshake it expects; a frame that would
     /// reach past what it holds is `error.NoSpace`.
-    crypto: CryptoStorage = .{},
+    crypto: CryptoStorage = CryptoStorage.empty,
     /// Where the CRYPTO bytes this endpoint sends are kept, per level, so a lost
     /// handshake packet can be re-sent (§13.3) and a space can be replayed. The
     /// caller sets the capacity; a message that does not fit is `error.NoSpace`
@@ -497,7 +512,7 @@ pub const Config = struct {
     /// peer's handshake outgrows its buffer. That failure is fatal by design:
     /// there is no retry to make, because the driver's message has already been
     /// taken.
-    crypto_sent: CryptoStorage = .{},
+    crypto_sent: CryptoStorage = CryptoStorage.empty,
     /// The streams this endpoint can hold: the table's slots and the storage
     /// behind them, in the same order. Their length is the stream limit the
     /// machine advertises, so a peer that opens one more is `error.StreamLimit`
@@ -695,21 +710,45 @@ pub fn clientConfig(
 /// neither knows, and `Conn.init` asserts it with `streamsOverlap`.
 pub const Stream = struct {
     /// Where the send half's bytes live.
-    send_buffer: []u8 = "",
+    send_buffer: []u8,
     /// The ring the receive half reassembles into. It must be at least as large
     /// as `limit`, which `Conn.init` asserts: a ring smaller than the window it
     /// advertises is a caller misconfiguration, and catching it there beats a
     /// peer's frame turning into `error.NoSpace` two layers away (§2.2, §4.1).
-    recv_buffer: []u8 = "",
+    recv_buffer: []u8,
     /// §4.1: the per-stream limit this endpoint advertises. A count of bytes,
     /// not the name it shares with `Config.receive_limit`, which is the
     /// connection's.
-    recv_limit_bytes: u64 = 0,
-    send: SendStream = undefined,
-    recv: ReceiveStream = undefined,
-    halves: Halves = .unused,
+    recv_limit_bytes: u64,
+    send: SendStream,
+    recv: ReceiveStream,
+    halves: Halves,
     /// §13.3: the packet carrying this stream's newest MAX_STREAM_DATA.
-    max_stream_data: Latest = .idle,
+    max_stream_data: Latest,
+
+    /// A slotted stream with its buffers and window, and neither half open.
+    pub fn init(send_buffer: []u8, recv_buffer: []u8, recv_limit_bytes: u64) Stream {
+        return .{
+            .send_buffer = send_buffer,
+            .recv_buffer = recv_buffer,
+            .recv_limit_bytes = recv_limit_bytes,
+            .send = undefined,
+            .recv = undefined,
+            .halves = .unused,
+            .max_stream_data = .idle,
+        };
+    }
+
+    /// A slot that holds no stream and points at no buffer.
+    pub const empty: Stream = .{
+        .send_buffer = "",
+        .recv_buffer = "",
+        .recv_limit_bytes = 0,
+        .send = undefined,
+        .recv = undefined,
+        .halves = .unused,
+        .max_stream_data = .idle,
+    };
 
     /// Which halves a slot holds. Exhaustive on purpose: `send` is only valid
     /// when this says so, and a boolean pair could disagree with the slot the
@@ -739,9 +778,12 @@ pub const Stream = struct {
 /// level's received CRYPTO data is reassembled and `Config.crypto_sent` is where
 /// the bytes this endpoint sent are kept for §13.3.
 pub const CryptoStorage = struct {
-    initial: []u8 = "",
-    handshake: []u8 = "",
-    app: []u8 = "",
+    initial: []u8,
+    handshake: []u8,
+    app: []u8,
+
+    /// No room at any level: a caller that keeps no CRYPTO bytes at all.
+    pub const empty: CryptoStorage = .{ .initial = "", .handshake = "", .app = "" };
 };
 
 /// The CRYPTO bytes one encryption level has sent, in the caller's storage.
@@ -751,15 +793,18 @@ pub const CryptoStorage = struct {
 /// they start at. Since the machine writes them in order from zero, `sent` is
 /// both the count and the offset of the next byte to send.
 pub const SentCrypto = struct {
-    bytes: []u8 = "",
+    bytes: []u8,
     /// The bytes kept from the driver's messages, and the offset of the next
     /// byte to take from it. They are copied in whole before any of them is
     /// sent, so a message larger than one packet goes out over several.
-    len: u32 = 0,
+    len: u32,
     /// Wire offset of the next byte to send. At most `len`, and behind it
     /// while a message is only partly sent; only bytes at or below it were on
     /// the wire, which is what a replay may re-send.
-    sent: u32 = 0,
+    sent: u32,
+
+    /// Nothing kept: no buffer, and nothing of it sent.
+    pub const empty: SentCrypto = .{ .bytes = "", .len = 0, .sent = 0 };
 };
 
 pub const Opened = struct {
@@ -800,16 +845,25 @@ pub const StreamEvent = struct {
     stream_id: u64,
     /// The contiguous run from the read point grew, so a read now returns bytes
     /// it would not have returned before.
-    readable: bool = false,
+    readable: bool,
     /// The peer's FIN is known and this packet supplied the last byte of it, so
     /// the stream is Data Recvd and a read runs to the final size.
-    finished: bool = false,
+    finished: bool,
     /// §3.2: the peer reset the stream, so the receive half is Reset Recvd and
     /// the application reads the code with `ReceiveStream.readReset`.
-    reset: bool = false,
+    reset: bool,
     /// §3.5: the peer asked this endpoint to stop sending, and the sending half
     /// is now Reset Sent. The caller owes a RESET_STREAM with this code.
-    reset_owed: ?u64 = null,
+    reset_owed: ?u64,
+
+    /// Nothing changed that the application could see.
+    pub const empty: StreamEvent = .{
+        .stream_id = 0,
+        .readable = false,
+        .finished = false,
+        .reset = false,
+        .reset_owed = null,
+    };
 };
 
 /// One packet number space: its keys, its counters, and the ranges it has
@@ -828,14 +882,14 @@ pub const Space = struct {
     /// stands, so the address a caller's `RecoveryDriver` holds stays valid even
     /// when the space itself is gone.
     recovery: *Recovery.Space,
-    next_packet_number: u64 = 0,
-    largest_received: ?u64 = null,
+    next_packet_number: u64,
+    largest_received: ?u64,
     /// The largest packet number an ACK has been sent for, so a machine does
     /// not acknowledge the same thing twice.
-    acked_through: ?u64 = null,
+    acked_through: ?u64,
     /// Received packet numbers, descending and merged, for the ACK frame.
-    ranges: [range_capacity]Range = undefined,
-    range_count: u4 = 0,
+    ranges: [range_capacity]Range,
+    range_count: u4,
 
     pub fn ackOwed(self: *const Space) bool {
         return self.range_count != 0 and self.acked_through != self.largest_received;
@@ -905,12 +959,12 @@ role: Role,
 /// negotiation, which changes versions inside one connection (§2.3), is not
 /// implemented; the Version Negotiation packet path is §2.1's incompatible
 /// negotiation, and §2.4 makes that a second connection.
-version: packet.Version = .v1,
+version: packet.Version,
 /// RFC 9368 §4: this attempt exists because of a Version Negotiation packet.
-version_negotiated: bool = false,
+version_negotiated: bool,
 /// §10.2: where this connection is in its life. A packet that arrives after the
 /// close is `error.Closed`, processed no further.
-state: State = .open,
+state: State,
 /// Where this connection was first used, for the move assertion.
 ///
 /// A caller builds a `RecoveryDriver` over `&conn.app.?.recovery` and the other
@@ -939,20 +993,20 @@ connection_id_storage: []u8,
 /// Whether a server has named this endpoint. §7.2: only the first Initial (or
 /// a Retry) changes the client's destination, and a later long header with a
 /// different Source Connection ID is discarded, not adopted.
-named: bool = false,
+named: bool,
 /// §4.1.2 of RFC 9001: a client's handshake is confirmed when a HANDSHAKE_DONE
 /// frame arrives, which is the machine's fact alone. A server's is confirmed
 /// when its TLS handshake completes, which is the driver's.
-handshake_done: bool = false,
+handshake_done: bool,
 /// §19.20: a server has sent its HANDSHAKE_DONE frame at least once.
-confirmation_sent: bool = false,
+confirmation_sent: bool,
 /// §13.3: the packet carrying the newest HANDSHAKE_DONE. A loss of it makes the
 /// frame owed again, until one copy is acknowledged.
-confirmation: Latest = .idle,
+confirmation: Latest,
 /// §13.3: the packets carrying the newest MAX_DATA, and the newest MAX_STREAMS
 /// of each direction.
-max_data_latest: Latest = .idle,
-max_streams_latest: struct { bidi: Latest = .idle, uni: Latest = .idle } = .{},
+max_data_latest: Latest,
+max_streams_latest: struct { bidi: Latest, uni: Latest },
 /// §6.2 and §17.2.5.2: the client's memory of what the server has said, which
 /// is what decides whether a Version Negotiation or a Retry still counts. Absent
 /// on a server, which never has to remember either.
@@ -968,19 +1022,19 @@ peer: ?PeerParameters = null,
 /// §7.3: the Source Connection ID of the Retry this client accepted, copied into
 /// `retry_storage`, which the server's `retry_source_connection_id` must echo.
 /// Empty without a Retry, and `attempt` is what says whether there was one.
-retry_source_connection_id: []const u8 = "",
+retry_source_connection_id: []const u8,
 /// §4.1: the peer's initial per-stream limits, which every `SendStream` is born
 /// with.
-send_streams: PeerStreamLimits = .{},
+send_streams: PeerStreamLimits,
 /// The peer's `max_ack_delay`, which bounds a reported delay once the handshake
 /// is confirmed (§5.3 of RFC 9002).
-max_ack_delay: Duration = 0,
+max_ack_delay: Duration,
 /// §8.1: the bytes every datagram this endpoint has received added up to, and
 /// the bytes it has sent. The pair is what the three-times budget is measured
 /// from, so each is counted where the bytes cross the boundary: once per
 /// datagram by `onDatagramReceived`, and per packet by `sealFrames`.
-bytes_received: u64 = 0,
-bytes_sent: u64 = 0,
+bytes_received: u64,
+bytes_sent: u64,
 /// §6.2.1 of RFC 9002: a client that has not seen its peer validate its address
 /// keeps its PTO backoff across acknowledgments. The machine flips this when it
 /// processes a Handshake packet (§8.1); the caller flips it for a token.
@@ -1003,13 +1057,13 @@ transport_parameters: []const u8,
 /// clear the QUIC bit and `locate` must accept it. Mirrors one field of the
 /// parameters in `transport_parameters`, which are encoded bytes and cannot be
 /// read here.
-grease_quic_bit: bool = false,
+grease_quic_bit: bool,
 /// RFC 9287 §3.1: this endpoint is willing to clear its own QUIC bit. Whether it
 /// does is `clearsQuicBit`, because the peer has to have offered it first.
-grease_outbound: bool = false,
+grease_outbound: bool,
 /// Whether the driver has them. Two states, and the transition happens once:
 /// they are handed over before the driver may produce a message (§8.2).
-parameters: Parameters = .pending,
+parameters: Parameters,
 /// CRYPTO reassembly per level, over the caller's storage, indexed by
 /// `SpaceId`.
 crypto: [3]CryptoStream,
@@ -1030,12 +1084,12 @@ streams_advertised: StreamLimits,
 /// ordinals. An id below it was created at some point; one at or above it never
 /// was. `closeStream` frees a slot and the machine keeps no record of the id, so
 /// this is the only memory of a stream that is gone.
-opened_local: StreamLimits = .{},
+opened_local: StreamLimits,
 /// §4.6: how many streams the peer has permitted this endpoint to open, per
 /// direction, counting closed ones. MAX_STREAMS raises it and nothing lowers it.
-peer_max_streams: StreamLimits = .{},
+peer_max_streams: StreamLimits,
 /// Whether the driver has them yet. One call, before the first flight.
-transport_parameters_set: bool = false,
+transport_parameters_set: bool,
 
 /// Whether the connection is still at the address it was first used from.
 ///
@@ -1084,6 +1138,7 @@ pub fn init(config: Config) Conn {
         .role = config.role,
         .version = config.version,
         .version_negotiated = config.version_negotiated,
+        .state = .open,
         // §6.2: the attempt is built around the Destination Connection ID the
         // first Initial carried, because that is what a Retry's tag covers
         // (§5.8 of RFC 9001). A server never needs it.
@@ -1100,7 +1155,18 @@ pub fn init(config: Config) Conn {
         .token = config.token,
         .retry_storage = config.retry_storage,
         .connection_id_storage = config.connection_id_storage,
+        .named = false,
+        .handshake_done = false,
+        .confirmation_sent = false,
+        .confirmation = .idle,
+        .max_data_latest = .idle,
+        .max_streams_latest = .{ .bidi = .idle, .uni = .idle },
         .peer_address_validated = config.peer_address_validated,
+        .retry_source_connection_id = "",
+        .send_streams = PeerStreamLimits.empty,
+        .max_ack_delay = 0,
+        .bytes_received = 0,
+        .bytes_sent = 0,
         .tls = config.tls,
         .transport_parameters = config.transport_parameters,
         .crypto = .{
@@ -1109,9 +1175,9 @@ pub fn init(config: Config) Conn {
             .init(config.crypto.app),
         },
         .crypto_sent = .{
-            .{ .bytes = config.crypto_sent.initial },
-            .{ .bytes = config.crypto_sent.handshake },
-            .{ .bytes = config.crypto_sent.app },
+            .{ .bytes = config.crypto_sent.initial, .len = 0, .sent = 0 },
+            .{ .bytes = config.crypto_sent.handshake, .len = 0, .sent = 0 },
+            .{ .bytes = config.crypto_sent.app, .len = 0, .sent = 0 },
         },
         .stream_table = .init(config.stream_slots),
         .streams = config.streams,
@@ -1125,6 +1191,10 @@ pub fn init(config: Config) Conn {
             .bidi = config.max_streams_bidi,
             .uni = config.max_streams_uni,
         },
+        .parameters = .pending,
+        .opened_local = StreamLimits.empty,
+        .peer_max_streams = StreamLimits.empty,
+        .transport_parameters_set = false,
         .initial = .{
             .send_keys = if (config.role == .client) client else server,
             .receive_keys = if (config.role == .client) server else client,
@@ -1132,6 +1202,11 @@ pub fn init(config: Config) Conn {
             // returning this value is safe. That is the whole reason `Loss`
             // exists.
             .recovery = placeAllRecovery(config.loss),
+            .next_packet_number = 0,
+            .largest_received = null,
+            .acked_through = null,
+            .ranges = undefined,
+            .range_count = 0,
         },
     };
     if (config.peer) |peer| conn.adopt(peer);
@@ -1200,7 +1275,11 @@ fn clear(self: *Conn, id: SpaceId) void {
     }
     // The storage is the caller's; what goes is both cursors, so a level that
     // comes back — a rebuilt Initial after a Retry — starts at offset zero.
-    self.crypto_sent[@backingInt(id)] = .{ .bytes = self.crypto_sent[@backingInt(id)].bytes };
+    self.crypto_sent[@backingInt(id)] = .{
+        .bytes = self.crypto_sent[@backingInt(id)].bytes,
+        .len = 0,
+        .sent = 0,
+    };
 }
 
 /// Drop every 1-RTT sent record: the STREAM ranges and the newest-copy stamps.
@@ -1208,7 +1287,7 @@ fn forgetSent(self: *Conn) void {
     for (self.loss.sent_streams) |*record| record.len = 0;
     self.confirmation = .idle;
     self.max_data_latest = .idle;
-    self.max_streams_latest = .{};
+    self.max_streams_latest = .{ .bidi = .idle, .uni = .idle };
     for (self.streams) |*entry| entry.max_stream_data = .idle;
 }
 
@@ -1670,7 +1749,7 @@ fn freeRecord(self: *Conn) ?*SentStreams {
 /// for a delay that never fits, and a saturated delay is one that is never
 /// subtracted from the sample (§5.3).
 fn ackDelay(self: *const Conn, delay: u64) Duration {
-    const exponent = (self.peer orelse PeerParameters{}).ack_delay_exponent;
+    const exponent = (self.peer orelse PeerParameters.defaults).ack_delay_exponent;
     const factor = @as(u64, 1) << @intCast(exponent);
     const microseconds = delay *| factor;
     return microseconds *| std.time.ns_per_us;
@@ -1771,10 +1850,10 @@ pub const Datagram = struct {
     /// space with no keys yet, or bytes with no readable end. Bounded by the
     /// datagram: the smallest packet is over twenty bytes (§17.2), so a 65527
     /// byte datagram cannot reach the `u16` limit, and `next` asserts it.
-    dropped: u16 = 0,
+    dropped: u16,
 
     pub fn init(bytes: []u8) Datagram {
-        return .{ .bytes = bytes, .cursor = .init(bytes) };
+        return .{ .bytes = bytes, .cursor = .init(bytes), .dropped = 0 };
     }
 
     /// The next packet that opened, or null when there is nothing left to
@@ -1896,7 +1975,7 @@ fn adoptPeer(self: *Conn, tls: seam.Driver) Error!void {
         .client => .client,
         .server => .server,
     };
-    var decoded: TransportParameters = .{};
+    var decoded: TransportParameters = TransportParameters.empty;
     TransportParameters.decode(bytes, reader, &decoded) catch return error.TransportParameter;
     try self.checkIdentity(&decoded);
     try self.checkVersionInformation(&decoded);
@@ -1982,7 +2061,7 @@ fn ownVersionInformation(self: *const Conn) ?TransportParameters.VersionInformat
         .client => .server,
         .server => .client,
     };
-    var decoded: TransportParameters = .{};
+    var decoded: TransportParameters = TransportParameters.empty;
     TransportParameters.decode(self.transport_parameters, reader, &decoded) catch return null;
     return decoded.version_information;
 }
@@ -2012,7 +2091,7 @@ fn ownParametersAgree(self: *const Conn) bool {
         .client => .server,
         .server => .client,
     };
-    var decoded: TransportParameters = .{};
+    var decoded: TransportParameters = TransportParameters.empty;
     TransportParameters.decode(self.transport_parameters, reader, &decoded) catch return false;
 
     // RFC 9287 §3: advertising `grease_quic_bit` and accepting a clear QUIC bit
@@ -2046,7 +2125,7 @@ fn maxDatagramFrameSize(self: *const Conn) u64 {
         .client => .server,
         .server => .client,
     };
-    var decoded: TransportParameters = .{};
+    var decoded: TransportParameters = TransportParameters.empty;
     TransportParameters.decode(self.transport_parameters, reader, &decoded) catch return 0;
     return decoded.maxDatagramFrameSize();
 }
@@ -2296,6 +2375,11 @@ fn installSpace(
         .send_keys = if (self.role == .client) client else server,
         .receive_keys = if (self.role == .client) server else client,
         .recovery = placeRecovery(self.loss, id),
+        .next_packet_number = 0,
+        .largest_received = null,
+        .acked_through = null,
+        .ranges = undefined,
+        .range_count = 0,
     };
     switch (id) {
         // Initial keys are derived from the connection ID in `init`, and a
@@ -2701,6 +2785,8 @@ fn onStreamFrame(
         .stream_id = frame_stream.id,
         .readable = entry.recv.contiguous_end > readable_before,
         .finished = entry.recv.state == .data_recvd and !done_before,
+        .reset = false,
+        .reset_owed = null,
     };
     // A frame that only filled a gap beyond the read point, or repeated bytes,
     // changes no answer the application can see yet.
@@ -2739,7 +2825,10 @@ fn onResetStream(
 
     try noteStreamEvent(stream_events, stream_count, .{
         .stream_id = reset.stream_id,
+        .readable = false,
+        .finished = false,
         .reset = true,
+        .reset_owed = null,
     });
 }
 
@@ -2914,6 +3003,9 @@ fn onStopSending(
     if (!owed) return;
     try noteStreamEvent(stream_events, stream_count, .{
         .stream_id = stop.stream_id,
+        .readable = false,
+        .finished = false,
+        .reset = false,
         .reset_owed = stop.error_code,
     });
 }
@@ -3112,7 +3204,7 @@ pub fn writeStreams(self: *Conn, packing: Packing) Error!?Packet {
 
     const length = try self.writeFrames(.app, packer.writer.written(), packing.out, .data(packing.now));
     const frames = packing.written[0..packer.count];
-    record.* = .{ .packet_number = number, .len = @intCast(frames.len) };
+    record.* = .{ .packet_number = number, .len = @intCast(frames.len), .frames = undefined };
     @memcpy(record.frames[0..frames.len], frames);
     return .{
         .length = length,
@@ -3533,6 +3625,10 @@ fn rekeyInitial(self: *Conn, destination_connection_id: []const u8) void {
         .receive_keys = if (self.role == .client) server else client,
         .recovery = placeRecovery(self.loss, .initial),
         .next_packet_number = next_packet_number,
+        .largest_received = null,
+        .acked_through = null,
+        .ranges = undefined,
+        .range_count = 0,
     };
 }
 
@@ -3880,12 +3976,12 @@ pub const Close = struct {
     error_code: u64,
     /// §19.19's two frame types: 0x1d is the application's, and it has no frame
     /// type field because an application error cannot name a transport frame.
-    application: bool = false,
+    application: bool,
     /// §19.19: the frame type that triggered a transport close, or 0 when the
     /// caller cannot say which one it was.
-    frame_type: u64 = 0,
+    frame_type: u64,
     /// Diagnostic text for the peer's log. This machine never reads it back.
-    reason: []const u8 = "",
+    reason: []const u8,
 };
 
 /// Seal a packet carrying one CONNECTION_CLOSE frame, and put the connection in
@@ -4088,7 +4184,7 @@ test "RFC 9000 §13.3, sent CRYPTO bytes are kept and the replay is idempotent" 
         .source_connection_id = &.{0x97},
         .tls = stub.driver(),
         .transport_parameters = identityParameters(.client, &dcid, &.{0x97}),
-        .crypto_sent = .{ .initial = &sent_initial, .handshake = &sent_handshake },
+        .crypto_sent = .{ .initial = &sent_initial, .handshake = &sent_handshake, .app = "" },
     });
 
     var frames: [1400]u8 = undefined;
@@ -4251,7 +4347,7 @@ test "RFC 9000 §13.3, a handshake message is sent in chunks the cap allows" {
         .source_connection_id = &.{0xa7},
         .tls = stub.driver(),
         .transport_parameters = identityParameters(.client, &dcid, &.{0xa7}),
-        .crypto_sent = .{ .handshake = &sent },
+        .crypto_sent = .{ .initial = "", .handshake = &sent, .app = "" },
     });
 
     var frames: [1400]u8 = undefined;
@@ -4330,7 +4426,7 @@ test "RFC 9000 §13.3, an uncapped message larger than a datagram goes out in pa
         .source_connection_id = &.{ 0xbc, 0xbd },
         .tls = stub.driver(),
         .transport_parameters = identityParameters(.client, &dcid, &.{ 0xbc, 0xbd }),
-        .crypto_sent = .{ .handshake = &sent },
+        .crypto_sent = .{ .initial = "", .handshake = &sent, .app = "" },
     });
 
     var frames: [1500]u8 = undefined;
@@ -4388,7 +4484,7 @@ test "RFC 9000 §13.3, a chunk that cannot be built leaves the cursor where it w
         .source_connection_id = &.{0xb7},
         .tls = stub.driver(),
         .transport_parameters = identityParameters(.client, &dcid, &.{0xb7}),
-        .crypto_sent = .{ .handshake = &sent },
+        .crypto_sent = .{ .initial = "", .handshake = &sent, .app = "" },
     });
 
     var frames: [1400]u8 = undefined;
@@ -4425,7 +4521,7 @@ test "RFC 9000 §14.1, a cap that cannot pay for an Initial sends nothing" {
         .source_connection_id = &.{0xc7},
         .tls = stub.driver(),
         .transport_parameters = identityParameters(.client, &dcid, &.{0xc7}),
-        .crypto_sent = .{ .initial = &sent },
+        .crypto_sent = .{ .initial = &sent, .handshake = "", .app = "" },
     });
 
     var frames: [1400]u8 = undefined;
@@ -4492,11 +4588,17 @@ test "RFC 9000 §8.1, a cap that cannot hold a packet's frames leaves them owed"
     // end either way.
     try testing.expectEqual(
         @as(?u32, null),
-        try client.close(.{ .error_code = 0 }, &close_frames, &datagram, 1, 0),
+        try client.close(
+            .{ .error_code = 0, .application = false, .frame_type = 0, .reason = "" },
+            &close_frames,
+            &datagram,
+            1,
+            0,
+        ),
     );
     try testing.expectEqual(State.open, client.state);
     try testing.expect((try client.close(
-        .{ .error_code = 0 },
+        .{ .error_code = 0, .application = false, .frame_type = 0, .reason = "" },
         &close_frames,
         &datagram,
         @intCast(datagram.len),
@@ -4528,7 +4630,7 @@ test "RFC 9000 §14.1, an Initial datagram is expanded to 1200 bytes" {
         .source_connection_id = &.{0x97},
         .tls = stub.driver(),
         .transport_parameters = identityParameters(.client, &dcid, &.{0x97}),
-        .crypto_sent = .{ .initial = &sent_initial, .handshake = &sent_handshake },
+        .crypto_sent = .{ .initial = &sent_initial, .handshake = &sent_handshake, .app = "" },
     });
 
     var frames: [1400]u8 = undefined;
@@ -4564,7 +4666,7 @@ test "RFC 9000 §14.1, a scratch buffer too small for the padding is NoSpace" {
         .source_connection_id = &.{0x9a},
         .tls = stub.driver(),
         .transport_parameters = identityParameters(.client, &dcid, &.{0x9a}),
-        .crypto_sent = .{ .initial = &sent_initial, .handshake = &sent_handshake },
+        .crypto_sent = .{ .initial = &sent_initial, .handshake = &sent_handshake, .app = "" },
     });
 
     // The padding lives in the frames scratch, so a scratch sized for the
@@ -4593,7 +4695,7 @@ test "RFC 9000 §20.1, a CRYPTO send buffer too small refuses the message" {
         .source_connection_id = &.{0x99},
         .tls = stub.driver(),
         .transport_parameters = identityParameters(.client, &dcid, &.{0x99}),
-        .crypto_sent = .{ .initial = &sent_initial },
+        .crypto_sent = .{ .initial = &sent_initial, .handshake = "", .app = "" },
     });
 
     var frames: [128]u8 = undefined;
@@ -4661,7 +4763,7 @@ test "RFC 9000 §17.2.5.3, a Retry rekeys the Initial space and keeps its packet
         .source_connection_id = &client_scid,
         .tls = stub.driver(),
         .transport_parameters = identityParameters(.client, &dcid, &client_scid),
-        .crypto_sent = .{ .initial = &sent_initial },
+        .crypto_sent = .{ .initial = &sent_initial, .handshake = "", .app = "" },
         .retry_storage = &retry_storage,
     });
 
@@ -4769,7 +4871,7 @@ test "RFC 9287 §3, a clear QUIC bit on a Retry is ignored unless we advertised"
         .original_destination_connection_id = &dcid,
         .destination_connection_id = &dcid,
         .source_connection_id = &client_scid,
-        .crypto_sent = .{ .initial = &initial_storage },
+        .crypto_sent = .{ .initial = &initial_storage, .handshake = "", .app = "" },
         .retry_storage = &quiet_storage,
     });
     try testing.expectEqual(
@@ -4790,7 +4892,7 @@ test "RFC 9287 §3, a clear QUIC bit on a Retry is ignored unless we advertised"
         .original_destination_connection_id = &dcid,
         .destination_connection_id = &dcid,
         .source_connection_id = &client_scid,
-        .crypto_sent = .{ .initial = &initial_storage },
+        .crypto_sent = .{ .initial = &initial_storage, .handshake = "", .app = "" },
         .retry_storage = &greasing_storage,
         .grease_quic_bit = true,
     });
@@ -4876,7 +4978,7 @@ test "RFC 9000 §4.6, a finished stream returns its credit as MAX_STREAMS" {
     const dcid = [_]u8{0xc1};
     var ring: [64]u8 = undefined;
     var slots: [2]StreamTable.Slot = undefined;
-    var streams: [2]Conn.Stream = .{ .{ .recv_buffer = &ring, .recv_limit_bytes = 64 }, .{} };
+    var streams: [2]Conn.Stream = .{ Conn.Stream.init("", &ring, 64), Conn.Stream.empty };
     var client_loss: LossTables = .{};
     var client: Conn = .init(.{
         .role = .client,
@@ -4965,8 +5067,8 @@ test "RFC 9000 §4.6, closing a stream this endpoint opened grants no credit" {
     var ring: [64]u8 = undefined;
     var slots: [2]StreamTable.Slot = undefined;
     var streams: [2]Conn.Stream = .{
-        .{ .send_buffer = &send_buffer, .recv_buffer = &ring, .recv_limit_bytes = 64 },
-        .{},
+        Conn.Stream.init(&send_buffer, &ring, 64),
+        Conn.Stream.empty,
     };
     var loss: LossTables = .{};
     var client: Conn = .init(.{
@@ -4977,7 +5079,13 @@ test "RFC 9000 §4.6, closing a stream this endpoint opened grants no credit" {
         .source_connection_id = &.{0xc4},
         .stream_slots = &slots,
         .streams = &streams,
-        .peer = .{ .max_data = 64, .stream_data = .{ .uni = 64 }, .max_streams = .{ .bidi = 8, .uni = 8 } },
+        .peer = .{
+            .max_data = 64,
+
+            .stream_data = .{ .bidi_remote = 0, .bidi_local = 0, .uni = 64 },
+
+            .max_streams = .{ .bidi = 8, .uni = 8 },
+        },
         .max_streams_bidi = 1,
     });
 
@@ -5225,15 +5333,15 @@ test "RFC 9000 §19.8, a packed packet reports its number and the frames it carr
     var client_ring_b: [64]u8 = undefined;
     var client_slots: [2]StreamTable.Slot = undefined;
     var client_streams: [2]Conn.Stream = .{
-        .{ .send_buffer = &client_send_a, .recv_buffer = &client_ring, .recv_limit_bytes = 64 },
-        .{ .send_buffer = &client_send_b, .recv_buffer = &client_ring_b, .recv_limit_bytes = 64 },
+        Conn.Stream.init(&client_send_a, &client_ring, 64),
+        Conn.Stream.init(&client_send_b, &client_ring_b, 64),
     };
     var server_ring: [64]u8 = undefined;
     var server_ring_b: [64]u8 = undefined;
     var server_slots: [2]StreamTable.Slot = undefined;
     var server_streams: [2]Conn.Stream = .{
-        .{ .recv_buffer = &server_ring, .recv_limit_bytes = 64 },
-        .{ .recv_buffer = &server_ring_b, .recv_limit_bytes = 64 },
+        Conn.Stream.init("", &server_ring, 64),
+        Conn.Stream.init("", &server_ring_b, 64),
     };
 
     var client_loss: LossTables = .{};
@@ -5247,7 +5355,7 @@ test "RFC 9000 §19.8, a packed packet reports its number and the frames it carr
         .streams = &client_streams,
         .peer = .{
             .max_data = 64,
-            .stream_data = .{ .bidi_remote = 64, .bidi_local = 64 },
+            .stream_data = .{ .bidi_remote = 64, .bidi_local = 64, .uni = 0 },
             .max_streams = .{ .bidi = 8, .uni = 8 },
         },
     });
@@ -5327,7 +5435,7 @@ test "RFC 9000 §13.2.1, an ACK-only packet owes no acknowledgment" {
     var client_ring: [64]u8 = undefined;
     var client_slots: [1]StreamTable.Slot = undefined;
     var client_streams: [1]Conn.Stream = .{
-        .{ .send_buffer = &client_send, .recv_buffer = &client_ring, .recv_limit_bytes = 64 },
+        Conn.Stream.init(&client_send, &client_ring, 64),
     };
     var client_loss: LossTables = .{};
     var client: Conn = .init(.{
@@ -5341,14 +5449,14 @@ test "RFC 9000 §13.2.1, an ACK-only packet owes no acknowledgment" {
         .receive_limit = 1024,
         .peer = .{
             .max_data = 64,
-            .stream_data = .{ .bidi_remote = 64, .bidi_local = 64 },
+            .stream_data = .{ .bidi_remote = 64, .bidi_local = 64, .uni = 0 },
             .max_streams = .{ .bidi = 8, .uni = 8 },
         },
     });
     var server_ring: [64]u8 = undefined;
     var server_slots: [1]StreamTable.Slot = undefined;
     var server_streams: [1]Conn.Stream = .{
-        .{ .recv_buffer = &server_ring, .recv_limit_bytes = 64 },
+        Conn.Stream.init("", &server_ring, 64),
     };
     var server_loss: LossTables = .{};
     var server: Conn = .init(.{
@@ -5405,8 +5513,8 @@ test "RFC 9000 §4.1, a packet that fits part of an offer says where to resume" 
     var ring: [64]u8 = undefined;
     var slots: [2]StreamTable.Slot = undefined;
     var streams: [2]Conn.Stream = .{
-        .{ .send_buffer = &send_buffer, .recv_buffer = &ring, .recv_limit_bytes = 64 },
-        .{},
+        Conn.Stream.init(&send_buffer, &ring, 64),
+        Conn.Stream.empty,
     };
     var loss: LossTables = .{};
     var client: Conn = .init(.{
@@ -5419,7 +5527,7 @@ test "RFC 9000 §4.1, a packet that fits part of an offer says where to resume" 
         .streams = &streams,
         .peer = .{
             .max_data = 64,
-            .stream_data = .{ .bidi_remote = 64, .bidi_local = 64 },
+            .stream_data = .{ .bidi_remote = 64, .bidi_local = 64, .uni = 0 },
             .max_streams = .{ .bidi = 8, .uni = 8 },
         },
     });
@@ -5481,8 +5589,8 @@ test "RFC 9000 §4.1, a window with no room is a different answer from a used on
     var ring: [64]u8 = undefined;
     var slots: [2]StreamTable.Slot = undefined;
     var streams: [2]Conn.Stream = .{
-        .{ .send_buffer = &send_buffer, .recv_buffer = &ring, .recv_limit_bytes = 64 },
-        .{},
+        Conn.Stream.init(&send_buffer, &ring, 64),
+        Conn.Stream.empty,
     };
     var loss: LossTables = .{};
     var client: Conn = .init(.{
@@ -5495,7 +5603,7 @@ test "RFC 9000 §4.1, a window with no room is a different answer from a used on
         .streams = &streams,
         .peer = .{
             .max_data = 64,
-            .stream_data = .{ .bidi_remote = 64, .bidi_local = 64 },
+            .stream_data = .{ .bidi_remote = 64, .bidi_local = 64, .uni = 0 },
             .max_streams = .{ .bidi = 8, .uni = 8 },
         },
     });
@@ -5537,12 +5645,12 @@ test "RFC 9000 §4.1, a window with no room is a different answer from a used on
 /// every `Conn` in this file is built the way a caller must build one, including
 /// the three tables `Recovery.Space` records into.
 const LossTables = struct {
-    shared: Recovery = .{},
+    shared: Recovery = Recovery.init(),
     spaces: [3]Recovery.Space = undefined,
     sent_initial: [16]Recovery.SentPacket = undefined,
     sent_handshake: [16]Recovery.SentPacket = undefined,
     sent_app: [16]Recovery.SentPacket = undefined,
-    sent_streams: [16]SentStreams = @splat(.{}),
+    sent_streams: [16]SentStreams = @splat(SentStreams.empty),
 
     /// The handles for `Conn.Config.loss`, pointing at this local's storage.
     fn value(self: *LossTables) Conn.Loss {
@@ -5823,6 +5931,8 @@ test "RFC 9368 §2.1, a Conn names the version a Version Negotiation packet offe
     };
     const parameters: TransportParameters = .{
         .version_information = .{ .chosen = .v1, .available = &available },
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
     };
     var parameter_bytes: [64]u8 = undefined;
     var parameter_writer: Writer = .init(&parameter_bytes);
@@ -5861,6 +5971,8 @@ test "RFC 9368 §4, a peer's version_information has to describe this connection
     };
     const own: TransportParameters = .{
         .version_information = .{ .chosen = .v1, .available = &available },
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
     };
     var own_bytes: [64]u8 = undefined;
     var own_writer: Writer = .init(&own_bytes);
@@ -5880,6 +5992,8 @@ test "RFC 9368 §4, a peer's version_information has to describe this connection
     // client offered.
     var answer: TransportParameters = .{
         .version_information = .{ .chosen = .v1, .available = &available },
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
     };
     try client.checkVersionInformation(&answer);
 
@@ -5887,6 +6001,8 @@ test "RFC 9368 §4, a peer's version_information has to describe this connection
     // rewriting the negotiation, and §4 closes the connection.
     var wrong: TransportParameters = .{
         .version_information = .{ .chosen = .v2, .available = &available },
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
     };
     try testing.expectError(
         error.VersionNegotiation,
@@ -5895,7 +6011,7 @@ test "RFC 9368 §4, a peer's version_information has to describe this connection
 
     // Missing is a MAY for a client that did not react to a Version
     // Negotiation packet.
-    var missing: TransportParameters = .{};
+    var missing: TransportParameters = TransportParameters.empty;
     try client.checkVersionInformation(&missing);
 
     // A server checks the client's Chosen Version against the version it parsed
@@ -5924,6 +6040,8 @@ test "RFC 9368 §4, Config.version_negotiated turns the two MAYs into MUSTs" {
     };
     const own: TransportParameters = .{
         .version_information = .{ .chosen = .v1, .available = &available },
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
     };
     var own_bytes: [64]u8 = undefined;
     var own_writer: Writer = .init(&own_bytes);
@@ -5938,7 +6056,7 @@ test "RFC 9368 §4, Config.version_negotiated turns the two MAYs into MUSTs" {
         .source_connection_id = &.{0xc1},
         .transport_parameters = own_writer.written(),
     };
-    var missing: TransportParameters = .{};
+    var missing: TransportParameters = TransportParameters.empty;
 
     // §4: a server MAY finish a handshake with no version_information at all,
     // and a client that did not react to a Version Negotiation packet takes
@@ -5986,6 +6104,8 @@ test "RFC 9368 §4, Config.version_negotiated turns the two MAYs into MUSTs" {
     };
     var rewritten: TransportParameters = .{
         .version_information = .{ .chosen = .v1, .available = &deployed },
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
     };
     try testing.expectError(
         error.VersionNegotiation,
@@ -5995,6 +6115,8 @@ test "RFC 9368 §4, Config.version_negotiated turns the two MAYs into MUSTs" {
     // A list that stops at version 1 is the one it would have chosen from.
     var honest: TransportParameters = .{
         .version_information = .{ .chosen = .v1, .available = deployed[0..4] },
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
     };
     try reacted.checkVersionInformation(&honest);
 }
@@ -6052,7 +6174,13 @@ test "RFC 9000 §13.2.1, the acknowledgment summary lists the spaces in order" {
     try testing.expectEqualSlices(SpaceId, &.{.app}, server.acksOwed(&due));
 
     // §10.2.2: a connection that has closed owes nothing at all.
-    _ = try server.close(.{ .error_code = 0, .reason = "done" }, &close_frames, &datagram, @intCast(datagram.len), 0);
+    _ = try server.close(
+        .{ .error_code = 0, .application = false, .frame_type = 0, .reason = "done" },
+        &close_frames,
+        &datagram,
+        @intCast(datagram.len),
+        0,
+    );
     try testing.expectEqual(@as(usize, 0), server.acksOwed(&due).len);
     try testing.expect(!server.ackOwed(.app));
 }
@@ -6648,7 +6776,7 @@ test "RFC 9001 §4.9.2, a stub driver takes a client from Initial to 1-RTT" {
         .source_connection_id = &.{0x7a},
         .tls = client_stub.driver(),
         .transport_parameters = identityParameters(.client, &dcid, &.{0x7a}),
-        .crypto_sent = .{ .initial = &client_sent_initial, .handshake = &client_sent_handshake },
+        .crypto_sent = .{ .initial = &client_sent_initial, .handshake = &client_sent_handshake, .app = "" },
     });
     var server_loss: LossTables = .{};
     var server: Conn = .init(.{
@@ -6661,7 +6789,7 @@ test "RFC 9001 §4.9.2, a stub driver takes a client from Initial to 1-RTT" {
         .source_connection_id = &dcid,
         .tls = server_stub.driver(),
         .transport_parameters = identityParameters(.server, &dcid, &dcid),
-        .crypto = .{ .initial = &initial_crypto, .handshake = &handshake_crypto },
+        .crypto = .{ .initial = &initial_crypto, .handshake = &handshake_crypto, .app = "" },
     });
 
     var datagram: [1400]u8 = undefined;
@@ -6772,11 +6900,9 @@ const AdoptionFixture = struct {
 
     /// The client, over this fixture's storage. The fixture must not move after.
     fn client(self: *AdoptionFixture) Conn {
-        for (&self.streams, 0..) |*entry, index| entry.* = .{
-            .send_buffer = &self.send_bytes[index],
-            .recv_buffer = &self.recv_bytes[index],
-            .recv_limit_bytes = 64,
-        };
+        for (&self.streams, 0..) |*entry, index| {
+            entry.* = Conn.Stream.init(&self.send_bytes[index], &self.recv_bytes[index], 64);
+        }
         return .init(.{
             .role = .client,
             .loss = self.loss.value(),
@@ -6809,6 +6935,8 @@ test "RFC 9000 §7.4, the server's initial_max_data bounds the client's first ST
         .initial_max_data = 20,
         .initial_max_stream_data_bidi_remote = 64,
         .initial_max_streams_bidi = 1,
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
     }));
     var client = fixture.client();
 
@@ -6850,6 +6978,8 @@ test "RFC 9000 §4.6, initial_max_streams_bidi of zero refuses openStream" {
         .initial_max_stream_data_uni = 64,
         .initial_max_streams_bidi = 0,
         .initial_max_streams_uni = 1,
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
     }));
     var client = fixture.client();
     try client.installSpaces();
@@ -6865,6 +6995,8 @@ test "RFC 9000 §7.3, a client refuses an original_destination_connection_id tha
     var buffer: [128]u8 = undefined;
     var fixture: AdoptionFixture = .init(AdoptionFixture.serverParameters(&buffer, .{
         .original_destination_connection_id = &.{ 0xc1, 0xff },
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
     }));
     var client = fixture.client();
 
@@ -6875,7 +7007,10 @@ test "RFC 9000 §7.3, a client refuses an original_destination_connection_id tha
 
     // The same bytes with the right name are accepted, so the refusal was the
     // name and not the parameters around it.
-    fixture.stub.peer_parameters = AdoptionFixture.serverParameters(&buffer, .{});
+    fixture.stub.peer_parameters = AdoptionFixture.serverParameters(&buffer, .{
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
+    });
     try client.installSpaces();
     try testing.expect(client.peer != null);
     try testing.expect(client.app != null);
@@ -6885,6 +7020,8 @@ test "RFC 9000 §7.3, initial_source_connection_id is required and must name the
     var buffer: [128]u8 = undefined;
     var fixture: AdoptionFixture = .init(AdoptionFixture.serverParameters(&buffer, .{
         .initial_source_connection_id = &.{ 0xc1, 0xff },
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
     }));
     var client = fixture.client();
     try testing.expectError(error.TransportParameter, client.installSpaces());
@@ -6892,6 +7029,8 @@ test "RFC 9000 §7.3, initial_source_connection_id is required and must name the
     // Absent is as wrong as different: the parameter is mandatory (§7.3).
     fixture.stub.peer_parameters = encodeParameters(&buffer, .server, .{
         .original_destination_connection_id = &AdoptionFixture.dcid,
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
     });
     try testing.expectError(error.TransportParameter, client.installSpaces());
     try testing.expect(client.peer == null);
@@ -6902,6 +7041,8 @@ test "RFC 9000 §7.3, initial_source_connection_id is required and must name the
     var server_stub: seam.Stub = .{
         .peer_parameters = encodeParameters(&buffer, .client, .{
             .initial_source_connection_id = &.{0xc7},
+            .disable_active_migration = false,
+            .grease_quic_bit = false,
         }),
     };
     var server_loss: LossTables = .{};
@@ -6922,6 +7063,8 @@ test "RFC 9000 §7.3, retry_source_connection_id without a Retry is TRANSPORT_PA
     var buffer: [128]u8 = undefined;
     var fixture: AdoptionFixture = .init(AdoptionFixture.serverParameters(&buffer, .{
         .retry_source_connection_id = &.{0xc9},
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
     }));
     var client = fixture.client();
     try testing.expectError(error.TransportParameter, client.installSpaces());
@@ -6951,7 +7094,11 @@ test "RFC 9000 §7.3, after a Retry the server's retry_source_connection_id must
     try testing.expectEqualSlices(u8, &retry_scid, client.retry_source_connection_id);
 
     // The server's first Initial after the Retry comes from the name it gave.
-    const answered: TransportParameters = .{ .initial_source_connection_id = &retry_scid };
+    const answered: TransportParameters = .{
+        .initial_source_connection_id = &retry_scid,
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
+    };
 
     // Absent after a Retry is as wrong as a different one.
     fixture.stub.peer_parameters = AdoptionFixture.serverParameters(&buffer, answered);
@@ -6984,7 +7131,10 @@ test "RFC 9001 §8.2, the 1-RTT space waits for the peer's parameters" {
 
     // Once they arrive the same call installs it.
     var buffer: [128]u8 = undefined;
-    fixture.stub.peer_parameters = AdoptionFixture.serverParameters(&buffer, .{});
+    fixture.stub.peer_parameters = AdoptionFixture.serverParameters(&buffer, .{
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
+    });
     try client.installSpaces();
     try testing.expect(client.app != null);
     try testing.expect(client.peer != null);
@@ -7011,6 +7161,8 @@ test "RFC 9000 §18.2, a maximum initial_max_data is a limit and not an error" {
         .initial_max_stream_data_bidi_remote = varint.max,
         .initial_max_stream_data_uni = varint.max,
         .initial_max_streams_bidi = 1,
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
     }));
     var client = fixture.client();
     try client.installSpaces();
@@ -7035,7 +7187,10 @@ test "RFC 9000 §4.6, initial_max_streams above 2^60 is TRANSPORT_PARAMETER_ERRO
     // frame. The count is appended by hand because the encoder refuses to
     // write one this large.
     var buffer: [128]u8 = undefined;
-    const identity = AdoptionFixture.serverParameters(&buffer, .{});
+    const identity = AdoptionFixture.serverParameters(&buffer, .{
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
+    });
     var writer: Writer = .init(buffer[identity.len..]);
     try varint.write(&writer, 0x09); // initial_max_streams_uni
     try varint.write(&writer, 8); // a value this large takes the 8-byte form
@@ -7067,6 +7222,7 @@ test "RFC 9000 §18.2, the peer's parameters carry their defaults and units" {
         .max_ack_delay = 26,
         .ack_delay_exponent = 5,
         .disable_active_migration = true,
+        .grease_quic_bit = false,
         .stateless_reset_token = @splat(0x7e),
     };
     const peer: PeerParameters = .fromDecoded(&decoded);
@@ -7079,14 +7235,18 @@ test "RFC 9000 §18.2, the peer's parameters carry their defaults and units" {
     try testing.expectEqual(@as(u64, 65527), peer.max_udp_payload_size);
     try testing.expectEqual(@as(u64, 2), peer.active_connection_id_limit);
 
-    const empty: PeerParameters = .fromDecoded(&.{});
+    const empty: PeerParameters = .fromDecoded(&TransportParameters.empty);
     try testing.expectEqual(Recovery.ms(25), empty.max_ack_delay);
     try testing.expectEqual(@as(u8, 3), empty.ack_delay_exponent);
     try testing.expectEqual(@as(u64, 0), empty.max_data);
     try testing.expectEqual(@as(Duration, 0), empty.max_idle_timeout);
 
     // A timeout too large for nanoseconds is "never", not a small number.
-    const huge: TransportParameters = .{ .max_idle_timeout = (1 << 62) - 1 };
+    const huge: TransportParameters = .{
+        .max_idle_timeout = (1 << 62) - 1,
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
+    };
     try testing.expectEqual(math.maxInt(u64), PeerParameters.fromDecoded(&huge).max_idle_timeout);
 }
 
@@ -7113,22 +7273,30 @@ test "RFC 9000 §18.2, the parameters this endpoint sends must agree with its co
     conn.transport_parameters = encodeParameters(&buffer, .server, .{
         .initial_source_connection_id = &dcid,
         .initial_max_data = 4095,
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
     });
     try testing.expect(!ownParametersAgree(&conn));
     conn.transport_parameters = encodeParameters(&buffer, .server, .{
         .initial_source_connection_id = &dcid,
         .initial_max_data = 4096,
         .initial_max_streams_bidi = 1,
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
     });
     try testing.expect(!ownParametersAgree(&conn));
     conn.transport_parameters = encodeParameters(&buffer, .server, .{
         .initial_source_connection_id = &.{0xd9},
         .initial_max_data = 4096,
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
     });
     try testing.expect(!ownParametersAgree(&conn));
     conn.transport_parameters = encodeParameters(&buffer, .server, .{
         .initial_source_connection_id = &dcid,
         .initial_max_data = 4096,
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
     });
     try testing.expect(ownParametersAgree(&conn));
 
@@ -7138,6 +7306,7 @@ test "RFC 9000 §18.2, the parameters this endpoint sends must agree with its co
     conn.transport_parameters = encodeParameters(&buffer, .server, .{
         .initial_source_connection_id = &dcid,
         .initial_max_data = 4096,
+        .disable_active_migration = false,
         .grease_quic_bit = true,
     });
     try testing.expect(!ownParametersAgree(&conn));
@@ -7146,6 +7315,8 @@ test "RFC 9000 §18.2, the parameters this endpoint sends must agree with its co
     conn.transport_parameters = encodeParameters(&buffer, .server, .{
         .initial_source_connection_id = &dcid,
         .initial_max_data = 4096,
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
     });
     try testing.expect(!ownParametersAgree(&conn));
 }
@@ -7599,6 +7770,8 @@ test "RFC 9221 §3, a DATAGRAM larger than the value sent is PROTOCOL_VIOLATION"
         .transport_parameters = encodeParameters(&params_buffer, .server, .{
             .initial_source_connection_id = &dcid,
             .max_datagram_frame_size = 10,
+            .disable_active_migration = false,
+            .grease_quic_bit = false,
         }),
     });
     installApp(&client, &server, @splat(0xba), @splat(0xbb));
@@ -7865,7 +8038,7 @@ test "RFC 9000 §19.6, CRYPTO frames that arrive out of order reach the driver i
         .source_connection_id = &.{0x6b},
         .tls = stub.driver(),
         .transport_parameters = identityParameters(.server, &dcid, &.{0x6b}),
-        .crypto = .{ .initial = &initial_crypto },
+        .crypto = .{ .initial = &initial_crypto, .handshake = "", .app = "" },
     });
 
     var datagram: [512]u8 = undefined;
@@ -7958,48 +8131,48 @@ test "a stream configuration that cannot hold its own limits is refused" {
     const Case = struct { slots: []const StreamTable.Slot, streams: []const Stream, valid: bool };
     const cases = [_]Case{
         // Nothing configured, and slots that match.
-        .{ .slots = &slots, .streams = &.{ .{}, .{} }, .valid = true },
+        .{ .slots = &slots, .streams = &.{ Conn.Stream.empty, Conn.Stream.empty }, .valid = true },
         // A ring that holds exactly the window it advertises.
-        .{ .slots = &slots, .streams = &.{ .{ .recv_buffer = &ring, .recv_limit_bytes = 64 }, .{} }, .valid = true },
+        .{ .slots = &slots, .streams = &.{ Conn.Stream.init("", &ring, 64), Conn.Stream.empty }, .valid = true },
         // A ring one byte short of it: §4.1 says it cannot hold what it says.
-        .{ .slots = &slots, .streams = &.{ .{ .recv_buffer = &ring, .recv_limit_bytes = 65 }, .{} }, .valid = false },
+        .{ .slots = &slots, .streams = &.{ Conn.Stream.init("", &ring, 65), Conn.Stream.empty }, .valid = false },
         // A limit with no ring behind it.
-        .{ .slots = &slots, .streams = &.{ .{ .recv_limit_bytes = 8 }, .{} }, .valid = false },
+        .{ .slots = &slots, .streams = &.{ Conn.Stream.init("", "", 8), Conn.Stream.empty }, .valid = false },
         // A ring with a zero limit is a stream that receives nothing.
-        .{ .slots = &slots, .streams = &.{ .{ .recv_buffer = &ring, .recv_limit_bytes = 0 }, .{} }, .valid = true },
+        .{ .slots = &slots, .streams = &.{ Conn.Stream.init("", &ring, 0), Conn.Stream.empty }, .valid = true },
         // One slot short of the streams it would have to hold.
-        .{ .slots = slots[0..1], .streams = &.{ .{}, .{} }, .valid = false },
+        .{ .slots = slots[0..1], .streams = &.{ Conn.Stream.empty, Conn.Stream.empty }, .valid = false },
         // Two slots over one ring: each stream reassembles where the other
         // already has bytes.
         .{ .slots = &slots, .streams = &.{
-            .{ .recv_buffer = &ring, .recv_limit_bytes = 64 },
-            .{ .recv_buffer = &ring, .recv_limit_bytes = 64 },
+            Conn.Stream.init("", &ring, 64),
+            Conn.Stream.init("", &ring, 64),
         }, .valid = false },
         // The two halves of one bidirectional stream over one buffer.
         .{ .slots = &slots, .streams = &.{
-            .{ .send_buffer = &ring, .recv_buffer = &ring, .recv_limit_bytes = 64 },
-            .{},
+            Conn.Stream.init(&ring, &ring, 64),
+            Conn.Stream.empty,
         }, .valid = false },
         // Another stream's send buffer is this stream's ring.
         .{ .slots = &slots, .streams = &.{
-            .{ .send_buffer = &ring, .recv_buffer = &other_ring, .recv_limit_bytes = 64 },
-            .{ .recv_buffer = &ring, .recv_limit_bytes = 64 },
+            Conn.Stream.init(&ring, &other_ring, 64),
+            Conn.Stream.init("", &ring, 64),
         }, .valid = false },
         // A partial overlap is still an overlap, not just an identical slice.
         .{ .slots = &slots, .streams = &.{
-            .{ .send_buffer = ring[0..16], .recv_buffer = &other_ring, .recv_limit_bytes = 64 },
-            .{ .send_buffer = ring[8..32], .recv_buffer = &other_ring, .recv_limit_bytes = 64 },
+            Conn.Stream.init(ring[0..16], &other_ring, 64),
+            Conn.Stream.init(ring[8..32], &other_ring, 64),
         }, .valid = false },
         // Abutting is not overlapping: one ends exactly where the next begins.
         .{ .slots = &slots, .streams = &.{
-            .{ .send_buffer = ring[0..32], .recv_buffer = &.{}, .recv_limit_bytes = 0 },
-            .{ .send_buffer = ring[32..64], .recv_buffer = &other_ring, .recv_limit_bytes = 64 },
+            Conn.Stream.init(ring[0..32], &.{}, 0),
+            Conn.Stream.init(ring[32..64], &other_ring, 64),
         }, .valid = true },
         // Each stream with its own storage is the configuration this type asks
         // for.
         .{ .slots = &slots, .streams = &.{
-            .{ .send_buffer = &other_ring, .recv_buffer = &ring, .recv_limit_bytes = 64 },
-            .{},
+            Conn.Stream.init(&other_ring, &ring, 64),
+            Conn.Stream.empty,
         }, .valid = true },
     };
 
@@ -8013,8 +8186,8 @@ test "RFC 9000 §2.1, opening a stream takes the peer's limit for it" {
     var client_rings: [2][8]u8 = .{ undefined, undefined };
     var client_slots: [2]StreamTable.Slot = undefined;
     var client_streams: [2]Conn.Stream = .{
-        .{ .recv_buffer = &client_rings[0], .recv_limit_bytes = 8 },
-        .{ .recv_buffer = &client_rings[1], .recv_limit_bytes = 8 },
+        Conn.Stream.init("", &client_rings[0], 8),
+        Conn.Stream.init("", &client_rings[1], 8),
     };
     var client_loss: LossTables = .{};
     var client: Conn = .init(.{
@@ -8025,14 +8198,18 @@ test "RFC 9000 §2.1, opening a stream takes the peer's limit for it" {
         .source_connection_id = &.{0x43},
         .stream_slots = &client_slots,
         .streams = &client_streams,
-        .peer = .{ .stream_data = .{ .bidi_remote = 10, .uni = 30 }, .max_streams = .{ .bidi = 8, .uni = 8 } },
+        .peer = .{
+            .stream_data = .{ .bidi_remote = 10, .bidi_local = 0, .uni = 30 },
+
+            .max_streams = .{ .bidi = 8, .uni = 8 },
+        },
     });
 
     var server_rings: [2][8]u8 = .{ undefined, undefined };
     var server_slots: [2]StreamTable.Slot = undefined;
     var server_streams: [2]Conn.Stream = .{
-        .{ .recv_buffer = &server_rings[0], .recv_limit_bytes = 8 },
-        .{ .recv_buffer = &server_rings[1], .recv_limit_bytes = 8 },
+        Conn.Stream.init("", &server_rings[0], 8),
+        Conn.Stream.init("", &server_rings[1], 8),
     };
     var server_loss: LossTables = .{};
     var server: Conn = .init(.{
@@ -8043,7 +8220,11 @@ test "RFC 9000 §2.1, opening a stream takes the peer's limit for it" {
         .source_connection_id = &dcid,
         .stream_slots = &server_slots,
         .streams = &server_streams,
-        .peer = .{ .stream_data = .{ .bidi_remote = 11, .bidi_local = 20 }, .max_streams = .{ .bidi = 8, .uni = 8 } },
+        .peer = .{
+            .stream_data = .{ .bidi_remote = 11, .bidi_local = 20, .uni = 0 },
+
+            .max_streams = .{ .bidi = 8, .uni = 8 },
+        },
     });
 
     // §4.1: a bidirectional stream this endpoint opens carries the limit the
@@ -8074,7 +8255,7 @@ test "RFC 9000 §2.1, a STREAM frame for an unknown stream opens it" {
     const dcid = [_]u8{ 0x21, 0x22 };
     var ring: [64]u8 = undefined;
     var slots: [2]StreamTable.Slot = undefined;
-    var streams: [2]Conn.Stream = .{ .{ .recv_buffer = &ring, .recv_limit_bytes = 64 }, .{} };
+    var streams: [2]Conn.Stream = .{ Conn.Stream.init("", &ring, 64), Conn.Stream.empty };
 
     var client_loss: LossTables = .{};
 
@@ -8095,7 +8276,11 @@ test "RFC 9000 §2.1, a STREAM frame for an unknown stream opens it" {
         .stream_slots = &slots,
         .streams = &streams,
         .receive_limit = 1024,
-        .peer = .{ .stream_data = .{ .bidi_local = 64 }, .max_streams = .{ .bidi = 8, .uni = 8 } },
+        .peer = .{
+            .stream_data = .{ .bidi_remote = 0, .bidi_local = 64, .uni = 0 },
+
+            .max_streams = .{ .bidi = 8, .uni = 8 },
+        },
     });
     const client_secret: [protection.secret_length]u8 = @splat(0x25);
     const server_secret: [protection.secret_length]u8 = @splat(0x26);
@@ -8150,8 +8335,8 @@ test "RFC 9000 §3.2, a packet reports the streams it made readable" {
     var rings: [2][64]u8 = .{ undefined, undefined };
     var slots: [2]StreamTable.Slot = undefined;
     var streams: [2]Conn.Stream = .{
-        .{ .recv_buffer = &rings[0], .recv_limit_bytes = 64 },
-        .{ .recv_buffer = &rings[1], .recv_limit_bytes = 64 },
+        Conn.Stream.init("", &rings[0], 64),
+        Conn.Stream.init("", &rings[1], 64),
     };
 
     var client_loss: LossTables = .{};
@@ -8288,6 +8473,8 @@ test "RFC 9000 §3.2, a packet reports the streams it made readable" {
         .stream_id = 0,
         .readable = true,
         .finished = false,
+        .reset = false,
+        .reset_owed = null,
     }));
     try testing.expectEqual(@as(usize, 0), count);
 }
@@ -8301,8 +8488,8 @@ test "RFC 9000 §19.4, a reset ends the receive half and the application reads t
     var rings: [2][64]u8 = .{ undefined, undefined };
     var slots: [2]StreamTable.Slot = undefined;
     var streams: [2]Conn.Stream = .{
-        .{ .recv_buffer = &rings[0], .recv_limit_bytes = 64 },
-        .{ .recv_buffer = &rings[1], .recv_limit_bytes = 64 },
+        Conn.Stream.init("", &rings[0], 64),
+        Conn.Stream.init("", &rings[1], 64),
     };
 
     var client_loss: LossTables = .{};
@@ -8323,7 +8510,11 @@ test "RFC 9000 §19.4, a reset ends the receive half and the application reads t
         .stream_slots = &slots,
         .streams = &streams,
         .receive_limit = 1024,
-        .peer = .{ .stream_data = .{ .bidi_remote = 64, .bidi_local = 64 }, .max_streams = .{ .bidi = 8, .uni = 8 } },
+        .peer = .{
+            .stream_data = .{ .bidi_remote = 64, .bidi_local = 64, .uni = 0 },
+
+            .max_streams = .{ .bidi = 8, .uni = 8 },
+        },
     });
     const client_secret: [protection.secret_length]u8 = @splat(0x54);
     const server_secret: [protection.secret_length]u8 = @splat(0x55);
@@ -8446,8 +8637,8 @@ test "RFC 9000 §19.5, stop sending resets the sending half and owes a reset" {
     var rings: [2][64]u8 = .{ undefined, undefined };
     var slots: [2]StreamTable.Slot = undefined;
     var streams: [2]Conn.Stream = .{
-        .{ .recv_buffer = &rings[0], .recv_limit_bytes = 64 },
-        .{ .recv_buffer = &rings[1], .recv_limit_bytes = 64 },
+        Conn.Stream.init("", &rings[0], 64),
+        Conn.Stream.init("", &rings[1], 64),
     };
 
     var client_loss: LossTables = .{};
@@ -8468,7 +8659,11 @@ test "RFC 9000 §19.5, stop sending resets the sending half and owes a reset" {
         .stream_slots = &slots,
         .streams = &streams,
         .receive_limit = 1024,
-        .peer = .{ .stream_data = .{ .bidi_remote = 64, .bidi_local = 64 }, .max_streams = .{ .bidi = 8, .uni = 8 } },
+        .peer = .{
+            .stream_data = .{ .bidi_remote = 64, .bidi_local = 64, .uni = 0 },
+
+            .max_streams = .{ .bidi = 8, .uni = 8 },
+        },
     });
     const client_secret: [protection.secret_length]u8 = @splat(0x64);
     const server_secret: [protection.secret_length]u8 = @splat(0x65);
@@ -8560,8 +8755,8 @@ test "RFC 9000 §19.11, the peer's MAX_STREAMS is the credit to open" {
     var rings: [2][64]u8 = .{ undefined, undefined };
     var slots: [2]StreamTable.Slot = undefined;
     var streams: [2]Conn.Stream = .{
-        .{ .recv_buffer = &rings[0], .recv_limit_bytes = 64 },
-        .{ .recv_buffer = &rings[1], .recv_limit_bytes = 64 },
+        Conn.Stream.init("", &rings[0], 64),
+        Conn.Stream.init("", &rings[1], 64),
     };
 
     var client_loss: LossTables = .{};
@@ -8573,7 +8768,11 @@ test "RFC 9000 §19.11, the peer's MAX_STREAMS is the credit to open" {
         .source_connection_id = &.{0x8d},
         .stream_slots = &slots,
         .streams = &streams,
-        .peer = .{ .stream_data = .{ .bidi_remote = 64, .uni = 64 }, .max_streams = .{ .bidi = 1 } },
+        .peer = .{
+            .stream_data = .{ .bidi_remote = 64, .bidi_local = 0, .uni = 64 },
+
+            .max_streams = .{ .bidi = 1, .uni = 0 },
+        },
     });
     var server_loss: LossTables = .{};
     var server: Conn = .init(.{
@@ -8726,8 +8925,8 @@ test "RFC 9000 §19.10, a peer's credit reaches the stream it names" {
     var rings: [2][64]u8 = .{ undefined, undefined };
     var slots: [2]StreamTable.Slot = undefined;
     var streams: [2]Conn.Stream = .{
-        .{ .recv_buffer = &rings[0], .recv_limit_bytes = 64 },
-        .{ .recv_buffer = &rings[1], .recv_limit_bytes = 64 },
+        Conn.Stream.init("", &rings[0], 64),
+        Conn.Stream.init("", &rings[1], 64),
     };
 
     var client_loss: LossTables = .{};
@@ -8748,7 +8947,11 @@ test "RFC 9000 §19.10, a peer's credit reaches the stream it names" {
         .stream_slots = &slots,
         .streams = &streams,
         .receive_limit = 1024,
-        .peer = .{ .stream_data = .{ .bidi_remote = 10, .bidi_local = 20 }, .max_streams = .{ .bidi = 8, .uni = 8 } },
+        .peer = .{
+            .stream_data = .{ .bidi_remote = 10, .bidi_local = 20, .uni = 0 },
+
+            .max_streams = .{ .bidi = 8, .uni = 8 },
+        },
     });
     const client_secret: [protection.secret_length]u8 = @splat(0x89);
     const server_secret: [protection.secret_length]u8 = @splat(0x8a);
@@ -8832,8 +9035,8 @@ test "RFC 9000 §3.3, a frame for a stream this endpoint closed is ignored" {
     var rings: [2][64]u8 = .{ undefined, undefined };
     var slots: [2]StreamTable.Slot = undefined;
     var streams: [2]Conn.Stream = .{
-        .{ .recv_buffer = &rings[0], .recv_limit_bytes = 64 },
-        .{ .recv_buffer = &rings[1], .recv_limit_bytes = 64 },
+        Conn.Stream.init("", &rings[0], 64),
+        Conn.Stream.init("", &rings[1], 64),
     };
 
     var client_loss: LossTables = .{};
@@ -8985,7 +9188,7 @@ test "RFC 9000 §4.2, reading a ring is what makes a window raise due" {
     const dcid = [_]u8{0x24};
     var ring: [64]u8 = undefined;
     var slots: [1]StreamTable.Slot = undefined;
-    var streams: [1]Conn.Stream = .{.{ .recv_buffer = &ring, .recv_limit_bytes = 64 }};
+    var streams: [1]Conn.Stream = .{Conn.Stream.init("", &ring, 64)};
 
     var client_loss: LossTables = .{};
 
@@ -9072,7 +9275,7 @@ test "RFC 9000 §4.6, a full stream table is peer-visible and not a dropped pack
     const dcid = [_]u8{0x23};
     var ring: [64]u8 = undefined;
     var slots: [1]StreamTable.Slot = undefined;
-    var streams: [1]Conn.Stream = .{.{ .recv_buffer = &ring, .recv_limit_bytes = 64 }};
+    var streams: [1]Conn.Stream = .{Conn.Stream.init("", &ring, 64)};
 
     var client_loss: LossTables = .{};
 
@@ -9144,7 +9347,7 @@ test "RFC 9000 §4.1, a peer past the stream limit is a connection error" {
     });
     var ring: [64]u8 = undefined;
     var slots: [1]StreamTable.Slot = undefined;
-    var streams: [1]Conn.Stream = .{.{ .recv_buffer = &ring, .recv_limit_bytes = 4 }};
+    var streams: [1]Conn.Stream = .{Conn.Stream.init("", &ring, 4)};
     var server_loss: LossTables = .{};
     var server: Conn = .init(.{
         .role = .server,
@@ -9206,8 +9409,8 @@ test "RFC 9000 §4.1, a peer past the connection limit is a connection error" {
     var ring_b: [64]u8 = undefined;
     var slots: [2]StreamTable.Slot = undefined;
     var streams: [2]Conn.Stream = .{
-        .{ .recv_buffer = &ring_a, .recv_limit_bytes = 64 },
-        .{ .recv_buffer = &ring_b, .recv_limit_bytes = 64 },
+        Conn.Stream.init("", &ring_a, 64),
+        Conn.Stream.init("", &ring_b, 64),
     };
     var server_loss: LossTables = .{};
     var server: Conn = .init(.{
@@ -9275,7 +9478,7 @@ test "RFC 9000 §12.4, a STREAM frame in an Initial packet is a connection error
     });
     var ring: [64]u8 = undefined;
     var slots: [1]StreamTable.Slot = undefined;
-    var streams: [1]Conn.Stream = .{.{ .recv_buffer = &ring, .recv_limit_bytes = 64 }};
+    var streams: [1]Conn.Stream = .{Conn.Stream.init("", &ring, 64)};
     var server_loss: LossTables = .{};
     var server: Conn = .init(.{
         .role = .server,
@@ -9323,13 +9526,13 @@ test "RFC 9000 §19.8, a segment out of the send half goes out in a STREAM frame
     var client_ring: [64]u8 = undefined;
     var client_slots: [2]StreamTable.Slot = undefined;
     var client_streams: [2]Conn.Stream = .{
-        .{ .send_buffer = &send_buffer, .recv_buffer = &client_ring, .recv_limit_bytes = 64 },
-        .{},
+        Conn.Stream.init(&send_buffer, &client_ring, 64),
+        Conn.Stream.empty,
     };
 
     var receive_ring: [64]u8 = undefined;
     var server_slots: [2]StreamTable.Slot = undefined;
-    var server_streams: [2]Conn.Stream = .{ .{ .recv_buffer = &receive_ring, .recv_limit_bytes = 64 }, .{} };
+    var server_streams: [2]Conn.Stream = .{ Conn.Stream.init("", &receive_ring, 64), Conn.Stream.empty };
 
     var client_loss: LossTables = .{};
 
@@ -9343,7 +9546,7 @@ test "RFC 9000 §19.8, a segment out of the send half goes out in a STREAM frame
         .streams = &client_streams,
         .peer = .{
             .max_data = 64,
-            .stream_data = .{ .bidi_remote = 64, .bidi_local = 64 },
+            .stream_data = .{ .bidi_remote = 64, .bidi_local = 64, .uni = 0 },
             .max_streams = .{ .bidi = 8, .uni = 8 },
         },
     });
@@ -9514,7 +9717,7 @@ test "RFC 9001 §4.1.1, a coalesced 1-RTT packet opens once the Finished is fed"
         .source_connection_id = &dcid,
         .tls = server_stub.driver(),
         .transport_parameters = identityParameters(.server, &dcid, &dcid),
-        .crypto = .{ .handshake = &server_crypto },
+        .crypto = .{ .initial = "", .handshake = &server_crypto, .app = "" },
     });
 
     try client.installSpaces();
@@ -9998,7 +10201,7 @@ test "RFC 9002 §6.2.1, a probe timeout is armed over the machine's own space" {
 }
 
 test "a loss configuration with an empty table is refused" {
-    var shared: Recovery = .{};
+    var shared: Recovery = Recovery.init();
     var first: [4]Recovery.SentPacket = undefined;
     var second: [4]Recovery.SentPacket = undefined;
     var third: [4]Recovery.SentPacket = undefined;
@@ -10026,7 +10229,7 @@ test "a loss configuration with an empty table is refused" {
     };
 
     var spaces: [3]Recovery.Space = undefined;
-    var records: [4]SentStreams = @splat(.{});
+    var records: [4]SentStreams = @splat(SentStreams.empty);
     for (cases) |case| {
         const loss: Loss = .{
             .shared = &shared,
@@ -10248,6 +10451,7 @@ test "RFC 9000 §10.2.1, a close is written once and nothing is processed after 
     // asks for the highest-numbered space this endpoint can protect a packet in.
     const length = (try client.close(.{
         .error_code = error_code.Transport.protocol_violation.toInt(),
+        .application = false,
         .frame_type = 0x08,
         .reason = "bad frames",
     }, &scratch, &datagram, @intCast(datagram.len), 0)).?;
@@ -10292,10 +10496,23 @@ test "RFC 9000 §10.2.1, a close is written once and nothing is processed after 
     // §10.2.1: a closing endpoint answers a packet that arrives too late. The
     // answer is another CONNECTION_CLOSE, and it is the one write a closed
     // connection still makes. §10.2.2: a draining one sends nothing at all.
-    try testing.expect((try client.close(.{ .error_code = 0 }, &scratch, &datagram, @intCast(datagram.len), 0)).? > 0);
+    const sealed = (try client.close(
+        .{ .error_code = 0, .application = false, .frame_type = 0, .reason = "" },
+        &scratch,
+        &datagram,
+        @intCast(datagram.len),
+        0,
+    )).?;
+    try testing.expect(sealed > 0);
     try testing.expectError(
         error.Closed,
-        server.close(.{ .error_code = 0 }, &scratch, &datagram, @intCast(datagram.len), 0),
+        server.close(
+            .{ .error_code = 0, .application = false, .frame_type = 0, .reason = "" },
+            &scratch,
+            &datagram,
+            @intCast(datagram.len),
+            0,
+        ),
     );
     // A stream segment is not consumed by a connection that cannot send it.
     var described: [1]Written = undefined;
@@ -10347,7 +10564,7 @@ test "RFC 9000 §19.19, an application close carries the application's code" {
     // 1-RTT keys exist, so the close goes there and the peer reads it in the
     // application space (§10.2.1).
     const length = (try client.close(
-        .{ .application = true, .error_code = 0x42 },
+        .{ .application = true, .error_code = 0x42, .frame_type = 0, .reason = "" },
         &scratch,
         &datagram,
         @intCast(datagram.len),
@@ -10379,6 +10596,8 @@ fn identityParameters(
         const parameters: TransportParameters = .{
             .original_destination_connection_id = if (sender == .server) original else null,
             .initial_source_connection_id = source,
+            .disable_active_migration = false,
+            .grease_quic_bit = false,
         };
         TransportParameters.encode(&writer, parameters, sender) catch unreachable;
         const written = buffer[0..writer.written().len].*;
@@ -10410,6 +10629,11 @@ fn plantSpace(conn: *Conn, id: SpaceId, send: protection.Keys, receive: protecti
         .send_keys = send,
         .receive_keys = receive,
         .recovery = placeRecovery(conn.loss, id),
+        .next_packet_number = 0,
+        .largest_received = null,
+        .acked_through = null,
+        .ranges = undefined,
+        .range_count = 0,
     };
     switch (id) {
         .initial => unreachable,
@@ -10525,12 +10749,8 @@ const ResendFixture = struct {
     /// `records` is how many STREAM records the client gets, out of 16.
     fn init(self: *ResendFixture, records: usize) void {
         const dcid = [_]u8{0xe1};
-        self.client_streams = .{.{
-            .send_buffer = &self.send_buffer,
-            .recv_buffer = &self.client_ring,
-            .recv_limit_bytes = 64,
-        }};
-        self.server_streams = .{.{ .recv_buffer = &self.server_ring, .recv_limit_bytes = 64 }};
+        self.client_streams = .{Conn.Stream.init(&self.send_buffer, &self.client_ring, 64)};
+        self.server_streams = .{Conn.Stream.init("", &self.server_ring, 64)};
         self.report = .init(&self.acked, &self.lost);
         var client_loss = self.client_loss.value();
         client_loss.sent_streams = client_loss.sent_streams[0..records];
@@ -10542,7 +10762,13 @@ const ResendFixture = struct {
             .source_connection_id = &.{0xe2},
             .stream_slots = &self.client_slots,
             .streams = &self.client_streams,
-            .peer = .{ .max_data = 64, .stream_data = .{ .bidi_remote = 64 }, .max_streams = .{ .bidi = 1 } },
+            .peer = .{
+                .max_data = 64,
+
+                .stream_data = .{ .bidi_remote = 64, .bidi_local = 0, .uni = 0 },
+
+                .max_streams = .{ .bidi = 1, .uni = 0 },
+            },
         });
         self.server = .init(.{
             .role = .server,
@@ -10755,7 +10981,7 @@ test "RFC 9000 §17.2.2.1, a loss in a discarded space owes nothing" {
     // The handshake spaces the same way: their CRYPTO bytes are gone with the
     // keys, so a loss there has nothing to replay.
     var crypto_sent: [16]u8 = undefined;
-    f.client.crypto_sent[@backingInt(SpaceId.initial)] = .{ .bytes = &crypto_sent, .len = 5 };
+    f.client.crypto_sent[@backingInt(SpaceId.initial)] = .{ .bytes = &crypto_sent, .len = 5, .sent = 0 };
     try f.client.discard(.initial);
     f.client.onPacketsLost(.initial, &.{sent});
     try testing.expectEqual(@as(usize, 0), f.client.replayCrypto(.initial).len);

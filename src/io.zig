@@ -80,6 +80,7 @@ pub const ConnectError = ConnectionError || Io.ConcurrentError || TransportParam
     driver.Error || Allocator.Error || error{TooManyConnections};
 
 /// The numbers a caller chooses. Every other length follows from them.
+// ast-grep-ignore: public-struct-field-default -- options bag: passed to `Sizing(limits)`
 pub const SizingLimits = struct {
     /// The most connections one endpoint serves at once. It multiplies each
     /// connection's machine, core, crypto, connection-ID, parameter, record,
@@ -285,52 +286,52 @@ pub fn Sizing(comptime limits_given: SizingLimits) type {
         const arena_header = 3 * @sizeOf(usize);
         const arena_node_alignment = @alignOf(usize);
 
-        loss_state: [connections]Recovery = @splat(.{}),
-        spaces: [connections][3]Recovery.Space = undefined,
-        sent: [connections][3][sent]Recovery.SentPacket = undefined,
+        loss_state: [connections]Recovery,
+        spaces: [connections][3]Recovery.Space,
+        sent: [connections][3][sent]Recovery.SentPacket,
         /// The STREAM ranges each tracked 1-RTT packet carried, one per slot of
         /// the 1-RTT sent table, which `Conn` resends from when one is lost.
-        sent_streams: [connections][sent]Conn.SentStreams = undefined,
-        acked: [sent]Recovery.SentPacket = undefined,
-        lost: [sent]Recovery.SentPacket = undefined,
+        sent_streams: [connections][sent]Conn.SentStreams,
+        acked: [sent]Recovery.SentPacket,
+        lost: [sent]Recovery.SentPacket,
         /// CRYPTO reassembly at the Initial and Handshake levels.
-        crypto_in: [connections][2][limits_given.crypto]u8 = undefined,
+        crypto_in: [connections][2][limits_given.crypto]u8,
         /// CRYPTO reassembly at the application level, where only
         /// post-handshake messages arrive.
-        crypto_in_app: [connections][limits_given.tls.post_handshake]u8 = undefined,
+        crypto_in_app: [connections][limits_given.tls.post_handshake]u8,
         /// What this endpoint sent at the Initial and Handshake levels, for
         /// §13.3. The application level has none (`cryptoSent`).
-        crypto_sent: [connections][2][limits_given.crypto]u8 = undefined,
-        connection_ids: [connections][2 * max_connection_id]u8 = undefined,
-        adopted_id: [connections][max_connection_id]u8 = undefined,
+        crypto_sent: [connections][2][limits_given.crypto]u8,
+        connection_ids: [connections][2 * max_connection_id]u8,
+        adopted_id: [connections][max_connection_id]u8,
         /// §17.2.5: the token and name a Retry handed this client. Outlives the
         /// datagram they arrived in, because every later Initial carries the
         /// token.
-        retry_storage: [connections][retry_capacity]u8 = undefined,
-        original_id: [connections][own_id_len]u8 = undefined,
-        own_id: [connections][own_id_len]u8 = undefined,
-        parameter_bytes: [connections][parameter_capacity]u8 = undefined,
+        retry_storage: [connections][retry_capacity]u8,
+        original_id: [connections][own_id_len]u8,
+        own_id: [connections][own_id_len]u8,
+        parameter_bytes: [connections][parameter_capacity]u8,
         /// One record per tracked 1-RTT packet, for the RESET_STREAM or
         /// STOP_SENDING this shell composes itself.
-        records: [connections][sent]Core.Record = undefined,
-        datagram_in: [datagram]u8 = undefined,
-        opening_ids: [2 * max_connection_id]u8 = undefined,
-        datagram_out: [datagram]u8 = undefined,
-        plaintext: [datagram]u8 = undefined,
-        scratch: [datagram]u8 = undefined,
-        frames: [frames_per_packet]frame.Frame = undefined,
-        stream_events: [streams]Conn.StreamEvent = undefined,
+        records: [connections][sent]Core.Record,
+        datagram_in: [datagram]u8,
+        opening_ids: [2 * max_connection_id]u8,
+        datagram_out: [datagram]u8,
+        plaintext: [datagram]u8,
+        scratch: [datagram]u8,
+        frames: [frames_per_packet]frame.Frame,
+        stream_events: [streams]Conn.StreamEvent,
         /// MAX_DATA, one MAX_STREAM_DATA per stream, two MAX_STREAMS.
-        control: [streams + 3]frame.Frame = undefined,
-        offers: [streams]Conn.Offer = undefined,
-        written: [streams]Conn.Written = undefined,
+        control: [streams + 3]frame.Frame,
+        offers: [streams]Conn.Offer,
+        written: [streams]Conn.Written,
         /// The TLS driver and what the limits fix of its storage. Its flights
         /// are the endpoint's, from the allocator.
-        tls: [connections]driver.Fixed(limits_given.tls) = undefined,
+        tls: [connections]driver.Fixed(limits_given.tls),
 
         fn prepare(self: *Self) void {
             for (0..connections) |index| {
-                self.loss_state[index] = .{};
+                self.loss_state[index] = Recovery.init();
                 self.tls[index].init();
             }
         }
@@ -351,7 +352,7 @@ pub fn Sizing(comptime limits_given: SizingLimits) type {
         }
 
         fn resetLoss(self: *Self, index: usize) void {
-            self.loss_state[index] = .{};
+            self.loss_state[index] = Recovery.init();
         }
 
         /// `Conn.Config.crypto`: where each level's CRYPTO data is reassembled.
@@ -370,7 +371,11 @@ pub fn Sizing(comptime limits_given: SizingLimits) type {
         /// composes to a KeyUpdate, is `error.NoSpace` from
         /// `Conn.writeHandshake` before any of it is framed.
         fn cryptoSent(self: *Self, index: usize) Conn.CryptoStorage {
-            return .{ .initial = &self.crypto_sent[index][0], .handshake = &self.crypto_sent[index][1] };
+            return .{
+                .initial = &self.crypto_sent[index][0],
+                .handshake = &self.crypto_sent[index][1],
+                .app = "",
+            };
         }
 
         fn socketStorage(self: *Self) Socket.Storage {
@@ -398,6 +403,9 @@ pub fn Sizing(comptime limits_given: SizingLimits) type {
                 .original_id = &self.original_id[index],
                 .own_id = &self.own_id[index],
                 .parameter_bytes = &self.parameter_bytes[index],
+                .stream_slots = &.{},
+                .streams = &.{},
+                .slots = &.{},
                 .records = &self.records[index],
             };
         }
@@ -434,12 +442,12 @@ pub fn Endpoint(comptime S: type) type {
         sizing: S,
         socket: Socket,
         /// The machines, each pinned beside its core before `begin`.
-        connections: [S.limits.connections]Conn = undefined,
+        connections: [S.limits.connections]Conn,
         /// The per-connection state. The CID table routes to every live entry.
-        cores: [S.limits.connections]Core = undefined,
-        drivers: [S.limits.connections]quic.handshake.Driver = undefined,
-        credentials: [S.limits.connections]driver.Credentials = undefined,
-        alpn: []const []const u8 = &.{},
+        cores: [S.limits.connections]Core,
+        drivers: [S.limits.connections]quic.handshake.Driver,
+        credentials: [S.limits.connections]driver.Credentials,
+        alpn: []const []const u8,
         parameters: TransportParameters,
         /// What the handshake's buffers, the stream table, and the pool come
         /// from, until `deinit`.
@@ -455,13 +463,14 @@ pub fn Endpoint(comptime S: type) type {
         /// How many slots the pool has taken from the allocator, live or free.
         pool_capacity: u32,
         /// Established server connections waiting for `accept`, oldest first.
-        accepted: [S.limits.connections]*Core = undefined,
-        accept_head: u16 = 0,
-        accept_len: u16 = 0,
+        accepted: [S.limits.connections]*Core,
+        accept_head: u16,
+        accept_len: u16,
         /// First datagrams consumed by the direct `receiveFirst` compatibility
         /// path. The socket's `received` count includes every processed drop.
-        first_received: u64 = 0,
+        first_received: u64,
 
+        // ast-grep-ignore: public-struct-field-default -- options bag: passed to `Endpoint.listen`
         pub const Listen = struct {
             io: Io,
             /// A bound UDP socket. The endpoint owns it: `deinit` closes it.
@@ -479,9 +488,10 @@ pub fn Endpoint(comptime S: type) type {
             /// connection IDs from the handshake. max_idle_timeout also bounds
             /// a handshake that goes nowhere, and without one `accept` waits
             /// until it is canceled.
-            parameters: TransportParameters = .{},
+            parameters: TransportParameters = TransportParameters.empty,
         };
 
+        // ast-grep-ignore: public-struct-field-default -- options bag: passed to `Endpoint.connect`
         pub const Connect = struct {
             io: Io,
             /// A bound UDP socket. The endpoint owns it: `deinit` closes it.
@@ -495,7 +505,7 @@ pub fn Endpoint(comptime S: type) type {
             /// There is no default: a client states whether it verifies.
             trust: Trust,
             /// As in `Listen`.
-            parameters: TransportParameters = .{},
+            parameters: TransportParameters = TransportParameters.empty,
         };
 
         /// Start listening on `config.socket`, with the certificate and key
@@ -1411,7 +1421,11 @@ test "SizingLimits, every dependent length follows from its numbers" {
     })));
     try testing.expectEqual(200, @sizeOf(S.StreamSlot));
 
-    const advertised = S.advertised(.{ .max_idle_timeout = 30 });
+    const advertised = S.advertised(.{
+        .max_idle_timeout = 30,
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
+    });
     try testing.expectEqual(@as(?u64, 300), advertised.initial_max_data);
     try testing.expectEqual(@as(?u64, 100), advertised.initial_max_stream_data_bidi_remote);
     try testing.expectEqual(@as(?u64, 2), advertised.initial_max_streams_bidi);
@@ -1759,13 +1773,15 @@ fn budgetParameters() []const u8 {
             .initial_max_streams_bidi = 1,
             .initial_max_streams_uni = 1,
             .initial_source_connection_id = &budget_scid,
+            .disable_active_migration = false,
+            .grease_quic_bit = false,
         }, .client) catch unreachable;
         break :blk buffer[0..writer.written().len].*;
     };
     return &bytes;
 }
 
-var budget_client_recovery: Recovery = .{};
+var budget_client_recovery: Recovery = Recovery.init();
 var budget_client_spaces: [3]Recovery.Space = undefined;
 var budget_client_sent_initial: [16]Recovery.SentPacket = undefined;
 var budget_client_sent_handshake: [16]Recovery.SentPacket = undefined;
@@ -1780,8 +1796,8 @@ var budget_client_slots: [2]StreamTable.Slot = undefined;
 var budget_client_send: [2][1024]u8 = undefined;
 var budget_client_recv: [2][1024]u8 = undefined;
 var budget_client_streams: [2]Conn.Stream = .{
-    .{ .send_buffer = &budget_client_send[0], .recv_buffer = &budget_client_recv[0], .recv_limit_bytes = 1024 },
-    .{ .send_buffer = &budget_client_send[1], .recv_buffer = &budget_client_recv[1], .recv_limit_bytes = 1024 },
+    Conn.Stream.init(&budget_client_send[0], &budget_client_recv[0], 1024),
+    Conn.Stream.init(&budget_client_send[1], &budget_client_recv[1], 1024),
 };
 var budget_out: [1500]u8 = undefined;
 var budget_frames: [1400]u8 = undefined;
@@ -1804,7 +1820,7 @@ test "RFC 9000 §8.1, a real ClientHello is answered within three times what arr
         .certificate = test_certificate,
         .key = test_key,
         .alpn = &.{budget_alpn},
-        .parameters = .{ .max_idle_timeout = 3000 },
+        .parameters = .{ .max_idle_timeout = 3000, .disable_active_migration = false, .grease_quic_bit = false },
     });
     defer budget_endpoint.deinit(io);
     // No tasks: this test advances the sender itself, so every packet the
@@ -1848,10 +1864,12 @@ test "RFC 9000 §8.1, a real ClientHello is answered within three times what arr
         .crypto = .{
             .initial = &budget_client_crypto_initial,
             .handshake = &budget_client_crypto_handshake,
+            .app = "",
         },
         .crypto_sent = .{
             .initial = &budget_client_sent_crypto_initial,
             .handshake = &budget_client_sent_crypto_handshake,
+            .app = "",
         },
         .stream_slots = &budget_client_slots,
         .streams = &budget_client_streams,
@@ -2005,7 +2023,7 @@ test "the handshake's buffers come from the allocator at listen and connect, siz
         .socket = try any.bind(io, .{ .mode = .dgram }),
         .peer = nowhere,
         .trust = .insecure,
-        .parameters = .{ .max_idle_timeout = 50 },
+        .parameters = .{ .max_idle_timeout = 50, .disable_active_migration = false, .grease_quic_bit = false },
     })) |_| {
         return error.TestUnexpectedResult;
     } else |_| {}
@@ -2036,7 +2054,7 @@ test "RFC 9000 §10.1, a connect that times out stops the endpoint's tasks" {
         .socket = try any.bind(io, .{ .mode = .dgram }),
         .peer = silent.address,
         .trust = .insecure,
-        .parameters = .{ .max_idle_timeout = 50 },
+        .parameters = .{ .max_idle_timeout = 50, .disable_active_migration = false, .grease_quic_bit = false },
     }));
 
     // The endpoint owns the socket from `connect` on, including a failed one.
@@ -2087,6 +2105,8 @@ fn testHandshake() !void {
     client_config.crypto_sent = client.cryptoSent(0);
     client_config.transport_parameters = try testParameters(client, .{
         .initial_source_connection_id = &client.own_id[0],
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
     }, .client);
     test_client = .init(client_config);
     const first = (try test_client.writeHandshake(
@@ -2107,6 +2127,8 @@ fn testHandshake() !void {
     server_config.transport_parameters = try testParameters(server, .{
         .original_destination_connection_id = opening.destination_connection_id,
         .initial_source_connection_id = &server.own_id[0],
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
     }, .server);
     test_server = .init(server_config);
     try testFeed(&test_server, server, client.datagram_out[0..first]);
