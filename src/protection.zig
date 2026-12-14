@@ -27,19 +27,20 @@
 //! time comparison inside the AEAD tag check is std's, not ours.
 
 const std = @import("std");
-const testing = std.testing;
-const assert = std.debug.assert;
-const mem = std.mem;
 const crypto = std.crypto;
-const Aes128 = crypto.core.aes.Aes128;
-const ChaCha20Ietf = crypto.stream.chacha.ChaCha20IETF;
 const Aes128Gcm = crypto.aead.aes_gcm.Aes128Gcm;
 const ChaCha20Poly1305 = crypto.aead.chacha_poly.ChaCha20Poly1305;
+const Aes128 = crypto.core.aes.Aes128;
+const ChaCha20Ietf = crypto.stream.chacha.ChaCha20IETF;
+const assert = std.debug.assert;
+const mem = std.mem;
+const testing = std.testing;
 
 const hkdf = @import("hkdf.zig");
-pub const secret_length = hkdf.secret_length;
 const packet_number = @import("packet_number.zig");
 const version = @import("version.zig");
+
+pub const secret_length = hkdf.secret_length;
 
 /// The AEADs this package protects packets with today. TLS_AES_256_GCM_SHA384
 /// is not wired up; its parts are in std.

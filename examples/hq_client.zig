@@ -13,8 +13,8 @@
 //! Run it with `just interop-hq`, against `hq_server`.
 
 const std = @import("std");
-const Io = std.Io;
 const print = std.debug.print;
+const Io = std.Io;
 
 const quic_io = @import("quic-io");
 

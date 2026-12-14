@@ -119,14 +119,14 @@ test "RFC 9000 §20.1, the codes and their values" {
     try testing.expectEqual(@as(u64, 0x11), Transport.version_negotiation_error.toInt());
 
     // An unknown code is a code.
-    const unknown = Transport.fromInt(0xdead);
+    const unknown: Transport = Transport.fromInt(0xdead);
     try testing.expectEqual(@as(u64, 0xdead), unknown.toInt());
 }
 
 test "RFC 9368 §10.2, a version negotiation error is the named 0x11" {
     // 0x11 used to fall through to the non-exhaustive arm, so a peer's close
     // read as an unnamed code. The registry entry is now a name.
-    const code = Transport.fromInt(0x11);
+    const code: Transport = Transport.fromInt(0x11);
     try testing.expectEqual(Transport.version_negotiation_error, code);
     try testing.expectEqual(@as(u64, 0x11), code.toInt());
     try testing.expectEqual(

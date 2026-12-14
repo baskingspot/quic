@@ -14,8 +14,8 @@
 //! trips through `decode` at the same width.
 
 const std = @import("std");
-const testing = std.testing;
 const mem = std.mem;
+const testing = std.testing;
 
 const Cursor = @import("Cursor.zig");
 const Writer = @import("Writer.zig");

@@ -13,9 +13,10 @@
 //! exists, so adding that suite is plumbing, not a new primitive.
 
 const std = @import("std");
-const testing = std.testing;
 const assert = std.debug.assert;
 const mem = std.mem;
+const testing = std.testing;
+
 pub const HkdfSha256 = std.crypto.kdf.hkdf.HkdfSha256;
 
 /// A traffic secret for SHA-256 is 32 bytes.

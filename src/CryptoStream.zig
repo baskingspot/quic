@@ -18,8 +18,8 @@
 //! is a handshake that stalls with nothing on the wire to show for it.
 
 const std = @import("std");
-const testing = std.testing;
 const assert = std.debug.assert;
+const testing = std.testing;
 
 const varint = @import("varint.zig");
 

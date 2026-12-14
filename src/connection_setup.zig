@@ -15,9 +15,9 @@
 //! at the call site.
 
 const std = @import("std");
-const testing = std.testing;
-const mem = std.mem;
 const assert = std.debug.assert;
+const mem = std.mem;
+const testing = std.testing;
 
 const packet = @import("packet.zig");
 const TransportParameters = @import("TransportParameters.zig");

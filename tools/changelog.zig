@@ -52,9 +52,9 @@
 //! release workflow moves bullets out of.
 
 const std = @import("std");
+const print = std.debug.print;
 const Io = std.Io;
 const mem = std.mem;
-const print = std.debug.print;
 
 /// Keep a Changelog's six sections, and the only `###` headings this file may
 /// have inside a release.

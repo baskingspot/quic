@@ -166,12 +166,12 @@ _interop-go NAME:
     server=""
     echo "{{ NAME }}: ok"
 
-[doc("Lint Zig, Nix, Markdown, the workflows, and this justfile: ziglint, the shared house ast-grep rules, zig fmt, nix fmt, oxfmt, actionlint, zizmor, and just --fmt")]
+[doc("Lint Zig, Nix, Markdown, the workflows, and this justfile: ziglint, the shared house ast-grep rules, ziglint fmt, nix fmt, oxfmt, actionlint, zizmor, and just --fmt")]
 [group("lint")]
 lint:
     ziglint
     baskingspot-lint src
-    zig fmt --check src tools examples tests build.zig
+    ziglint fmt --check src tools examples tests build.zig
     # The validator validates itself first: the fixtures are what tell the next
     # person who edits it that a rule they changed stopped working.
     zig run tools/changelog.zig -- --self-test
@@ -185,7 +185,7 @@ lint:
 [doc("Format everything lint checks")]
 [group("lint")]
 fmt:
-    zig fmt src tools examples tests build.zig
+    ziglint fmt src tools examples tests build.zig
     nix fmt
     oxfmt README.md AGENTS.md .github
     just --fmt

@@ -7,11 +7,11 @@
 //! application that proves a handshake carried bytes both ways.
 
 const std = @import("std");
-const Io = std.Io;
 const assert = std.debug.assert;
-const testing = std.testing;
+const Io = std.Io;
 const mem = std.mem;
 const Allocator = mem.Allocator;
+const testing = std.testing;
 
 const quic = @import("quic");
 const quic_io = @import("quic-io");

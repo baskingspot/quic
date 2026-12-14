@@ -13,8 +13,9 @@
 
 const std = @import("std");
 const testing = std.testing;
-const Recovery = @import("Recovery.zig");
+
 const frame = @import("frame.zig");
+const Recovery = @import("Recovery.zig");
 
 const RecoveryDriver = @This();
 

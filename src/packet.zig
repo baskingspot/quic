@@ -15,16 +15,25 @@
 //! is borrowed from the caller's buffer.
 
 const std = @import("std");
+const assert = std.debug.assert;
+const mem = std.mem;
 const testing = std.testing;
 const expect = testing.expect;
 const expectEqual = testing.expectEqual;
-const mem = std.mem;
-const assert = std.debug.assert;
 
 const Cursor = @import("Cursor.zig");
 const varint = @import("varint.zig");
 const version = @import("version.zig");
 const Writer = @import("Writer.zig");
+
+/// The two bits at 0x30 of byte 0, for a long header (§17.2, Table 5). Their
+/// value is the version's: `kindFromWire` and `kindToWire` are the only
+/// translations.
+pub const Kind = @import("version.zig").Kind;
+/// A QUIC version. The registry is open (RFC 9000 §22.3), so this is a
+/// non-exhaustive enum: a version this build has never heard of is still a
+/// value, and version negotiation exists to deal with exactly that.
+pub const Version = @import("version.zig").Version;
 
 /// The longest connection ID version 1 allows (§17.2). Another version may
 /// allow more, and version negotiation has to be able to echo it.
@@ -37,16 +46,6 @@ pub const version_2: u32 = @backingInt(Version.v2);
 
 /// The Retry Integrity Tag is 16 bytes, from RFC 9001 §5.8.
 pub const retry_integrity_tag_len: u32 = 16;
-
-/// A QUIC version. The registry is open (RFC 9000 §22.3), so this is a
-/// non-exhaustive enum: a version this build has never heard of is still a
-/// value, and version negotiation exists to deal with exactly that.
-pub const Version = @import("version.zig").Version;
-
-/// The two bits at 0x30 of byte 0, for a long header (§17.2, Table 5). Their
-/// value is the version's: `kindFromWire` and `kindToWire` are the only
-/// translations.
-pub const Kind = @import("version.zig").Kind;
 
 /// Whether this build implements `wire`, for a caller holding bytes rather than
 /// a connection. The answer an unknown version gets is version negotiation, and

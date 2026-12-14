@@ -15,8 +15,8 @@
 //! Run it with `just machine`.
 
 const std = @import("std");
-const print = std.debug.print;
 const assert = std.debug.assert;
+const print = std.debug.print;
 
 const quic = @import("quic");
 const Conn = quic.Conn;

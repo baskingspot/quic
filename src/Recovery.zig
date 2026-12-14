@@ -32,6 +32,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const testing = std.testing;
+
 const frame = @import("frame.zig");
 const varint = @import("varint.zig");
 const Writer = @import("Writer.zig");

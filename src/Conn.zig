@@ -33,35 +33,36 @@
 //! hands over is a loss its own timer declared, through `onPacketsLost`.
 
 const std = @import("std");
-const testing = std.testing;
 const assert = std.debug.assert;
-const mem = std.mem;
 const math = std.math;
+const mem = std.mem;
+const testing = std.testing;
 
+const setup = @import("connection_setup.zig");
 const CryptoStream = @import("CryptoStream.zig");
 const Cursor = @import("Cursor.zig");
 const error_code = @import("error_code.zig");
 const FlowControl = @import("FlowControl.zig");
 const frame = @import("frame.zig");
+const seam = @import("handshake.zig");
 const packet = @import("packet.zig");
 const packet_number = @import("packet_number.zig");
 const protection = @import("protection.zig");
 const ReceiveStream = @import("ReceiveStream.zig");
 const Recovery = @import("Recovery.zig");
-/// Nanoseconds, from the module that measures them.
-pub const Duration = Recovery.Duration;
 /// The caller's side of the timer, which only the tests here exercise: a
 /// connection owns no timer, so "when do I wake up" is asked of `RecoveryDriver`
 /// over the spaces the machine owns.
 const RecoveryDriver = @import("RecoveryDriver.zig");
-const seam = @import("handshake.zig");
 const SendStream = @import("SendStream.zig");
-const setup = @import("connection_setup.zig");
 const stream_id = @import("stream_id.zig");
 const StreamTable = @import("StreamTable.zig");
 const TransportParameters = @import("TransportParameters.zig");
 const varint = @import("varint.zig");
 const Writer = @import("Writer.zig");
+
+/// Nanoseconds, from the module that measures them.
+pub const Duration = Recovery.Duration;
 
 const Conn = @This();
 

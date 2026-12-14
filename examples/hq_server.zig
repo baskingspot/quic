@@ -15,9 +15,9 @@
 //! Run it with `just interop-hq`, against `hq_client`.
 
 const std = @import("std");
-const Io = std.Io;
-const print = std.debug.print;
 const assert = std.debug.assert;
+const print = std.debug.print;
+const Io = std.Io;
 const mem = std.mem;
 
 const quic_io = @import("quic-io");

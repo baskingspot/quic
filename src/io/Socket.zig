@@ -19,14 +19,14 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const Io = std.Io;
 
 const quic = @import("quic");
+const Conn = quic.Conn;
+const frame = quic.frame;
+const Recovery = quic.Recovery;
 const stdx = @import("stdx");
 
-const Io = std.Io;
-const Conn = quic.Conn;
-const Recovery = quic.Recovery;
-const frame = quic.frame;
 const Core = @import("Core.zig");
 
 const Socket = @This();

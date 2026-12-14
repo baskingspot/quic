@@ -44,9 +44,8 @@ const assert = std.debug.assert;
 const testing = std.testing;
 
 const quic = @import("quic");
-const tls = @import("tls");
-
 const seam = quic.handshake;
+const tls = @import("tls");
 const core = tls.handshake_core;
 
 /// The transport parameters extension (RFC 9001 §8.2).

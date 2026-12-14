@@ -12,8 +12,8 @@
 //! Run it with `just example`.
 
 const std = @import("std");
-const Io = std.Io;
 const print = std.debug.print;
+const Io = std.Io;
 
 const quic = @import("quic");
 const quic_io = @import("quic-io");

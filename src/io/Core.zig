@@ -18,17 +18,21 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const Io = std.Io;
 
 const quic = @import("quic");
-
-const Io = std.Io;
 const Conn = quic.Conn;
+const error_code = quic.error_code;
+const frame = quic.frame;
 const Recovery = quic.Recovery;
 const RecoveryDriver = quic.RecoveryDriver;
-const StreamTable = quic.StreamTable;
-const frame = quic.frame;
 const stream_id = quic.stream_id;
-const error_code = quic.error_code;
+const StreamTable = quic.StreamTable;
+
+/// The handle above the core. These tests drive `Stream.write`, because that is
+/// what registers on the condition in production; the core alone cannot show
+/// the call site they pin.
+const Stream = @import("../io.zig").Stream;
 const Socket = @import("Socket.zig");
 
 const Core = @This();
@@ -1702,11 +1706,6 @@ test "the loss fixture owns the connection IDs its machines borrow" {
     try testing.expectEqual(@intFromPtr(&f.client_id[0]), @intFromPtr(f.server.destination_connection_id.ptr));
     try testing.expectEqual(@intFromPtr(&f.server_id[0]), @intFromPtr(f.server.source_connection_id.ptr));
 }
-
-/// The handle above the core. These tests drive `Stream.write`, because that is
-/// what registers on the condition in production; the core alone cannot show
-/// the call site they pin.
-const Stream = @import("../io.zig").Stream;
 
 /// An `Io` that is the real one with one entry changed: a `futexWait` on the one
 /// futex a test names is held after it wakes, until the test lets it go. That is

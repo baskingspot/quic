@@ -16,10 +16,11 @@
 //! and the caller says which packets are in flight when it reports them.
 
 const std = @import("std");
-const testing = std.testing;
 const assert = std.debug.assert;
+const testing = std.testing;
 
 const Recovery = @import("Recovery.zig");
+
 pub const Duration = Recovery.Duration;
 
 const Congestion = @This();

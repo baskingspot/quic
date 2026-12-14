@@ -9,8 +9,8 @@
 //! Offsets are `u32` for the reason given in `Cursor`.
 
 const std = @import("std");
-const testing = std.testing;
 const assert = std.debug.assert;
+const testing = std.testing;
 
 const Writer = @This();
 

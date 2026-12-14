@@ -42,26 +42,29 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const testing = std.testing;
+const Io = std.Io;
 const mem = std.mem;
 const Allocator = mem.Allocator;
-const Io = std.Io;
-pub const IpAddress = Io.net.IpAddress;
-pub const ShutdownHow = Io.net.ShutdownHow;
+const testing = std.testing;
 
-const driver = @import("quic-tls");
-/// How a client decides whether to believe a server's certificate.
-pub const Trust = driver.Trust;
 const quic = @import("quic");
 const Conn = quic.Conn;
+const frame = quic.frame;
 const Recovery = quic.Recovery;
 const StreamTable = quic.StreamTable;
 const TransportParameters = quic.TransportParameters;
-const frame = quic.frame;
-pub const Direction = quic.stream_id.Direction;
+const driver = @import("quic-tls");
 
 const Core = @import("io/Core.zig");
 const Socket = @import("io/Socket.zig");
+
+pub const IpAddress = Io.net.IpAddress;
+pub const ShutdownHow = Io.net.ShutdownHow;
+
+pub const Direction = quic.stream_id.Direction;
+/// How a client decides whether to believe a server's certificate.
+pub const Trust = driver.Trust;
+
 /// Why a connection ended, which every operation on it returns from then on:
 /// `error.ConnectionClosed` and `error.IdleTimeout`, the socket's errors, and
 /// the machine's transport errors by name (`error.HandshakeFailed`,

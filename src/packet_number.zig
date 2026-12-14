@@ -10,9 +10,9 @@
 //! Which number comes next, and which one was acknowledged, is the caller's.
 
 const std = @import("std");
-const testing = std.testing;
 const assert = std.debug.assert;
 const mem = std.mem;
+const testing = std.testing;
 
 const Writer = @import("Writer.zig");
 

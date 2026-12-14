@@ -13,8 +13,9 @@
 
 const std = @import("std");
 const testing = std.testing;
-const SendStream = @import("SendStream.zig");
+
 const ReceiveStream = @import("ReceiveStream.zig");
+const SendStream = @import("SendStream.zig");
 
 const StreamTable = @This();
 

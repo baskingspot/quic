@@ -17,18 +17,17 @@
 //! null; the field itself stays null so a decode and re-encode stays faithful.
 
 const std = @import("std");
+const assert = std.debug.assert;
+const mem = std.mem;
 const testing = std.testing;
 const expect = testing.expect;
 const expectEqual = testing.expectEqual;
-const mem = std.mem;
-const assert = std.debug.assert;
 
 const Cursor = @import("Cursor.zig");
 const varint = @import("varint.zig");
 const version = @import("version.zig");
-const Writer = @import("Writer.zig");
-
 const Version = version.Version;
+const Writer = @import("Writer.zig");
 
 const TransportParameters = @This();
 

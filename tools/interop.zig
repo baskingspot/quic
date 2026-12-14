@@ -14,9 +14,9 @@
 //! it would not change.
 
 const std = @import("std");
+const print = std.debug.print;
 const Io = std.Io;
 const mem = std.mem;
-const print = std.debug.print;
 
 const quic = @import("quic");
 

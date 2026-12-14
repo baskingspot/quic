@@ -19,36 +19,34 @@
 //! with the packet numbers, the RTT, and the loss set, and takes its clock from
 //! the caller.
 
-pub const Cursor = @import("Cursor.zig");
-pub const CryptoStream = @import("CryptoStream.zig");
-pub const Writer = @import("Writer.zig");
 pub const Congestion = @import("Congestion.zig");
 pub const Conn = @import("Conn.zig");
 pub const connection_setup = @import("connection_setup.zig");
+pub const CryptoStream = @import("CryptoStream.zig");
+pub const Cursor = @import("Cursor.zig");
 pub const error_code = @import("error_code.zig");
-pub const stream_id = @import("stream_id.zig");
-pub const hkdf = @import("hkdf.zig");
-pub const protection = @import("protection.zig");
-pub const Recovery = @import("Recovery.zig");
-pub const RecoveryDriver = @import("RecoveryDriver.zig");
+pub const FlowControl = @import("FlowControl.zig");
 pub const frame = @import("frame.zig");
 pub const handshake = @import("handshake.zig");
+pub const hkdf = @import("hkdf.zig");
 pub const packet = @import("packet.zig");
 pub const packet_number = @import("packet_number.zig");
-pub const TransportParameters = @import("TransportParameters.zig");
-pub const varint = @import("varint.zig");
-pub const version = @import("version.zig");
-
-pub const SendStream = @import("SendStream.zig");
+pub const protection = @import("protection.zig");
 pub const ReceiveStream = @import("ReceiveStream.zig");
-pub const FlowControl = @import("FlowControl.zig");
-pub const StreamTable = @import("StreamTable.zig");
-
+pub const Recovery = @import("Recovery.zig");
+pub const RecoveryDriver = @import("RecoveryDriver.zig");
+pub const SendStream = @import("SendStream.zig");
+pub const storage = @import("storage.zig");
+pub const StorageLimits = storage.Limits;
 /// Every buffer one `Conn` points into, sized at compile time: the machine
 /// layer's twin of `quic-io`'s `Sizing`.
 pub const Storage = storage.Storage;
-pub const StorageLimits = storage.Limits;
-pub const storage = @import("storage.zig");
+pub const stream_id = @import("stream_id.zig");
+pub const StreamTable = @import("StreamTable.zig");
+pub const TransportParameters = @import("TransportParameters.zig");
+pub const varint = @import("varint.zig");
+pub const version = @import("version.zig");
+pub const Writer = @import("Writer.zig");
 
 test {
     _ = @import("Cursor.zig");

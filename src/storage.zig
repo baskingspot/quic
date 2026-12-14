@@ -20,14 +20,15 @@ const assert = std.debug.assert;
 const testing = std.testing;
 
 const Conn = @import("Conn.zig");
+const frame = @import("frame.zig");
+const handshake = @import("handshake.zig");
 const packet = @import("packet.zig");
+const protection = @import("protection.zig");
 const Recovery = @import("Recovery.zig");
 const RecoveryDriver = @import("RecoveryDriver.zig");
 const StreamTable = @import("StreamTable.zig");
 const TransportParameters = @import("TransportParameters.zig");
 const Writer = @import("Writer.zig");
-const frame = @import("frame.zig");
-const handshake = @import("handshake.zig");
 
 /// The numbers a caller chooses, as `quic-io`'s `SizingLimits` names them.
 /// Every other length follows from them.
@@ -286,8 +287,6 @@ fn copyId(storage: *[max_connection_id]u8, id: []const u8) []const u8 {
 }
 
 // -- Tests -------------------------------------------------------------------
-
-const protection = @import("protection.zig");
 
 /// The smallest limits that still run what `examples/machine.zig` runs: a stub
 /// handshake, one stream each way, and one lost packet resent.
