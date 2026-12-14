@@ -18,7 +18,7 @@ const FlowControl = @This();
 limit: u64,
 /// The sum of the highest offsets received across all streams, which is what
 /// §4.1 says the limit is compared against.
-used: u64 = 0,
+used: u64,
 /// §4.2: the window this receiver keeps open ahead of what the application has
 /// consumed. It starts at the configured limit and stays there: a raise moves
 /// the advertised limit, not the size of the window.
@@ -30,7 +30,7 @@ pub fn init(limit: u64) FlowControl {
     // §16: a MAX_DATA value is a variable-length integer, so a window that does
     // not fit one could never be advertised.
     assert(limit <= (1 << 62) - 1);
-    return .{ .limit = limit, .window = limit };
+    return .{ .limit = limit, .used = 0, .window = limit };
 }
 
 pub const Error = error{
@@ -75,10 +75,10 @@ pub fn raise(self: *FlowControl, limit: u64) void {
 /// The sender's view of the peer's connection-wide limit.
 pub const Sender = struct {
     limit: u64,
-    sent: u64 = 0,
+    sent: u64,
 
     pub fn init(limit: u64) Sender {
-        return .{ .limit = limit };
+        return .{ .limit = limit, .sent = 0 };
     }
 
     /// Whether `bytes` more may be sent on any stream.

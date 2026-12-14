@@ -26,17 +26,21 @@ pub const Options = Recovery.Options;
 /// spaces, the earliest value wins).
 pub const Deadline = struct {
     kind: Recovery.TimerKind,
-    at: Duration = 0,
+    at: Duration,
     /// Which space the deadline belongs to.
-    space: usize = 0,
+    space: usize,
+
+    /// Nothing is armed: no space has a loss timer or a probe timeout.
+    pub const unarmed: Deadline = .{ .kind = .none, .at = 0, .space = 0 };
 };
 
 /// What the caller must do when the deadline passes.
 pub const Fired = struct {
     kind: Recovery.TimeoutKind,
     space: usize,
-    /// Probe packets to send, for a probe timeout.
-    probes: u8 = 0,
+    /// Probe packets to send, for a probe timeout; zero for a loss timeout,
+    /// whose packets are in the events.
+    probes: u8,
 };
 
 shared: *Recovery,
@@ -54,7 +58,7 @@ pub fn init(shared: *Recovery, spaces: []const *Recovery.Space) RecoveryDriver {
 /// probe timeout that would fire sooner, because the loss is information and
 /// the probe is a guess.
 pub fn deadline(self: *const RecoveryDriver, options: Options) Deadline {
-    var best: Deadline = .{ .kind = .none };
+    var best: Deadline = Deadline.unarmed;
 
     for (self.spaces, 0..) |space, index| {
         if (space.loss_time == 0) continue;
@@ -113,7 +117,7 @@ pub fn onKeysDiscarded(self: *RecoveryDriver, space: *Recovery.Space) void {
 }
 
 const Harness = struct {
-    shared: Recovery = .{},
+    shared: Recovery = Recovery.init(),
     sent_a: [16]Recovery.SentPacket = undefined,
     sent_b: [16]Recovery.SentPacket = undefined,
     space_a: Recovery.Space = undefined,

@@ -360,6 +360,7 @@ pub fn parseShort(bytes: []const u8, destination_connection_id_len: u32) Error!S
     };
 }
 
+// ast-grep-ignore: public-struct-field-default -- options bag: a caller passes it to `writeLong`
 pub const LongToWrite = struct {
     kind: Kind,
     version: Version = .v1,
@@ -436,6 +437,7 @@ pub fn writeLong(writer: *Writer, header: LongToWrite) Error!LongOffsets {
     return .{ .packet_number = writer.pos };
 }
 
+// ast-grep-ignore: public-struct-field-default -- options bag: a caller passes it to `writeRetry`
 pub const RetryToWrite = struct {
     version: Version = .v1,
     destination_connection_id: []const u8,
@@ -494,6 +496,7 @@ pub fn writeVersionNegotiation(writer: *Writer, negotiation: VersionNegotiationT
     for (negotiation.versions) |wire| try writeVersion(writer, wire);
 }
 
+// ast-grep-ignore: public-struct-field-default -- options bag: a caller passes it to `writeShort`
 pub const ShortToWrite = struct {
     destination_connection_id: []const u8,
     /// §17.4. Off by default: an endpoint that does not implement the spin bit

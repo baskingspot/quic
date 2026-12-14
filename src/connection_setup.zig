@@ -315,18 +315,23 @@ pub const Client = struct {
     original_destination_connection_id: []const u8,
     /// §17.2.5.2: "A client MUST accept and process at most one Retry packet for
     /// each connection attempt."
-    retried: bool = false,
+    retried: bool,
     /// Set when any packet from the server has been processed. §6.2 discards a
     /// Version Negotiation packet after that, and §17.2.5.2 discards a Retry.
-    responded: bool = false,
+    responded: bool,
     /// Set when a 1-RTT packet has been sent. §17.2.5.2: a Retry after that is
     /// discarded.
-    one_rtt_sent: bool = false,
+    one_rtt_sent: bool,
 
     pub const Outcome = enum { accepted, ignored };
 
     pub fn init(original_destination_connection_id: []const u8) Client {
-        return .{ .original_destination_connection_id = original_destination_connection_id };
+        return .{
+            .original_destination_connection_id = original_destination_connection_id,
+            .retried = false,
+            .responded = false,
+            .one_rtt_sent = false,
+        };
     }
 
     /// Note that the server answered: any later Retry is discarded.

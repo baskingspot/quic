@@ -178,6 +178,7 @@ pub const Trust = union(enum) {
 /// needs follows from them and from this endpoint's own certificate
 /// (`Fixed`, `Flight.lengths`). Each is checked where it is used: a handshake
 /// that exceeds one fails with `error.NoSpace`, never a truncation.
+// ast-grep-ignore: public-struct-field-default -- options bag: passed to `Fixed(limits)`
 pub const Limits = struct {
     /// The longest certificate chain, in DER bytes summed over its
     /// certificates, that the peer's flight may carry: it sizes the buffer the
@@ -550,22 +551,22 @@ pub const Tls = struct {
     in: [3]Stream,
     out: []u8,
     our_parameters: []u8,
-    our_parameters_len: u32 = 0,
+    our_parameters_len: u32,
     peer_parameters: []u8,
     /// The peer's transport parameters, once the extension that carries them
     /// arrives. Null means the extension is absent; a present extension with
     /// no bytes records `0`, which is legal and not the same thing (§8.2 of
     /// RFC 9001).
-    peer_parameters_len: ?u32 = null,
+    peer_parameters_len: ?u32,
     alpn: []u8,
-    alpn_len: u8 = 0,
+    alpn_len: u8,
     /// Our one extension, pointing at `our_parameters`. The core borrows this
     /// slice until it composes the message that carries it.
-    our_extra: [1]tls.extension_type.ExtraExtension = undefined,
+    our_extra: [1]tls.extension_type.ExtraExtension,
     /// What the ClientHello offers. Borrowed from `Config`, which the caller
     /// keeps alive for the driver's lifetime, as the core's ALPN slices are.
-    server_name: ?[]const u8 = null,
-    offer_alpn: []const []const u8 = &.{},
+    server_name: ?[]const u8,
+    offer_alpn: []const []const u8,
     /// The 32 fresh bytes this handshake's ClientHello or ServerHello carries
     /// (RFC 8446 §4.1.2). The caller owns entropy the way it owns the clock:
     /// the platform CSPRNG is I/O, so it is read outside this package. The same
@@ -576,26 +577,26 @@ pub const Tls = struct {
     extension_sink: *tls.extension_type.ExtensionSink,
     /// The first message is composed on the first `next()`, after the machine
     /// has handed over this endpoint's transport parameters (§8.2 of RFC 9001).
-    first_composed: bool = false,
+    first_composed: bool,
     /// The client's Finished, composed once the server's arrives.
-    finished_composed: bool = false,
-    failed: bool = false,
+    finished_composed: bool,
+    failed: bool,
     /// The transport error code for `failed`: `0x100 + our_alert`, `0x100 +
     /// alert`, or `0x100 + internal_error`.
-    failure: u64 = crypto_error + internal_error,
+    failure: u64,
     /// The alert description this endpoint chose for its own failure, when it
     /// has one more specific than `internal_error`.
-    our_alert: ?u8 = null,
+    our_alert: ?u8,
     /// The alert description the peer sent, when one arrived.
-    alert: ?u8 = null,
+    alert: ?u8,
     /// The traffic secrets the last `secrets` call reported, one pair per
     /// level. The seam lets a driver hand back borrowed bytes and promises they
     /// stay valid until the next call, so the bytes live here: the core returns
     /// its secrets by value, and a slice into that value is dead the moment the
     /// call returns. It reads as working code on a target whose stack happens
     /// not to be reused yet, and as an authentication failure everywhere else.
-    handshake_secrets: SecretPair = .{},
-    app_secrets: SecretPair = .{},
+    handshake_secrets: SecretPair,
+    app_secrets: SecretPair,
 
     const Engine = union(Role) {
         client: core.Client,
@@ -645,11 +646,25 @@ pub const Tls = struct {
             },
             .out = storage.out,
             .our_parameters = storage.our_parameters,
+            .our_parameters_len = 0,
             .peer_parameters = storage.peer_parameters,
+            .peer_parameters_len = null,
             .alpn = storage.alpn,
+            .alpn_len = 0,
+            .our_extra = undefined,
+            .server_name = null,
+            .offer_alpn = &.{},
             .server_hello = storage.server_hello,
             .extension_sink = storage.extension_sink,
             .random = random,
+            .first_composed = false,
+            .finished_composed = false,
+            .failed = false,
+            .failure = crypto_error + internal_error,
+            .our_alert = null,
+            .alert = null,
+            .handshake_secrets = .{},
+            .app_secrets = .{},
         };
 
         switch (config) {

@@ -94,14 +94,14 @@ pub const Storage = struct {
 
 io: Io,
 socket: Io.net.Socket,
-mutex: Io.Mutex = .init,
+mutex: Io.Mutex,
 /// The handshake finished, a peer stream arrived, credit grew, or a connection
 /// ended. Every settle wakes every waiter on the socket. This must become per
 /// connection before a busy pool is efficient.
-changed: Io.Condition = .init,
+changed: Io.Condition,
 /// The sender has something to send.
-wake: Io.Condition = .init,
-group: Io.Group = .init,
+wake: Io.Condition,
+group: Io.Group,
 /// The zero of every `Conn.Duration` on this socket.
 origin: Io.Timestamp,
 storage: Storage,
@@ -112,24 +112,25 @@ connections: []Core,
 capacity: u16,
 /// Whether an unknown Initial can claim a server core. Client endpoints leave
 /// this false.
-allow_accept: bool = false,
+allow_accept: bool,
 /// The endpoint's accept and slot-lifecycle callbacks.
 handler: ?Handler = null,
 /// Datagrams processed, including drops. `receiveFirst` waits on this.
-received: u64 = 0,
+received: u64,
 /// Whether the task group is running.
-started: bool = false,
+started: bool,
 /// The destination connection IDs this socket answers for, mutated only with
 /// `mutex` held.
 routes: Routes = undefined,
 /// The width of every connection ID on this socket. `listen` and `connect`
 /// issue `Core.id_len`; the test fixtures use one byte.
-id_len: u8 = 0,
+id_len: u8,
 /// How many connections are in `routes`.
-live: u16 = 0,
+live: u16,
 /// The socket failure that ended the receive task, if one occurred.
 failure: ?Core.Failure = null,
 
+// ast-grep-ignore: public-struct-field-default -- options bag: a caller passes it to `Socket.init`
 pub const Options = struct {
     io: Io,
     socket: Io.net.Socket,
@@ -151,14 +152,23 @@ pub fn init(self: *Socket, options: Options) void {
     self.* = .{
         .io = options.io,
         .socket = options.socket,
+        .mutex = .init,
+        .changed = .init,
+        .wake = .init,
+        .group = .init,
+        .origin = Io.Timestamp.now(options.io, .awake),
+        .storage = options.storage,
+        .events = options.events,
         .connections = options.connections,
         .capacity = options.capacity,
         .allow_accept = options.allow_accept,
         .handler = options.handler,
-        .storage = options.storage,
-        .events = options.events,
-        .origin = Io.Timestamp.now(options.io, .awake),
+        .received = 0,
+        .started = false,
+        .routes = undefined,
         .id_len = options.id_len,
+        .live = 0,
+        .failure = null,
     };
     self.routes = Routes.initContext(.{ .seed = options.seed });
 }

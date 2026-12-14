@@ -64,17 +64,17 @@ const Range = struct {
 pub const pending_capacity = 8;
 
 id: u64,
-state: State = .recv,
+state: State,
 /// The reassembly ring. Borrowed; the stream owns nothing.
 buffer: []u8,
 /// The first byte the application has not read.
-read_offset: u64 = 0,
+read_offset: u64,
 /// The end of the contiguous run that starts at `read_offset`.
-contiguous_end: u64 = 0,
-pending: [pending_capacity]Range = undefined,
-pending_len: usize = 0,
+contiguous_end: u64,
+pending: [pending_capacity]Range,
+pending_len: usize,
 /// The highest byte offset received, contiguous or not.
-highest: u64 = 0,
+highest: u64,
 /// §4.1: the limit we last advertised, as an absolute offset.
 limit: u64,
 /// The final size, once a FIN or a RESET_STREAM tells us (§4.5).
@@ -84,7 +84,20 @@ stop_sending_code: ?u64 = null,
 
 pub fn init(id: u64, buffer: []u8, limit: u64) ReceiveStream {
     assert(buffer.len > 0);
-    return .{ .id = id, .buffer = buffer, .limit = limit };
+    return .{
+        .id = id,
+        .state = .recv,
+        .buffer = buffer,
+        .read_offset = 0,
+        .contiguous_end = 0,
+        .pending = undefined,
+        .pending_len = 0,
+        .highest = 0,
+        .limit = limit,
+        .final_size = null,
+        .reset_code = null,
+        .stop_sending_code = null,
+    };
 }
 
 pub fn isTerminal(self: *const ReceiveStream) bool {

@@ -56,7 +56,7 @@ pub const Segment = struct {
     /// These bytes were sent before and declared lost (§13.3). The peer's
     /// credit for them was spent the first time (§4.1), so a sender counts only
     /// segments that are not retransmissions against the connection's window.
-    retransmit: bool = false,
+    retransmit: bool,
 };
 
 const Range = struct {
@@ -75,18 +75,18 @@ pub const pending_capacity = 8;
 pub const lost_capacity = 8;
 
 id: u64,
-state: State = .ready,
+state: State,
 /// The unacknowledged bytes, indexed by absolute offset modulo the length.
 /// Borrowed; the stream owns nothing.
 buffer: []u8,
 /// How many bytes the application has written, from offset 0.
-written: u64 = 0,
+written: u64,
 /// The highest offset handed out by `nextSegment`.
-sent: u64 = 0,
+sent: u64,
 /// The highest contiguous acknowledged offset.
-acked: u64 = 0,
-pending: [pending_capacity]Range = undefined,
-pending_len: usize = 0,
+acked: u64,
+pending: [pending_capacity]Range,
+pending_len: usize,
 /// §4.1: the peer's limit for this stream, in absolute bytes.
 limit: u64,
 /// Set by `finish`, which is what makes the last byte carry FIN.
@@ -97,18 +97,35 @@ reset_code: ?u64 = null,
 stop_sending_code: ?u64 = null,
 /// Runs below `sent` that went out in a packet declared lost, ascending and
 /// disjoint, waiting to be sent again (§13.3).
-lost: [lost_capacity]Range = undefined,
-lost_len: usize = 0,
+lost: [lost_capacity]Range,
+lost_len: usize,
 /// The FIN went out in a packet declared lost and has not gone out since.
-fin_lost: bool = false,
+fin_lost: bool,
 /// A frame carrying the FIN was acknowledged. Data Recvd needs this as well as
 /// every byte (§3.1): a FIN sent on its own, in a zero-length frame (§19.8), can
 /// be lost after the bytes before it arrive, and a peer that never receives it
 /// never learns the stream ended.
-fin_acked: bool = false,
+fin_acked: bool,
 
 pub fn init(id: u64, buffer: []u8, limit: u64) SendStream {
-    return .{ .id = id, .buffer = buffer, .limit = limit };
+    return .{
+        .id = id,
+        .state = .ready,
+        .buffer = buffer,
+        .written = 0,
+        .sent = 0,
+        .acked = 0,
+        .pending = undefined,
+        .pending_len = 0,
+        .limit = limit,
+        .final_size = null,
+        .reset_code = null,
+        .stop_sending_code = null,
+        .lost = undefined,
+        .lost_len = 0,
+        .fin_lost = false,
+        .fin_acked = false,
+    };
 }
 
 pub fn isTerminal(self: *const SendStream) bool {
@@ -204,7 +221,7 @@ pub fn peekSegment(self: *const SendStream, max_len: u32) ?Segment {
     // is how a stream whose data is already out ends. It consumes no flow
     // control credit, so the limit does not bound it.
     if (self.final_size) |size| {
-        if (self.sent == size) return .{ .offset = size, .data = &.{}, .fin = true };
+        if (self.sent == size) return .{ .offset = size, .data = &.{}, .fin = true, .retransmit = false };
     }
 
     if (self.sent >= self.limit) return null;
@@ -220,6 +237,7 @@ pub fn peekSegment(self: *const SendStream, max_len: u32) ?Segment {
         .offset = offset,
         .data = bytes,
         .fin = fin,
+        .retransmit = false,
     };
 }
 
