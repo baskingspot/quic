@@ -12,7 +12,7 @@ The driver is the newest layer. What it does not do yet is listed in [`src/io.zi
 
 ## Work on it
 
-`nix develop` provides the toolchain, and `just ci` runs what CI runs.
+Direnv loads the dev shell, and `just ci` runs what CI runs.
 
 ## License
 

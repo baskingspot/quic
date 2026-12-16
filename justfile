@@ -127,7 +127,7 @@ _interop-go NAME:
     set -uo pipefail
     if ! command -v go >/dev/null 2>&1; then
         echo "{{ NAME }}: SKIP no go on PATH, so no foreign peer was reached."
-        echo "{{ NAME }}: go comes from the dev shell: run this under nix develop."
+        echo "{{ NAME }}: go is not on PATH; run this in the dev shell."
         exit 0
     fi
     zig build hq-bin || exit 1

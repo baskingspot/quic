@@ -8,7 +8,7 @@ QUIC in Zig: sans-I/O packet and frame codecs, transport parameters, and the los
 
 ## Environment
 
-Zig 0.17 only. The flake is the tool contract, from `baskingspot/nix`: `nix develop` provides Zig, `ziglint`, and the base tools, and nothing comes from the system PATH. The justfile is the command interface: `just test`, `just lint`, `just fuzz`, `just ci`. Run `just fmt` before you commit.
+Zig 0.17 only. The flake is the tool contract, from `baskingspot/nix`: direnv loads the dev shell from `.envrc`, which provides Zig, `ziglint`, and the base tools. Nothing comes from the system PATH. The shell is already in it, so run commands directly. For another directory's dev shell, use `direnv exec <dir> <command>`. The justfile is the command interface: `just test`, `just lint`, `just fuzz`, `just ci`. Run `just fmt` before you commit.
 
 TLS is built by default: `zig build test` runs the `quic-tls` driver, loopback,
 and handshake seam suites (`tests/tls_seam.zig`) over `baskingspot/tls`. The
