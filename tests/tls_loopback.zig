@@ -252,6 +252,243 @@ test "RFC 9001 §4, a client and a server complete a TLS handshake through Conn"
     try testing.expectEqualStrings("hello back", read[0..back_count]);
 }
 
+// RFC 9001 §4 & §6 — two `quic.Driver` instances complete a real TLS 1.3
+// handshake (hybrid ML-KEM) with zero `std.Io`, exchange bidirectional stream
+// data, survive a peer-initiated key update, and close via pull-mode pollTransmit.
+test "RFC 9001 §4, two Driver instances complete a real TLS 1.3 handshake without std.Io" {
+    var der: [server_cert_pem.len]u8 = undefined;
+    var chain_slots: [1][]const u8 = undefined;
+    const chain = try tls.certificate_chain.CertificateChain.fromPem(
+        server_cert_pem,
+        &der,
+        &chain_slots,
+    );
+    var key = try tls.signature.PrivateKey.fromPemAuto(server_key_pem);
+    defer key.deinit();
+    const credentials = try core.Credentials.init(chain, key.signer());
+
+    const client_storage: driver.Buffers = .{
+        .slots = &client_slots,
+        .out = &client_out,
+        .peer_bytes = .{ .initial = &client_initial, .handshake = &client_handshake, .app = &client_app },
+        .peer_shares = &client_shares,
+        .leaf_key = &client_leaf_key,
+        .extension_sink = &client_extension_sink,
+        .our_parameters = &client_our_parameters,
+        .peer_parameters = &client_peer_parameters,
+        .alpn = &client_alpn,
+        .server_hello = &client_server_hello,
+    };
+    var client_policy: tls.certificate.Policy = .init;
+    client_policy.insecure_no_chain_anchor = true;
+    const pq_groups = [_]driver.NamedGroup{.x25519_mlkem768};
+    var client_tls = try driver.Tls.init(client_storage, .{ .client = .{
+        .policy = client_policy,
+        .alpn = &.{"h3"},
+        .hybrid = .{
+            .supported_groups = &pq_groups,
+            .initial_key_share = .x25519_mlkem768,
+            .classical_fallback = .reject,
+        },
+        .advertised_groups = &pq_groups,
+        .key_share_groups = &pq_groups,
+    } }, @splat(0x33));
+    defer client_tls.deinit();
+
+    const server_storage: driver.Buffers = .{
+        .slots = &server_slots,
+        .out = &server_out,
+        .peer_bytes = .{ .initial = &server_initial, .handshake = &server_handshake, .app = &server_app },
+        .peer_shares = &server_shares,
+        .leaf_key = &server_leaf_key,
+        .extension_sink = &server_extension_sink,
+        .our_parameters = &server_our_parameters,
+        .peer_parameters = &server_peer_parameters,
+        .alpn = &server_alpn,
+        .server_hello = &server_server_hello,
+    };
+    var server_tls = try driver.Tls.init(server_storage, .{ .server = .{
+        .credentials = credentials,
+        .alpn = &.{"h3"},
+        .hybrid_groups = &.{.x25519_mlkem768},
+        .classical_groups = &.{},
+    } }, @splat(0x44));
+    defer server_tls.deinit();
+
+    client_loss = .{};
+    server_loss = .{};
+    var c_stream_slots: [4]quic.StreamTable.Slot = undefined;
+    var s_stream_slots: [4]quic.StreamTable.Slot = undefined;
+    var c_send_bytes: [4][1024]u8 = undefined;
+    var c_recv_bytes: [4][1024]u8 = undefined;
+    var s_send_bytes: [4][1024]u8 = undefined;
+    var s_recv_bytes: [4][1024]u8 = undefined;
+    var c_streams: [4]Conn.Stream = undefined;
+    var s_streams: [4]Conn.Stream = undefined;
+    for (0..4) |i| {
+        c_streams[i] = Conn.Stream.init(&c_send_bytes[i], &c_recv_bytes[i], 1024);
+        s_streams[i] = Conn.Stream.init(&s_send_bytes[i], &s_recv_bytes[i], 1024);
+    }
+
+    const client_addr = quic.Driver.Address.ip4(.{ 127, 0, 0, 1 }, 41001);
+    const server_addr = quic.Driver.Address.ip4(.{ 127, 0, 0, 1 }, 41002);
+
+    var c_conn: Conn = undefined;
+    var s_conn: Conn = undefined;
+    var c_driver: quic.Driver = undefined;
+    var s_driver: quic.Driver = undefined;
+    var c_slots: [4]quic.Driver.Slot = @splat(quic.Driver.Slot.empty);
+    var s_slots: [4]quic.Driver.Slot = @splat(quic.Driver.Slot.empty);
+    var c_records: [16]quic.Driver.Record = @splat(quic.Driver.Record.empty);
+    var s_records: [16]quic.Driver.Record = @splat(quic.Driver.Record.empty);
+    var offers_buf: [4]Conn.Offer = undefined;
+    var written_buf: [16]Conn.Written = undefined;
+    var control_buf: [8]quic.frame.Frame = undefined;
+
+    c_driver.init(.{
+        .peer = server_addr,
+        .conn = &c_conn,
+        .storage = .{
+            .streams = &c_streams,
+            .stream_slots = &c_stream_slots,
+            .slots = &c_slots,
+            .records = &c_records,
+            .max_datagram = @intCast(datagram.len),
+        },
+        .loss = client_loss.value(),
+        .idle_timeout_ms = 5_000,
+        .max_ack_delay_ms = TransportParameters.default_max_ack_delay,
+        .pool = null,
+        .peer_streams = .{ .bidi = 1, .uni = 1 },
+    });
+    s_driver.init(.{
+        .peer = client_addr,
+        .conn = &s_conn,
+        .storage = .{
+            .streams = &s_streams,
+            .stream_slots = &s_stream_slots,
+            .slots = &s_slots,
+            .records = &s_records,
+            .max_datagram = @intCast(datagram.len),
+        },
+        .loss = server_loss.value(),
+        .idle_timeout_ms = 5_000,
+        .max_ack_delay_ms = TransportParameters.default_max_ack_delay,
+        .pool = null,
+        .peer_streams = .{ .bidi = 1, .uni = 1 },
+    });
+
+    var sc: quic.Driver.Scratch = .{
+        .scratch = &payload,
+        .plaintext = &plaintext,
+        .frames = &frames,
+        .stream_events = &stream_events,
+        .offers = &offers_buf,
+        .written = &written_buf,
+        .control = &control_buf,
+        .events = &report,
+    };
+
+    const t0: quic.Driver.Duration = 1_000_000_000;
+    c_driver.begin(.{
+        .role = .client,
+        .loss = client_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &client_cid,
+        .connection_id_storage = &client_cid_storage,
+        .tls = client_tls.driver(),
+        .transport_parameters = client_parameters,
+        .crypto = .{ .initial = &client_crypto_initial, .handshake = &client_crypto_handshake, .app = "" },
+        .crypto_sent = .{ .initial = &client_sent_initial, .handshake = &client_sent_handshake, .app = "" },
+        .stream_slots = &c_stream_slots,
+        .streams = &c_streams,
+        .receive_limit = 4096,
+        .max_streams_bidi = 1,
+        .max_streams_uni = 1,
+    }, t0, &sc, null);
+    s_driver.begin(.{
+        .role = .server,
+        .loss = server_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &client_cid,
+        .source_connection_id = &dcid,
+        .peer_address_validated = true,
+        .tls = server_tls.driver(),
+        .transport_parameters = server_parameters,
+        .crypto = .{ .initial = &server_crypto_initial, .handshake = &server_crypto_handshake, .app = "" },
+        .crypto_sent = .{ .initial = &server_sent_initial, .handshake = &server_sent_handshake, .app = "" },
+        .stream_slots = &s_stream_slots,
+        .streams = &s_streams,
+        .receive_limit = 4096,
+        .max_streams_bidi = 1,
+        .max_streams_uni = 1,
+    }, t0, &sc, null);
+
+    // Pump handshake datagrams between the two sans-I/O drivers.
+    for (0..16) |_| {
+        var moved = false;
+        while (try c_driver.pollTransmit(t0, &datagram, &sc)) |tx| {
+            s_driver.feed(t0, client_addr, datagram[0..tx.len], &sc);
+            moved = true;
+        }
+        while (try s_driver.pollTransmit(t0, &datagram, &sc)) |tx| {
+            c_driver.feed(t0, server_addr, datagram[0..tx.len], &sc);
+            moved = true;
+        }
+        if (!moved) break;
+    }
+
+    try testing.expectEqual(quic.Driver.Phase.established, c_driver.phase);
+    try testing.expectEqual(quic.Driver.Phase.established, s_driver.phase);
+    try testing.expectEqual(driver.NamedGroup.x25519_mlkem768, client_tls.negotiatedGroup().?);
+    try testing.expectEqual(driver.NamedGroup.x25519_mlkem768, server_tls.negotiatedGroup().?);
+
+    // Open a stream, send request, server updates keys and replies.
+    const ch = try c_driver.tryOpenStream(.bidi);
+    _ = try c_driver.writeStream(ch, "sans-io request");
+    for (0..8) |_| {
+        var moved = false;
+        while (try c_driver.pollTransmit(t0 + 1_000_000, &datagram, &sc)) |tx| {
+            s_driver.feed(t0 + 1_000_000, client_addr, datagram[0..tx.len], &sc);
+            moved = true;
+        }
+        while (try s_driver.pollTransmit(t0 + 1_000_000, &datagram, &sc)) |tx| {
+            c_driver.feed(t0 + 1_000_000, server_addr, datagram[0..tx.len], &sc);
+            moved = true;
+        }
+        if (!moved) break;
+    }
+
+    const sh = (try s_driver.acceptStream()) orelse return error.TestUnexpectedResult;
+    var read: [64]u8 = undefined;
+    try testing.expectEqualStrings("sans-io request", read[0..try s_driver.readStream(sh, &read)]);
+
+    try s_conn.initiateKeyUpdate();
+    _ = try s_driver.writeStream(sh, "sans-io reply");
+    for (0..8) |_| {
+        var moved = false;
+        while (try s_driver.pollTransmit(t0 + 2_000_000, &datagram, &sc)) |tx| {
+            c_driver.feed(t0 + 2_000_000, server_addr, datagram[0..tx.len], &sc);
+            moved = true;
+        }
+        while (try c_driver.pollTransmit(t0 + 2_000_000, &datagram, &sc)) |tx| {
+            s_driver.feed(t0 + 2_000_000, client_addr, datagram[0..tx.len], &sc);
+            moved = true;
+        }
+        if (!moved) break;
+    }
+    try testing.expectEqualStrings("sans-io reply", read[0..try c_driver.readStream(ch, &read)]);
+
+    // Pull-mode close.
+    c_driver.close(0);
+    try testing.expectEqual(quic.Driver.Phase.closing, c_driver.phase);
+    const close_tx = (try c_driver.pollTransmit(t0 + 3_000_000, &datagram, &sc)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(quic.Driver.Phase.closed, c_driver.phase);
+    s_driver.feed(t0 + 3_000_000, client_addr, datagram[0..close_tx.len], &sc);
+    try testing.expectEqual(quic.Driver.Phase.closed, s_driver.phase);
+}
+
 // -- Storage ----------------------------------------------------------------
 //
 // File scope because a `Conn` holds slices into it and the test's frame is

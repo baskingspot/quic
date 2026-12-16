@@ -218,8 +218,10 @@ pub fn Sizing(comptime limits_given: SizingLimits) type {
 
         /// What one entry of the stream table costs, allocated whole by
         /// `listen` or `connect` whether a stream ever uses it or not: the
-        /// machine's stream state, the table's slot, and the shell's.
-        pub const table_entry_bytes = @sizeOf(Conn.Stream) + @sizeOf(StreamTable.Slot) + @sizeOf(Core.Slot);
+        /// machine's stream state, the table's slot, the driver's slot, and
+        /// the shell's.
+        pub const table_entry_bytes =
+            @sizeOf(Conn.Stream) + @sizeOf(StreamTable.Slot) + @sizeOf(Core.Slot) + @sizeOf(quic.Driver.Slot);
 
         /// The alignment `listenBytes`, `connect_bytes`, and
         /// `allocation_bytes` assume of a `FixedBufferAllocator`'s memory:
@@ -228,6 +230,7 @@ pub fn Sizing(comptime limits_given: SizingLimits) type {
             @alignOf(StreamTable.Slot),
             @alignOf(Conn.Stream),
             @alignOf(Core.Slot),
+            @alignOf(quic.Driver.Slot),
             arena_node_alignment,
             Pool.item_alignment.toByteUnits(),
         );
@@ -270,6 +273,7 @@ pub fn Sizing(comptime limits_given: SizingLimits) type {
                 end = mem.alignForward(usize, end, @alignOf(StreamTable.Slot)) + streams * @sizeOf(StreamTable.Slot);
                 end = mem.alignForward(usize, end, @alignOf(Conn.Stream)) + streams * @sizeOf(Conn.Stream);
                 end = mem.alignForward(usize, end, @alignOf(Core.Slot)) + streams * @sizeOf(Core.Slot);
+                end = mem.alignForward(usize, end, @alignOf(quic.Driver.Slot)) + streams * @sizeOf(quic.Driver.Slot);
             }
             if (pooled == 0) return end;
 
@@ -416,6 +420,7 @@ pub fn Sizing(comptime limits_given: SizingLimits) type {
                 .stream_slots = &.{},
                 .streams = &.{},
                 .slots = &.{},
+                .driver_slots = &.{},
                 .records = &self.records[index],
             };
         }
@@ -723,6 +728,7 @@ pub fn Endpoint(comptime S: type) type {
             self.socket.close(io);
             self.pool.deinit(self.allocator);
             for (&self.cores) |*core| {
+                self.allocator.free(core.storage.driver_slots);
                 self.allocator.free(core.storage.slots);
                 self.allocator.free(core.storage.streams);
                 self.allocator.free(core.storage.stream_slots);
@@ -850,7 +856,12 @@ pub fn Endpoint(comptime S: type) type {
                     self.allocator.free(streams);
                     return err;
                 };
-                core.attach(streams, slots);
+                const driver_slots = self.allocator.alloc(quic.Driver.Slot, count) catch |err| {
+                    self.allocator.free(slots);
+                    self.allocator.free(streams);
+                    return err;
+                };
+                core.attach(streams, slots, driver_slots);
             }
             self.pool = try .initCapacity(self.allocator, S.limits.preheat);
             self.pool_capacity = S.limits.preheat;
@@ -1544,12 +1555,12 @@ test "SizingLimits.datagram defaults to 1280 for pre-PMTU-discovery interop" {
 test "SizingLimits.connections reserves four connections" {
     const one = Sizing(.{});
     const four = Sizing(.{ .connections = 4 });
-    try testing.expectEqual(64736, @sizeOf(Endpoint(one)));
+    try testing.expectEqual(65312, @sizeOf(Endpoint(one)));
     try testing.expectEqual(35896, one.listenBytes(411));
     try testing.expectEqual(31168, one.connect_bytes);
     try testing.expectEqual(43264, one.allocation_bytes);
 
-    try testing.expectEqual(207136, @sizeOf(Endpoint(four)));
+    try testing.expectEqual(209440, @sizeOf(Endpoint(four)));
     try testing.expectEqual(150256, four.listenBytes(411));
     try testing.expectEqual(132592, four.connect_bytes);
     try testing.expectEqual(168680, four.allocation_bytes);

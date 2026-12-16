@@ -7,6 +7,18 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- `quic.Driver`: runtime-neutral single-connection QUIC driver over `Conn` and
+  `RecoveryDriver`, with no `std.Io`, socket, mutex, clock, or allocator
+  dependency. Callers feed datagrams with optional source addresses (`feed`),
+  advance timers using caller-supplied monotonic timestamps (`advance`), poll
+  at most one outgoing datagram per call into a caller buffer with upfront
+  capacity validation (`pollTransmit` / `maxTransmit`), query the next absolute
+  deadline (`nextDeadline`), open and operate streams without blocking
+  (`tryOpenStream`, `acceptStream`, `readStream`, `writeStream`), and drain
+  connection and stream events (`pollEvent`). Local closes and protocol errors
+  transition to `Phase.closing` so `CONNECTION_CLOSE` is emitted by the next
+  `pollTransmit`. `quic-io`'s `Core` now delegates protocol state, recovery,
+  delayed ACKs, and stream bookkeeping to `quic.Driver`.
 - `quic-tls` binds caller-owned leaf public-key storage
   (`Buffers.leaf_key`, `Fixed.leaf_key`, sized to
   `handshake_core.leaf_key_storage_len`) for `baskingspot/tls` certificate
