@@ -11,8 +11,8 @@ QUIC in Zig: sans-I/O packet and frame codecs, transport parameters, and the los
 Zig 0.17 only. The flake is the tool contract, from `baskingspot/nix`: direnv loads the dev shell from `.envrc`, which provides Zig, `ziglint`, and the base tools. Nothing comes from the system PATH. The shell is already in it, so run commands directly. For another directory's dev shell, use `direnv exec <dir> <command>`. The justfile is the command interface: `just test`, `just lint`, `just fuzz`, `just ci`. Run `just fmt` before you commit.
 
 TLS is built by default: `zig build test` runs the `quic-tls` driver, loopback,
-and handshake seam suites (`tests/tls_seam.zig`) over `baskingspot/tls`. The
-The tls pin is the v0.6.1 release, so an unset build is native. `-Dcrypto` is
+and handshake seam suites (`tests/tls_seam.zig`) over `baskingspot/tls`.
+The tls pin is the v0.9.0 release, so an unset build is native. `-Dcrypto` is
 forwarded to tls only when set; setting a backend forks the tls package, and a
 consumer that also depends on tls must pin the same version and pass the same
 value. On native, a clean build needs no OpenSSL
