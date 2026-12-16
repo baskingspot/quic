@@ -1141,11 +1141,7 @@ pub const Stream = struct {
                 // A read is what opens the window (§4.2), so the sender may now
                 // owe the peer a MAX_STREAM_DATA or MAX_DATA.
                 if (count > 0 and core.conn.hasFlowControlOwed()) {
-                    if (core.socket.started) {
-                        core.flushDirect();
-                    } else {
-                        core.socket.wakeSender();
-                    }
+                    core.socket.wakeSender();
                 }
                 return count;
             }
