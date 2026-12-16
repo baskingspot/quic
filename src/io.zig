@@ -1544,12 +1544,12 @@ test "SizingLimits.datagram defaults to 1280 for pre-PMTU-discovery interop" {
 test "SizingLimits.connections reserves four connections" {
     const one = Sizing(.{});
     const four = Sizing(.{ .connections = 4 });
-    try testing.expectEqual(132720, @sizeOf(Endpoint(one)));
+    try testing.expectEqual(64736, @sizeOf(Endpoint(one)));
     try testing.expectEqual(35896, one.listenBytes(411));
     try testing.expectEqual(31168, one.connect_bytes);
     try testing.expectEqual(43264, one.allocation_bytes);
 
-    try testing.expectEqual(479072, @sizeOf(Endpoint(four)));
+    try testing.expectEqual(207136, @sizeOf(Endpoint(four)));
     try testing.expectEqual(150256, four.listenBytes(411));
     try testing.expectEqual(132592, four.connect_bytes);
     try testing.expectEqual(168680, four.allocation_bytes);

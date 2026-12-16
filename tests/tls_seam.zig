@@ -64,7 +64,7 @@ const ClientAtEncryptedExtensions = struct {
             @splat(0x22),
             &.{},
             .aes_128_gcm_sha256,
-            &.{ .x25519 = self.server_keypair.public_key },
+            &.{ .x25519 = &self.server_keypair.public_key.data },
         );
         // The core derives the shared secret itself from the keypairs it holds,
         // so a consumer cannot hand it a wrong one.

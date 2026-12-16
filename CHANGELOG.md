@@ -7,6 +7,11 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- `quic-tls` binds caller-owned leaf public-key storage
+  (`Buffers.leaf_key`, `Fixed.leaf_key`, sized to
+  `handshake_core.leaf_key_storage_len`) for `baskingspot/tls` certificate
+  verification and adopts the borrowed `server_hello.KeyShare` API, cutting
+  `Endpoint(Sizing(.{}))` from 132,720 to 64,736 bytes on native.
 - RFC 9001 §6 1-RTT key updates: `protection.updateSecret`,
   `protection.updateKeys`, `protection.unprotectHeader`, and
   `protection.decryptPayload` derive next-generation keys using the version's
