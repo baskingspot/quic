@@ -61,6 +61,12 @@ const crypto_error: u64 = 0x100;
 /// Which half of the handshake this driver runs.
 pub const Role = enum { client, server };
 
+/// RFC 10024 hybrid key-exchange policy for a client handshake.
+pub const HybridPolicy = tls.ClientHandshake.HybridPolicy;
+
+/// TLS 1.3 named key-exchange group (RFC 8446 §4.2.7, RFC 10024).
+pub const NamedGroup = tls.kex.NamedGroup;
+
 /// What each role has to be told. A client must have a verification policy —
 /// there is no default, so no caller can compile a handshake that verifies
 /// nothing by omission — and a server must have credentials, because a
@@ -75,6 +81,15 @@ pub const Config = union(Role) {
         /// Answers a CertificateRequest. Null means this client never
         /// authenticates, and a server that asks ends the handshake.
         credentials: ?Credentials = null,
+        /// RFC 10024 hybrid key-exchange policy. Defaults to `.empty` so
+        /// existing callers stay classical unless they opt in.
+        hybrid: HybridPolicy = .empty,
+        /// Replaces supported_groups in the ClientHello, in order. Null
+        /// advertises the hybrid policy's groups and every present keypair.
+        advertised_groups: ?[]const NamedGroup = null,
+        /// Replaces the first flight's key_share entries, in order. Null
+        /// shares one entry per advertised group this client can key.
+        key_share_groups: ?[]const NamedGroup = null,
     },
     server: struct {
         credentials: Credentials,
@@ -82,6 +97,12 @@ pub const Config = union(Role) {
         /// Asks the client for a certificate under this policy. Null means the
         /// server never asks.
         client_policy: ?tls.certificate.Policy = null,
+        /// RFC 10024 hybrid groups accepted in server preference order.
+        /// Empty disables hybrid negotiation (default).
+        hybrid_groups: []const NamedGroup = &.{},
+        /// Classical groups accepted in server preference order. Null keeps
+        /// the core's default classical set; `&.{}` rejects classical groups.
+        classical_groups: ?[]const NamedGroup = null,
     },
 };
 
@@ -127,9 +148,52 @@ pub const Inbound = struct {
     app: []u8,
 };
 
-pub const Error = seam.Error || core.Error;
+pub const Error = seam.Error || core.Error || tls.ClientHandshake.Config.ValidationError ||
+    tls.ServerHandshake.ServerConfig.ValidationError;
 
 pub const Credentials = core.Credentials;
+
+/// Validate a server's hybrid and classical group lists before listening.
+pub fn validateServerGroups(
+    hybrid_groups: []const NamedGroup,
+    classical_groups: ?[]const NamedGroup,
+) tls.ServerHandshake.ServerConfig.ValidationError!void {
+    const keypairs: tls.KeyPairs = if (serverRequiresP384(hybrid_groups, classical_groups))
+        .initDeferredWithP384(.init(@splat(0)), .init(@splat(0)), .init(@splat(0)))
+    else
+        .initDeferred(.init(@splat(0)), .init(@splat(0)));
+    const server_policy: tls.ServerHandshake.ServerConfig = .{
+        .hybrid_groups = hybrid_groups,
+        .classical_groups = classical_groups,
+    };
+    try server_policy.validate(&keypairs);
+}
+
+fn clientRequiresP384(
+    hybrid: HybridPolicy,
+    advertised_groups: ?[]const NamedGroup,
+    key_share_groups: ?[]const NamedGroup,
+) bool {
+    if (hybrid.requiresP384()) return true;
+    if (advertised_groups) |groups| {
+        if (std.mem.findScalar(NamedGroup, groups, .secp384r1) != null) return true;
+    }
+    if (key_share_groups) |groups| {
+        if (std.mem.findScalar(NamedGroup, groups, .secp384r1) != null) return true;
+    }
+    return false;
+}
+
+fn serverRequiresP384(
+    hybrid_groups: []const NamedGroup,
+    classical_groups: ?[]const NamedGroup,
+) bool {
+    if (tls.capabilities.requiresP384(hybrid_groups)) return true;
+    if (classical_groups) |groups| {
+        if (std.mem.findScalar(NamedGroup, groups, .secp384r1) != null) return true;
+    }
+    return false;
+}
 
 /// Why `Storage.credentials`, `Fixed.decodeChain`, or `Fixed.loadKey` refused
 /// a certificate or key.
@@ -223,9 +287,10 @@ const hello_slack = 1024;
 
 /// §4.1.3 of RFC 8446's ServerHello, at its longest: the 76 bytes of header,
 /// session id echo (32), and extension lengths, the supported_versions
-/// extension (6), and a key_share with a P-384 public key (97, the largest
-/// classical share) in 105.
-const server_hello_len = 76 + 6 + 105;
+/// extension (6), and a key_share carrying the largest hybrid or standalone
+/// KEM share (`tls.server_hello.max_kem_share_len`, 1,665 bytes) plus 8 bytes
+/// of extension and entry framing.
+const server_hello_len = 76 + 6 + 8 + tls.server_hello.max_kem_share_len;
 
 /// The largest ClientHello either side handles, which the server holds whole
 /// until it answers.
@@ -666,13 +731,37 @@ pub const Tls = struct {
             .app_secrets = .{},
         };
 
+        errdefer self.keypairs.secureZero();
+
         switch (config) {
             .client => |client_config| {
                 self.role = .client;
+                if (clientRequiresP384(
+                    client_config.hybrid,
+                    client_config.advertised_groups,
+                    client_config.key_share_groups,
+                )) {
+                    self.keypairs.useP384(try tls.p384.KeyPair.generate());
+                }
+                const validate_config: tls.ClientHandshake.Config = .{
+                    .keypairs = self.keypairs,
+                    .host_name = client_config.server_name,
+                    .now_sec = 0,
+                    .random = .init(random),
+                    .alpn_protocols = client_config.alpn,
+                    .hybrid = client_config.hybrid,
+                    .advertised_groups = client_config.advertised_groups,
+                    .key_share_groups = client_config.key_share_groups,
+                };
+                try validate_config.validate();
+
                 var client = core.Client.init(storage.slots, client_config.policy);
                 client.useKeypairs(self.keypairs);
                 client.receiveExtensions(&allowed_extensions, self.extension_sink.items);
                 client.offerAlpn(client_config.alpn);
+                client.hybrid = client_config.hybrid;
+                client.advertised_groups = client_config.advertised_groups;
+                client.key_share_groups = client_config.key_share_groups;
                 // A client that was given credentials answers a
                 // CertificateRequest; the core reads them at that moment.
                 client.credentials = client_config.credentials;
@@ -685,11 +774,26 @@ pub const Tls = struct {
             },
             .server => |server_config| {
                 self.role = .server;
+                if (serverRequiresP384(server_config.hybrid_groups, server_config.classical_groups)) {
+                    self.keypairs.useP384(try tls.p384.KeyPair.generate());
+                }
+                const server_policy: tls.ServerHandshake.ServerConfig = .{
+                    .alpn_protocols = server_config.alpn,
+                    .hybrid_groups = server_config.hybrid_groups,
+                    .classical_groups = server_config.classical_groups,
+                    .credentials = .{ .single = server_config.credentials },
+                };
+                try server_policy.validate(&self.keypairs);
+
                 var server = core.Server.init(storage.slots);
                 server.useKeypairs(self.keypairs);
                 server.usePeerShareStorage(storage.peer_shares);
                 server.receiveExtensions(&allowed_extensions, self.extension_sink);
                 server.supportAlpn(server_config.alpn);
+                if (server_config.hybrid_groups.len != 0) {
+                    try server.supportHybrid(server_config.hybrid_groups);
+                }
+                server.classical_groups = server_config.classical_groups;
                 if (server_config.client_policy) |policy| server.requireClientCertificate(policy);
                 self.credentials = server_config.credentials;
                 // A flight that does not fit is a caller bug with no partial
@@ -734,6 +838,15 @@ pub const Tls = struct {
     pub fn selectedAlpn(self: *const Tls) ?[]const u8 {
         if (self.alpn_len == 0) return null;
         return self.alpn[0..self.alpn_len];
+    }
+
+    /// The key-exchange group the handshake settled on, or null before
+    /// ServerHello is processed.
+    pub fn negotiatedGroup(self: *const Tls) ?NamedGroup {
+        return switch (self.engine) {
+            .client => |*client| client.negotiatedGroup(),
+            .server => |*server| server.negotiatedGroup(),
+        };
     }
 
     /// The transport error code for the failure, once `failed`.
@@ -1033,25 +1146,23 @@ pub const Tls = struct {
 
     fn composeServerFirst(self: *Tls, server: *core.Server, hello: []const u8) anyerror!void {
         const parsed = try tls.client_hello.parse(hello, .{});
-        const suite = preferredSuite(parsed.cipher_suites) orelse return error.HandshakeFailed;
-        const share = serverShare(parsed, self.keypairs) orelse return error.HandshakeFailed;
-        const server_hello = try tls.server_hello.encodeWithKeyShare(
-            self.server_hello,
-            self.random,
-            parsed.legacy_session_id,
-            suite,
-            &share,
-        );
-        try server.provide(.plaintext, hello, suite, server_hello);
+        const suite = preferredSuite(parsed.cipher_suites) orelse return error.UnsupportedCipherSuite;
+        try server.provideClientHello(.plaintext, hello, suite);
         // The client's parameters borrow the ClientHello, which is about to be
         // dropped from the reassembly buffer.
         try self.capturePeer();
+        _ = try server.sendServerHello(
+            .init(self.random),
+            parsed.legacy_session_id,
+            self.server_hello,
+        );
         try server.sendFlight(self.credentials.?, null, self.out);
     }
 
     fn fail(self: *Tls, err: anyerror) seam.Error {
         self.failed = true;
-        self.failure = crypto_error + (self.our_alert orelse self.alert orelse internal_error);
+        const mapped: ?u8 = if (tls.alert.alertForError(err)) |desc| @backingInt(desc) else null;
+        self.failure = crypto_error + (self.our_alert orelse self.alert orelse mapped orelse internal_error);
         // A caller-owned buffer that is too small is the caller's error, and
         // the machine names it, whether this driver found it (`NoSpace`) or
         // tls's encoder did (`BufferTooShort`); everything else is a failed
@@ -1097,18 +1208,6 @@ fn preferredSuite(offered: []const u8) ?tls.CipherSuite {
     return null;
 }
 
-/// The key share to answer with: the first group the client sent a share for
-/// that this endpoint has keypairs for.
-fn serverShare(parsed: tls.client_hello.Parsed, keypairs: tls.KeyPairs) ?tls.server_hello.KeyShare {
-    if (parsed.public_key != null) return .{ .x25519 = keypairs.x25519.public_key };
-    if (parsed.public_key_p256 != null) return .{ .secp256r1 = keypairs.p256.public_key };
-    if (parsed.public_key_p384 != null) {
-        const pair = keypairs.p384 orelse return null;
-        return .{ .secp384r1 = pair.public_key };
-    }
-    return null;
-}
-
 fn longest(protocols: []const []const u8) ?[]const u8 {
     var found: ?[]const u8 = null;
     for (protocols) |protocol| {
@@ -1137,7 +1236,7 @@ const test_storage = struct {
     var our_parameters: [512]u8 = undefined;
     var peer_parameters: [512]u8 = undefined;
     var alpn: [64]u8 = undefined;
-    var server_hello: [256]u8 = undefined;
+    var server_hello: [server_hello_len]u8 = undefined;
 
     fn storage() Buffers {
         extension_sink = .init(&extension_slots);
@@ -1548,12 +1647,134 @@ test "the flight Flight.lengths allows for bounds the core's flightBufferLen" {
     try testing.expect(flightLen(limits, limits.chain) >= required);
 }
 
-// RFC 8446 §4.1.3: a ServerHello that echoes the longest session id and answers
-// with the largest classical key share fits the buffer set aside for it.
+// RFC 8446 §4.1.3, RFC 10024: a ServerHello that echoes the longest session id
+// and answers with the largest hybrid KEM share fits the buffer set aside for it.
 test "server_hello_len holds the longest ServerHello this driver composes" {
     var out: [server_hello_len]u8 = undefined;
-    const share: tls.server_hello.KeyShare = .{ .secp384r1 = (try tls.p384.KeyPair.generate()).public_key };
+    var kem_data: @FieldType(@FieldType(tls.server_hello.KeyShare, "kem"), "data") = .empty;
+    kem_data.appendSliceAssumeCapacity(&@as([tls.server_hello.max_kem_share_len]u8, @splat(0x42)));
+    const share: tls.server_hello.KeyShare = .{ .kem = .{
+        .group = .secp384r1_mlkem1024,
+        .data = kem_data,
+    } };
     const session_id: [32]u8 = @splat(0);
     const hello = try tls.server_hello.encodeWithKeyShare(&out, test_random, &session_id, .aes_128_gcm_sha256, &share);
     try testing.expectEqual(server_hello_len, hello.len);
+}
+
+// RFC 8446 §4.2.7, §4.2.8, RFC 10024 — a hybrid-only client and hybrid-only
+// server complete a handshake on X25519MLKEM768, and either side rejects a
+// classical-only peer with CRYPTO_ERROR(handshake_failure).
+test "RFC 10024, hybrid-only handshake succeeds and rejects classical peers" {
+    if (comptime !tls.capabilities.supportsHybridGroup(.client, .x25519_mlkem768))
+        return error.SkipZigTest;
+
+    const pq_groups = [_]NamedGroup{.x25519_mlkem768};
+    const pq_hybrid: HybridPolicy = .{
+        .supported_groups = &pq_groups,
+        .initial_key_share = .x25519_mlkem768,
+        .classical_fallback = .reject,
+    };
+    const limits: Limits = .{ .chain = fixture.certificate_der, .alpn = 10, .parameters = 64 };
+    const insecure: Trust = .insecure;
+    const handshake_failure = crypto_error + @backingInt(tls.alert.Description.handshake_failure);
+
+    // Hybrid-only client + hybrid-only server succeeds on X25519MLKEM768.
+    {
+        var client: Storage(limits) = undefined;
+        var server: Storage(limits) = undefined;
+        client.init();
+        defer client.deinit();
+        server.init();
+        defer server.deinit();
+
+        const credentials = try server.credentials(fixture.certificate, fixture.key);
+        const server_driver = try server.start(.{ .server = .{
+            .credentials = credentials,
+            .alpn = &.{"postgresql"},
+            .hybrid_groups = &pq_groups,
+            .classical_groups = &.{},
+        } }, @splat(0x22));
+        const client_driver = try client.start(.{ .client = .{
+            .policy = insecure.policy(),
+            .alpn = &.{"postgresql"},
+            .hybrid = pq_hybrid,
+            .advertised_groups = &pq_groups,
+            .key_share_groups = &pq_groups,
+        } }, @splat(0x11));
+
+        try client_driver.setTransportParameters("client");
+        try server_driver.setTransportParameters("server");
+        const first = (try client_driver.next()).?;
+        // Verify the ClientHello carries only the pinned hybrid group and share.
+        const parsed = try tls.client_hello.parse(first.bytes, .{});
+        try testing.expect(parsed.groups.contains(.x25519_mlkem768));
+        try testing.expect(!parsed.groups.contains(.x25519));
+        try testing.expect(!parsed.groups.contains(.secp256r1));
+        try testing.expectEqual(@as(usize, 1), parsed.hybrid_key_shares.len);
+        try testing.expect(parsed.public_key == null);
+        try testing.expect(parsed.public_key_p256 == null);
+
+        try server_driver.feed(first.level, first.bytes);
+        try exchange(client_driver, server_driver);
+        try testing.expect(client.fixed.engine.done());
+        try testing.expect(server.fixed.engine.done());
+        try testing.expectEqual(@as(?NamedGroup, .x25519_mlkem768), client.fixed.engine.negotiatedGroup());
+        try testing.expectEqual(@as(?NamedGroup, .x25519_mlkem768), server.fixed.engine.negotiatedGroup());
+    }
+
+    // Hybrid-only client against classical-only server fails with handshake_failure.
+    {
+        var client: Storage(limits) = undefined;
+        var server: Storage(limits) = undefined;
+        client.init();
+        defer client.deinit();
+        server.init();
+        defer server.deinit();
+
+        const credentials = try server.credentials(fixture.certificate, fixture.key);
+        const server_driver = try server.start(.{ .server = .{
+            .credentials = credentials,
+            .alpn = &.{"postgresql"},
+        } }, @splat(0x22));
+        const client_driver = try client.start(.{ .client = .{
+            .policy = insecure.policy(),
+            .alpn = &.{"postgresql"},
+            .hybrid = pq_hybrid,
+            .advertised_groups = &pq_groups,
+            .key_share_groups = &pq_groups,
+        } }, @splat(0x11));
+
+        try client_driver.setTransportParameters("client");
+        try server_driver.setTransportParameters("server");
+        try testing.expectError(error.HandshakeFailed, exchange(client_driver, server_driver));
+        try testing.expectEqual(handshake_failure, server_driver.errorCode());
+    }
+
+    // Classical-only client against hybrid-only server fails with handshake_failure.
+    {
+        var client: Storage(limits) = undefined;
+        var server: Storage(limits) = undefined;
+        client.init();
+        defer client.deinit();
+        server.init();
+        defer server.deinit();
+
+        const credentials = try server.credentials(fixture.certificate, fixture.key);
+        const server_driver = try server.start(.{ .server = .{
+            .credentials = credentials,
+            .alpn = &.{"postgresql"},
+            .hybrid_groups = &pq_groups,
+            .classical_groups = &.{},
+        } }, @splat(0x22));
+        const client_driver = try client.start(.{ .client = .{
+            .policy = insecure.policy(),
+            .alpn = &.{"postgresql"},
+        } }, @splat(0x11));
+
+        try client_driver.setTransportParameters("client");
+        try server_driver.setTransportParameters("server");
+        try testing.expectError(error.HandshakeFailed, exchange(client_driver, server_driver));
+        try testing.expectEqual(handshake_failure, server_driver.errorCode());
+    }
 }

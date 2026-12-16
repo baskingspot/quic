@@ -7,6 +7,16 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- `quic-tls` and `quic-io` hybrid post-quantum key-exchange support (RFC 10024):
+  `Config.client` and `Endpoint.Connect` add `hybrid`, `advertised_groups`, and
+  `key_share_groups`; `Config.server` and `Endpoint.Listen` add `hybrid_groups`
+  and `classical_groups`; `Tls.negotiatedGroup()` and
+  `Connection.negotiatedGroup()` report the selected group. The server driver
+  now delegates ServerHello key selection and encapsulation to
+  `handshake_core.Server.provideClientHello` and `sendServerHello`, raises the
+  ServerHello flight buffer to 1,755 bytes to hold hybrid KEM shares, and maps
+  TLS engine errors through `tls.alert.alertForError` so policy rejections emit
+  `CRYPTO_ERROR(handshake_failure)`.
 - RFC 9368's `version_information` transport parameter (0x11): a Chosen Version
   and a list of Available Versions, encoded and validated for both roles, and
   checked when the handshake hands over the peer's parameters. `Conn` closes a

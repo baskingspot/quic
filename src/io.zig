@@ -62,6 +62,10 @@ pub const IpAddress = Io.net.IpAddress;
 pub const ShutdownHow = Io.net.ShutdownHow;
 
 pub const Direction = quic.stream_id.Direction;
+/// RFC 10024 hybrid key-exchange policy for a client handshake.
+pub const HybridPolicy = driver.HybridPolicy;
+/// TLS 1.3 named key-exchange group (RFC 8446 §4.2.7, RFC 10024).
+pub const NamedGroup = driver.NamedGroup;
 /// How a client decides whether to believe a server's certificate.
 pub const Trust = driver.Trust;
 
@@ -451,6 +455,8 @@ pub fn Endpoint(comptime S: type) type {
         drivers: [S.limits.connections]quic.handshake.Driver,
         credentials: [S.limits.connections]driver.Credentials,
         alpn: []const []const u8,
+        hybrid_groups: []const NamedGroup,
+        classical_groups: ?[]const NamedGroup,
         parameters: TransportParameters,
         /// What the handshake's buffers, the stream table, and the pool come
         /// from, until `deinit`.
@@ -486,6 +492,13 @@ pub fn Endpoint(comptime S: type) type {
             /// The protocols this server speaks, in its order of preference.
             /// Borrowed: the slice and the names must outlive the endpoint.
             alpn: []const []const u8 = &.{},
+            /// RFC 10024 hybrid groups accepted in server preference order.
+            /// Empty disables hybrid negotiation (default). Borrowed.
+            hybrid_groups: []const NamedGroup = &.{},
+            /// Classical groups accepted in server preference order. Null keeps
+            /// the core's default classical set; `&.{}` rejects classical groups.
+            /// Borrowed.
+            classical_groups: ?[]const NamedGroup = null,
             /// This endpoint's limits. The windows, the stream counts when both
             /// are null, and max_udp_payload_size come from the sizing; the
             /// connection IDs from the handshake. max_idle_timeout also bounds
@@ -507,6 +520,17 @@ pub fn Endpoint(comptime S: type) type {
             alpn: []const []const u8 = &.{},
             /// There is no default: a client states whether it verifies.
             trust: Trust,
+            /// RFC 10024 hybrid key-exchange policy. Defaults to `.empty` so
+            /// existing callers stay classical unless they opt in. Borrowed.
+            hybrid: HybridPolicy = .empty,
+            /// Replaces supported_groups in the ClientHello, in order. Null
+            /// advertises the hybrid policy's groups and every present keypair.
+            /// Borrowed.
+            advertised_groups: ?[]const NamedGroup = null,
+            /// Replaces the first flight's key_share entries, in order. Null
+            /// shares one entry per advertised group this client can key.
+            /// Borrowed.
+            key_share_groups: ?[]const NamedGroup = null,
             /// As in `Listen`.
             parameters: TransportParameters = TransportParameters.empty,
         };
@@ -588,6 +612,9 @@ pub fn Endpoint(comptime S: type) type {
             self.prepare(allocator, config.io, config.socket, nowhere, config.parameters, true);
             if (S.limits.connections > Socket.max_connections) return error.TooManyConnections;
             self.alpn = config.alpn;
+            self.hybrid_groups = config.hybrid_groups;
+            self.classical_groups = config.classical_groups;
+            try driver.validateServerGroups(config.hybrid_groups, config.classical_groups);
             try self.loadCredentials(config.certificate, config.key);
             try self.allocateFlight(.server);
             try self.allocateStreams();
@@ -606,7 +633,12 @@ pub fn Endpoint(comptime S: type) type {
                 try self.socket.changed.wait(io, &self.socket.mutex);
             }
             const core = self.takeAccepted();
-            return .{ .core = core, .generation = core.generation };
+            const index = (@intFromPtr(core) - @intFromPtr(&self.cores[0])) / @sizeOf(Core);
+            return .{
+                .core = core,
+                .generation = core.generation,
+                .negotiated_group = self.sizing.tls[index].engine.negotiatedGroup(),
+            };
         }
 
         /// Wait for the socket loop to process one first datagram. This keeps
@@ -640,6 +672,9 @@ pub fn Endpoint(comptime S: type) type {
                 .policy = config.trust.policy(),
                 .server_name = config.server_name,
                 .alpn = config.alpn,
+                .hybrid = config.hybrid,
+                .advertised_groups = config.advertised_groups,
+                .key_share_groups = config.key_share_groups,
             } });
             const sizing = &self.sizing;
             const storage = &core.storage;
@@ -665,7 +700,11 @@ pub fn Endpoint(comptime S: type) type {
             errdefer core.close(io, 0, generation);
             try self.socket.start();
             try core.awaitEstablished(io);
-            return .{ .core = core, .generation = generation };
+            return .{
+                .core = core,
+                .generation = generation,
+                .negotiated_group = self.sizing.tls[index].engine.negotiatedGroup(),
+            };
         }
 
         /// Cancel the socket's tasks, return once neither runs, close the
@@ -937,6 +976,8 @@ pub fn Endpoint(comptime S: type) type {
             self.drivers[index] = try self.startTls(io, index, .{ .server = .{
                 .credentials = self.credentials[index],
                 .alpn = self.alpn,
+                .hybrid_groups = self.hybrid_groups,
+                .classical_groups = self.classical_groups,
             } });
             const sizing = &self.sizing;
             const core = &self.cores[index];
@@ -987,6 +1028,13 @@ pub const Connection = struct {
     /// The connection generation this handle names, so a reused core cannot
     /// make an old handle act on a later connection.
     generation: u64,
+    /// The TLS 1.3 key-exchange group negotiated during the handshake.
+    negotiated_group: ?NamedGroup = null,
+
+    /// The TLS 1.3 key-exchange group negotiated for this connection.
+    pub fn negotiatedGroup(self: Connection) ?NamedGroup {
+        return self.negotiated_group;
+    }
 
     pub const AcceptStreamError = ConnectionError || Io.Cancelable;
     /// `error.OutOfMemory` is the pool, which could not grow: the connection
@@ -1462,15 +1510,15 @@ test "RFC 9000 §17.2.5, a client endpoint reserves room for a Retry" {
 test "SizingLimits.connections reserves four connections" {
     const one = Sizing(.{});
     const four = Sizing(.{ .connections = 4 });
-    try testing.expectEqual(133280, @sizeOf(Endpoint(one)));
-    try testing.expectEqual(34312, one.listenBytes(411));
+    try testing.expectEqual(133312, @sizeOf(Endpoint(one)));
+    try testing.expectEqual(35880, one.listenBytes(411));
     try testing.expectEqual(31152, one.connect_bytes);
-    try testing.expectEqual(41680, one.allocation_bytes);
+    try testing.expectEqual(43248, one.allocation_bytes);
 
-    try testing.expectEqual(478880, @sizeOf(Endpoint(four)));
-    try testing.expectEqual(143920, four.listenBytes(411));
+    try testing.expectEqual(478912, @sizeOf(Endpoint(four)));
+    try testing.expectEqual(150192, four.listenBytes(411));
     try testing.expectEqual(132528, four.connect_bytes);
-    try testing.expectEqual(162344, four.allocation_bytes);
+    try testing.expectEqual(168616, four.allocation_bytes);
 }
 
 test "SizingLimits.connections above Socket.max_connections is refused at listen" {
@@ -2242,6 +2290,197 @@ test "RFC 8446 §4.6, a post-handshake message of tls.post_handshake bytes arriv
     const half = over.len / 2;
     try testServerCrypto(offset, over[0..half]);
     try testing.expectError(error.NoSpace, testServerCrypto(offset + half, over[half..]));
+}
+
+var pq_server_endpoint: Endpoint(Sizing(.{})) = undefined;
+var pq_client_endpoint: Endpoint(Sizing(.{})) = undefined;
+
+// RFC 9001 §4, RFC 10024 — a PQ-only client and PQ-only server complete a
+// multi-packet Initial handshake over real UDP loopback, negotiate
+// X25519MLKEM768, and exchange stream bytes both ways.
+test "RFC 10024, quic-io completes a hybrid-only handshake over loopback UDP" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const pq_groups = [_]NamedGroup{.x25519_mlkem768};
+    const pq_hybrid: HybridPolicy = .{
+        .supported_groups = &pq_groups,
+        .initial_key_share = .x25519_mlkem768,
+        .classical_fallback = .reject,
+    };
+
+    // Invalid server group policy (no hybrid and no classical) fails at listen.
+    {
+        const any: IpAddress = .{ .ip4 = .loopback(0) };
+        try testing.expectError(error.NoKeyExchangeGroups, pq_server_endpoint.listen(testing.allocator, .{
+            .io = io,
+            .socket = try any.bind(io, .{ .mode = .dgram, .protocol = .udp }),
+            .certificate = test_certificate,
+            .key = test_key,
+            .hybrid_groups = &.{},
+            .classical_groups = &.{},
+        }));
+        pq_server_endpoint.deinit(io);
+    }
+
+    var address: IpAddress = undefined;
+    const server_socket = bound: {
+        var port: u16 = 47701;
+        while (port < 47751) : (port += 1) {
+            address = .{ .ip4 = .loopback(port) };
+            break :bound address.bind(io, .{ .mode = .dgram, .protocol = .udp }) catch continue;
+        }
+        return error.NoFreePort;
+    };
+
+    try pq_server_endpoint.listen(testing.allocator, .{
+        .io = io,
+        .socket = server_socket,
+        .certificate = test_certificate,
+        .key = test_key,
+        .alpn = &.{"postgresql"},
+        .hybrid_groups = &pq_groups,
+        .classical_groups = &.{},
+    });
+    defer pq_server_endpoint.deinit(io);
+
+    var accepting = try io.concurrent(Endpoint(Sizing(.{})).accept, .{ &pq_server_endpoint, io });
+
+    const client_bind: IpAddress = .{ .ip4 = .loopback(0) };
+    const client_socket = try client_bind.bind(io, .{ .mode = .dgram, .protocol = .udp });
+    const client_conn = try pq_client_endpoint.connect(testing.allocator, .{
+        .io = io,
+        .socket = client_socket,
+        .peer = address,
+        .server_name = "localhost",
+        .alpn = &.{"postgresql"},
+        .trust = .insecure,
+        .hybrid = pq_hybrid,
+        .advertised_groups = &pq_groups,
+        .key_share_groups = &pq_groups,
+    });
+    defer pq_client_endpoint.deinit(io);
+
+    const server_conn = try accepting.await(io);
+    try testing.expectEqual(@as(?NamedGroup, .x25519_mlkem768), client_conn.negotiatedGroup());
+    try testing.expectEqual(@as(?NamedGroup, .x25519_mlkem768), server_conn.negotiatedGroup());
+
+    const client_stream = try client_conn.openStream(io, .bidi);
+    try testing.expectEqual(@as(usize, 4), try client_stream.write(io, "ping"));
+    try client_stream.shutdown(io, .send);
+
+    const server_stream = try server_conn.acceptStream(io);
+    var recv_buf: [16]u8 = undefined;
+    var recv_slices = [_][]u8{&recv_buf};
+    const n_req = try server_stream.read(io, &recv_slices);
+    try testing.expectEqualStrings("ping", recv_buf[0..n_req]);
+    try testing.expectEqual(@as(usize, 4), try server_stream.write(io, "pong"));
+    try server_stream.shutdown(io, .send);
+
+    const n_resp = try client_stream.read(io, &recv_slices);
+    try testing.expectEqualStrings("pong", recv_buf[0..n_resp]);
+
+    client_conn.close(io);
+    server_conn.close(io);
+}
+
+// RFC 9001 §4.8, RFC 10024 — a hybrid-only client fails over loopback UDP when
+// the server offers classical groups only.
+test "RFC 10024, quic-io hybrid-only client fails against a classical-only server" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const pq_groups = [_]NamedGroup{.x25519_mlkem768};
+    const pq_hybrid: HybridPolicy = .{
+        .supported_groups = &pq_groups,
+        .initial_key_share = .x25519_mlkem768,
+        .classical_fallback = .reject,
+    };
+
+    var address: IpAddress = undefined;
+    const server_socket = bound: {
+        var port: u16 = 47751;
+        while (port < 47801) : (port += 1) {
+            address = .{ .ip4 = .loopback(port) };
+            break :bound address.bind(io, .{ .mode = .dgram, .protocol = .udp }) catch continue;
+        }
+        return error.NoFreePort;
+    };
+
+    try pq_server_endpoint.listen(testing.allocator, .{
+        .io = io,
+        .socket = server_socket,
+        .certificate = test_certificate,
+        .key = test_key,
+        .alpn = &.{"postgresql"},
+    });
+    defer pq_server_endpoint.deinit(io);
+
+    const client_bind: IpAddress = .{ .ip4 = .loopback(0) };
+    const client_socket = try client_bind.bind(io, .{ .mode = .dgram, .protocol = .udp });
+    var params = TransportParameters.empty;
+    params.max_idle_timeout = 2000;
+    try testing.expectError(error.ConnectionClosed, pq_client_endpoint.connect(testing.allocator, .{
+        .io = io,
+        .socket = client_socket,
+        .peer = address,
+        .server_name = "localhost",
+        .alpn = &.{"postgresql"},
+        .trust = .insecure,
+        .hybrid = pq_hybrid,
+        .advertised_groups = &pq_groups,
+        .key_share_groups = &pq_groups,
+        .parameters = params,
+    }));
+    pq_client_endpoint.deinit(io);
+}
+
+// RFC 9001 §4.8, RFC 10024 — a classical-only client fails over loopback UDP
+// when the server accepts hybrid groups only (`classical_groups = &.{}`).
+test "RFC 10024, quic-io classical-only client fails against a hybrid-only server" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const pq_groups = [_]NamedGroup{.x25519_mlkem768};
+
+    var address: IpAddress = undefined;
+    const server_socket = bound: {
+        var port: u16 = 47801;
+        while (port < 47851) : (port += 1) {
+            address = .{ .ip4 = .loopback(port) };
+            break :bound address.bind(io, .{ .mode = .dgram, .protocol = .udp }) catch continue;
+        }
+        return error.NoFreePort;
+    };
+
+    try pq_server_endpoint.listen(testing.allocator, .{
+        .io = io,
+        .socket = server_socket,
+        .certificate = test_certificate,
+        .key = test_key,
+        .alpn = &.{"postgresql"},
+        .hybrid_groups = &pq_groups,
+        .classical_groups = &.{},
+    });
+    defer pq_server_endpoint.deinit(io);
+
+    const client_bind: IpAddress = .{ .ip4 = .loopback(0) };
+    const client_socket = try client_bind.bind(io, .{ .mode = .dgram, .protocol = .udp });
+    var params = TransportParameters.empty;
+    params.max_idle_timeout = 2000;
+    try testing.expectError(error.ConnectionClosed, pq_client_endpoint.connect(testing.allocator, .{
+        .io = io,
+        .socket = client_socket,
+        .peer = address,
+        .server_name = "localhost",
+        .alpn = &.{"postgresql"},
+        .trust = .insecure,
+        .parameters = params,
+    }));
+    pq_client_endpoint.deinit(io);
 }
 
 test {
