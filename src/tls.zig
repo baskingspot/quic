@@ -1778,3 +1778,90 @@ test "RFC 10024, hybrid-only handshake succeeds and rejects classical peers" {
         try testing.expectEqual(handshake_failure, server_driver.errorCode());
     }
 }
+
+// RFC 10024, RFC 8446 §4.2.7: a hybrid-only `secp384r1_mlkem1024` handshake
+// makes both ends derive the P-384 keypair the group needs.
+test "RFC 10024, hybrid-only secp384r1_mlkem1024 derives P-384 keypairs" {
+    if (comptime !tls.capabilities.supportsHybridGroup(.client, .secp384r1_mlkem1024))
+        return error.SkipZigTest;
+    if (comptime !tls.capabilities.supportsHybridGroup(.server, .secp384r1_mlkem1024))
+        return error.SkipZigTest;
+
+    const groups = [_]NamedGroup{.secp384r1_mlkem1024};
+    const policy: HybridPolicy = .{
+        .supported_groups = &groups,
+        .initial_key_share = .secp384r1_mlkem1024,
+        .classical_fallback = .reject,
+    };
+    const limits: Limits = .{ .chain = fixture.certificate_der, .alpn = 10, .parameters = 64 };
+    const insecure: Trust = .insecure;
+    var client: Storage(limits) = undefined;
+    var server: Storage(limits) = undefined;
+    client.init();
+    defer client.deinit();
+    server.init();
+    defer server.deinit();
+
+    const credentials = try server.credentials(fixture.certificate, fixture.key);
+    const server_driver = try server.start(.{ .server = .{
+        .credentials = credentials,
+        .alpn = &.{"postgresql"},
+        .hybrid_groups = &groups,
+        .classical_groups = &.{},
+    } }, @splat(0x22));
+    const client_driver = try client.start(.{ .client = .{
+        .policy = insecure.policy(),
+        .alpn = &.{"postgresql"},
+        .hybrid = policy,
+        .advertised_groups = &groups,
+        .key_share_groups = &groups,
+    } }, @splat(0x11));
+
+    try client_driver.setTransportParameters("client");
+    try server_driver.setTransportParameters("server");
+    try exchange(client_driver, server_driver);
+    try testing.expect(client.fixed.engine.done());
+    try testing.expect(server.fixed.engine.done());
+    try testing.expectEqual(@as(?NamedGroup, .secp384r1_mlkem1024), client.fixed.engine.negotiatedGroup());
+    try testing.expectEqual(@as(?NamedGroup, .secp384r1_mlkem1024), server.fixed.engine.negotiatedGroup());
+}
+
+// RFC 8446 §4.2.7: an explicit classical policy pinning `secp384r1` makes both
+// ends derive P-384 keypairs.
+test "RFC 8446 §4.2.7, explicit secp384r1 policy derives P-384 keypairs" {
+    if (comptime !tls.capabilities.supportsGroup(.client, .secp384r1))
+        return error.SkipZigTest;
+    if (comptime !tls.capabilities.supportsGroup(.server, .secp384r1))
+        return error.SkipZigTest;
+
+    const groups = [_]NamedGroup{.secp384r1};
+    const limits: Limits = .{ .chain = fixture.certificate_der, .alpn = 10, .parameters = 64 };
+    const insecure: Trust = .insecure;
+    var client: Storage(limits) = undefined;
+    var server: Storage(limits) = undefined;
+    client.init();
+    defer client.deinit();
+    server.init();
+    defer server.deinit();
+
+    const credentials = try server.credentials(fixture.certificate, fixture.key);
+    const server_driver = try server.start(.{ .server = .{
+        .credentials = credentials,
+        .alpn = &.{"postgresql"},
+        .classical_groups = &groups,
+    } }, @splat(0x22));
+    const client_driver = try client.start(.{ .client = .{
+        .policy = insecure.policy(),
+        .alpn = &.{"postgresql"},
+        .advertised_groups = &groups,
+        .key_share_groups = &groups,
+    } }, @splat(0x11));
+
+    try client_driver.setTransportParameters("client");
+    try server_driver.setTransportParameters("server");
+    try exchange(client_driver, server_driver);
+    try testing.expect(client.fixed.engine.done());
+    try testing.expect(server.fixed.engine.done());
+    try testing.expectEqual(@as(?NamedGroup, .secp384r1), client.fixed.engine.negotiatedGroup());
+    try testing.expectEqual(@as(?NamedGroup, .secp384r1), server.fixed.engine.negotiatedGroup());
+}

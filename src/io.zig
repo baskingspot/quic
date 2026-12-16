@@ -594,19 +594,23 @@ pub fn Endpoint(comptime S: type) type {
         /// (12,360 bytes with the default ring), and none takes nothing.
         ///
         /// For one connection and one concurrent peer stream, a server
-        /// answering one stream at a time with the default limits needs two
-        /// slots (`preheat = 2`, which `peer_initial = 1` makes `1 + 1`).
-        /// With tls's fixture certificate
-        /// (411 DER bytes) `listen` takes 411 + 18,591 of handshake (out 5,759,
-        /// peer Initial 3,201, peer Handshake 9,444, ServerHello 187), then
-        /// 4 * 736 = 2,944 of table, then 24 + 3 * 8,192 = 24,600 of pool:
-        /// `S.listenBytes(411)` = 46,552. The client's `connect` takes 15,846
-        /// of handshake (out 3,201, peer Initial 3,201, peer Handshake 9,444),
-        /// 2 of alignment, and the same table and pool: `S.connect_bytes` =
-        /// 43,392. With the chain at its 4,096-byte limit, `S.allocation_bytes`
-        /// = 53,920. The largest CertificateVerify a TLS 1.3 flight can carry
-        /// is 4,627 bytes (ML-DSA), and it is most of both those numbers. The
-        /// allocator is the endpoint's alone: give each endpoint its own.
+        /// answering one stream at a time needs two live slots. Set
+        /// `preheat = 2` to reserve both, because `pooled` is
+        /// `max(preheat, connections * peer_initial)`.
+        ///
+        /// With the default `preheat = 0`, one peer backlog slot, and tls's
+        /// fixture certificate (411 DER bytes), `listen` takes 411 + 20,159 of
+        /// handshake (out 5,759, peer Initial 3,201, peer Handshake 9,444,
+        /// ServerHello 1,755), then 4 * 736 = 2,944 of table, then the
+        /// 12,360-byte first arena block for the pool, plus 6 bytes of
+        /// alignment: `S.listenBytes(411)` = 35,880.
+        /// The client's `connect` takes 15,846 of handshake (out 3,201, peer
+        /// Initial 3,201, peer Handshake 9,444), 2 of alignment, and the same
+        /// table and pool: `S.connect_bytes` = 31,152. With the chain at its
+        /// 4,096-byte limit, `S.allocation_bytes` = 43,248. The largest
+        /// CertificateVerify a TLS 1.3 flight can carry is 4,627 bytes
+        /// (ML-DSA), and it is most of both those numbers. The allocator is
+        /// the endpoint's alone: give each endpoint its own.
         pub fn listen(self: *Self, allocator: Allocator, config: Listen) ListenError!void {
             const nowhere: IpAddress = .{ .ip4 = .{ .bytes = .{ 0, 0, 0, 0 }, .port = 0 } };
             self.prepare(allocator, config.io, config.socket, nowhere, config.parameters, true);
