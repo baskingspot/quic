@@ -1,0 +1,2047 @@
+//! Runtime-neutral QUIC connection driver over `Conn` and `RecoveryDriver`.
+//!
+//! No `std.Io`, no sockets, no mutexes, no conditions, no clock, and no
+//! allocator. The caller supplies monotonic time (`Duration` in nanoseconds),
+//! feeds received datagrams with optional source addresses, advances timers,
+//! polls outgoing datagrams one at a time into caller-owned buffers, and
+//! drains connection and stream events.
+//!
+//! `pollTransmit` checks the caller's output buffer length against
+//! `maxTransmit()` before sealing or mutating connection state, returning
+//! `error.BufferTooSmall` without advancing cursors or packet numbers when the
+//! buffer is too short.
+//!
+//! Local closes and protocol errors that warrant a `CONNECTION_CLOSE` frame
+//! transition the driver to `.closing` instead of transmitting inside `feed`,
+//! `advance`, or `close`; the next `pollTransmit` seals and returns the close
+//! datagram and moves the phase to `.closed`.
+//!
+//! Opening a stream never blocks: `tryOpenStream` returns `error.NotEstablished`
+//! while handshaking and `error.NoStreamCredit` when peer stream credit is
+//! exhausted, letting a higher layer queue pending opens and retry when
+//! `.established` or `.stream_credit` arrives.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const math = std.math;
+const mem = std.mem;
+const testing = std.testing;
+
+const Conn = @import("Conn.zig");
+const error_code = @import("error_code.zig");
+const frame = @import("frame.zig");
+const handshake = @import("handshake.zig");
+const packet = @import("packet.zig");
+const protection = @import("protection.zig");
+const ReceiveStream = @import("ReceiveStream.zig");
+const Recovery = @import("Recovery.zig");
+const RecoveryDriver = @import("RecoveryDriver.zig");
+const stream_id = @import("stream_id.zig");
+const StreamTable = @import("StreamTable.zig");
+const TransportParameters = @import("TransportParameters.zig");
+const Writer = @import("Writer.zig");
+
+const Driver = @This();
+
+pub const Duration = Conn.Duration;
+
+/// The width of the connection IDs this driver assumes when sizing framing
+/// overhead.
+pub const id_len = 8;
+
+/// §17.2: the widest connection ID a peer may ask this endpoint to send back.
+const max_peer_id_len = 20;
+
+/// §14.1: the smallest Initial payload whose sealed packet reaches 1,200 bytes.
+/// Header overhead for a client Initial with 8-byte connection IDs, no token,
+/// two-byte Length, two-byte packet number, and 16-byte AEAD tag is 34 bytes.
+pub const initial_payload_floor = Conn.min_initial_datagram - 34;
+
+/// A CRYPTO frame's own framing: type byte, up to 8-byte offset, up to 8-byte
+/// length.
+const max_crypto_frame_overhead = 1 + 8 + 8;
+
+/// Worst-case long-header + tag framing overhead for anti-amplification budget
+/// accounting.
+pub const packet_overhead = 1 + 4 + 1 + max_peer_id_len + 1 + id_len + 4 + 4 + protection.tag_length;
+
+/// Pure transport-independent peer address (IPv4 or IPv6 + port).
+pub const Address = struct {
+    family: Family,
+    port: u16,
+    scope_id: u32,
+    ip: [16]u8,
+
+    pub const Family = enum(u8) { ip4 = 4, ip6 = 6 };
+
+    pub const unspecified: Address = .{
+        .family = .ip4,
+        .port = 0,
+        .scope_id = 0,
+        .ip = @splat(0),
+    };
+
+    pub fn ip4(octets: [4]u8, port: u16) Address {
+        var bytes: [16]u8 = @splat(0);
+        @memcpy(bytes[0..4], &octets);
+        return .{ .family = .ip4, .port = port, .scope_id = 0, .ip = bytes };
+    }
+
+    pub fn ip6(octets: [16]u8, port: u16, scope_id: u32) Address {
+        return .{ .family = .ip6, .port = port, .scope_id = scope_id, .ip = octets };
+    }
+
+    pub fn eql(a: Address, b: Address) bool {
+        if (a.family != b.family or a.port != b.port) return false;
+        return switch (a.family) {
+            .ip4 => mem.eql(u8, a.ip[0..4], b.ip[0..4]),
+            .ip6 => a.scope_id == b.scope_id and mem.eql(u8, &a.ip, &b.ip),
+        };
+    }
+};
+
+/// Connection lifecycle phase.
+pub const Phase = enum {
+    /// Not started yet (or reset for reuse).
+    idle,
+    /// Handshake in progress.
+    handshaking,
+    /// Usable for application streams.
+    established,
+    /// `CONNECTION_CLOSE` queued; next `pollTransmit` emits it and moves to `.closed`.
+    closing,
+    /// Terminal. `failure` records why it ended.
+    closed,
+};
+
+/// Why a connection ended.
+pub const Failure = error{
+    /// Peer sent `CONNECTION_CLOSE` (§10.2.2) or local `close` ran.
+    ConnectionClosed,
+    /// §10.1: idle timeout elapsed with no packet opening.
+    IdleTimeout,
+    /// §6.2: Version Negotiation offered no version this connection speaks.
+    VersionNegotiation,
+} || Conn.Error;
+
+/// Ownership state of one stream slot.
+pub const Handle = enum {
+    /// Free, or a closed stream nobody owns.
+    none,
+    /// Opened by the peer; waiting for `acceptStream`.
+    pending,
+    /// Held by the caller.
+    held,
+    /// Released by the caller; reclaimed once both stream halves terminate.
+    released,
+};
+
+/// Sans-I/O bookkeeping for one stream slot beside `Conn.Stream`.
+pub const Slot = struct {
+    generation: u32,
+    handle: Handle,
+    owe_reset: bool,
+    owe_stop: bool,
+
+    pub const empty: Slot = .{
+        .generation = 0,
+        .handle = .none,
+        .owe_reset = false,
+        .owe_stop = false,
+    };
+};
+
+/// One driver-composed control frame tracked against its packet number for loss
+/// retransmission (§13.3).
+pub const Entry = union(enum) {
+    reset_stream: u64,
+    stop_sending: u64,
+};
+
+pub const Record = struct {
+    packet_number: u64,
+    entry: ?Entry,
+
+    pub const empty: Record = .{ .packet_number = 0, .entry = null };
+};
+
+/// One stream's send and receive ring buffers.
+pub const Buffers = struct {
+    send: []u8,
+    recv: []u8,
+};
+
+/// Optional buffer pool callbacks for on-demand stream buffer allocation.
+/// When `Options.pool` is null, the caller pre-places buffers in `Storage.streams`.
+pub const Pool = struct {
+    context: *anyopaque,
+    create: *const fn (context: *anyopaque) error{OutOfMemory}!Buffers,
+    destroy: *const fn (context: *anyopaque, buffers: Buffers) void,
+};
+
+/// A stream slot handle with generation check against ABA reuse.
+pub const Held = struct {
+    index: u16,
+    generation: u32,
+    id: u64,
+};
+
+/// One sealed datagram returned by `pollTransmit`.
+pub const Transmit = struct {
+    len: u32,
+    dest: Address,
+};
+
+pub const TransmitError = error{BufferTooSmall};
+
+pub const OpenError = Failure || error{
+    /// Handshake has not reached `.established` yet; retry after `.established`.
+    NotEstablished,
+    /// Peer has not granted stream credit; retry after `.stream_credit`.
+    NoStreamCredit,
+    /// Local stream table has no free slot past the peer reserve.
+    StreamLimit,
+    /// Pool could not supply stream buffers.
+    OutOfMemory,
+};
+
+pub const StreamReadError = Failure || error{
+    StreamClosed,
+    StreamReset,
+    WrongDirection,
+    WouldBlock,
+};
+
+pub const StreamWriteError = Failure || error{
+    StreamClosed,
+    StreamReset,
+    WrongDirection,
+    WouldBlock,
+};
+
+/// Events produced by `feed`, `advance`, `pollTransmit`, `close`, and `fail`.
+pub const Event = union(enum) {
+    established,
+    stream_opened: u64,
+    stream_readable: u64,
+    stream_writable: u64,
+    stream_reset: struct { stream_id: u64, error_code: u64 },
+    stream_stopped: struct { stream_id: u64, error_code: u64 },
+    stream_closed: u64,
+    stream_credit: stream_id.Direction,
+    failed: Failure,
+    closed,
+};
+
+/// Caller-owned reusable scratch buffers passed to `feed`, `advance`, and
+/// `pollTransmit`. Can be shared across connections on the same thread.
+pub const Scratch = struct {
+    scratch: []u8,
+    plaintext: []u8,
+    frames: []frame.Frame,
+    stream_events: []Conn.StreamEvent,
+    offers: []Conn.Offer,
+    written: []Conn.Written,
+    control: []frame.Frame,
+    events: *Recovery.Events,
+};
+
+/// Per-connection storage owned by the caller.
+pub const Storage = struct {
+    streams: []Conn.Stream,
+    stream_slots: []StreamTable.Slot,
+    slots: []Slot,
+    records: []Record,
+    max_datagram: u32,
+};
+
+pub const Options = struct {
+    peer: Address,
+    conn: *Conn,
+    storage: Storage,
+    loss: Conn.Loss,
+    idle_timeout_ms: u64,
+    max_ack_delay_ms: u64,
+    pool: ?Pool,
+    peer_streams: Conn.StreamLimits,
+};
+
+const event_queue_capacity = 16;
+
+const EventQueue = struct {
+    items: [event_queue_capacity]Event,
+    head: u8,
+    len: u8,
+    overflowed: bool,
+
+    const empty: EventQueue = .{
+        .items = undefined,
+        .head = 0,
+        .len = 0,
+        .overflowed = false,
+    };
+
+    fn push(self: *EventQueue, event: Event) void {
+        if (self.len == event_queue_capacity) {
+            self.overflowed = true;
+            return;
+        }
+        const tail = (@as(usize, self.head) + self.len) % event_queue_capacity;
+        self.items[tail] = event;
+        self.len += 1;
+    }
+
+    fn pop(self: *EventQueue) ?Event {
+        if (self.len == 0) return null;
+        const item = self.items[self.head];
+        self.head = @intCast((@as(usize, self.head) + 1) % event_queue_capacity);
+        self.len -= 1;
+        return item;
+    }
+
+    fn clear(self: *EventQueue) void {
+        self.head = 0;
+        self.len = 0;
+        self.overflowed = false;
+    }
+};
+
+const PendingClose = struct {
+    error_code: u64,
+    application: bool,
+};
+
+const PendingReplay = struct {
+    space: Conn.SpaceId,
+    offset: usize,
+};
+
+const PendingProbe = struct {
+    space: Conn.SpaceId,
+    remaining: u8,
+};
+
+peer: Address,
+storage: Storage,
+phase: Phase,
+failure: Failure,
+conn: *Conn,
+recovery_spaces: [3]*Recovery.Space,
+recovery: RecoveryDriver,
+/// §10.1: monotonic time when a packet last opened, restarting the idle timer.
+received_at: Duration,
+idle_timeout: Duration,
+max_ack_delay: Duration,
+app_ack_deadline: ?Duration,
+app_ack_eliciting: u8,
+app_ack_immediate: bool,
+app_last_pn: ?u64,
+owe_control: u16,
+released_streams: u16,
+active_records: u16,
+opened: Conn.StreamLimits,
+pool: ?Pool,
+peer_opened: Conn.StreamLimits,
+peer_backlog: Conn.StreamLimits,
+pending_close: ?PendingClose,
+pending_replay: ?PendingReplay,
+pending_probe: ?PendingProbe,
+events: EventQueue,
+
+/// Initialize in place. `recovery` borrows `self.recovery_spaces`, so `Driver`
+/// must not be moved after `init` or `begin`.
+pub fn init(self: *Driver, options: Options) void {
+    const storage = options.storage;
+    assert(storage.records.len > 0);
+    assert(storage.max_datagram > packet_overhead);
+    assert(storage.streams.len == storage.slots.len);
+    for (storage.slots) |*slot| slot.* = Slot.empty;
+    for (storage.records) |*record| record.* = Record.empty;
+    self.* = .{
+        .peer = options.peer,
+        .storage = storage,
+        .phase = .idle,
+        .failure = error.ConnectionClosed,
+        .conn = options.conn,
+        .recovery_spaces = .{ &options.loss.spaces[0], &options.loss.spaces[1], &options.loss.spaces[2] },
+        .recovery = undefined,
+        .received_at = 0,
+        .idle_timeout = options.idle_timeout_ms *| std.time.ns_per_ms,
+        .max_ack_delay = options.max_ack_delay_ms *| std.time.ns_per_ms,
+        .app_ack_deadline = null,
+        .app_ack_eliciting = 0,
+        .app_ack_immediate = false,
+        .app_last_pn = null,
+        .owe_control = 0,
+        .released_streams = 0,
+        .active_records = 0,
+        .opened = Conn.StreamLimits.empty,
+        .pool = options.pool,
+        .peer_opened = Conn.StreamLimits.empty,
+        .peer_backlog = options.peer_streams,
+        .pending_close = null,
+        .pending_replay = null,
+        .pending_probe = null,
+        .events = EventQueue.empty,
+    };
+    self.recovery = .init(options.loss.shared, &self.recovery_spaces);
+}
+
+/// Attach stream storage allocated after `init`.
+pub fn attach(self: *Driver, streams: []Conn.Stream, slots: []Slot) void {
+    assert(self.phase == .idle);
+    assert(streams.len == slots.len);
+    for (streams) |*entry| entry.* = Conn.Stream.empty;
+    for (slots) |*slot| slot.* = Slot.empty;
+    self.storage.streams = streams;
+    self.storage.slots = slots;
+}
+
+/// Reset a closed driver for reuse on a new connection.
+pub fn reset(self: *Driver, loss: Conn.Loss) void {
+    assert(self.phase == .closed);
+    for (self.storage.streams) |*entry| {
+        if (entry.send_buffer.len > 0) {
+            if (self.pool) |pool| {
+                pool.destroy(pool.context, .{ .send = entry.send_buffer, .recv = entry.recv_buffer });
+            }
+        }
+        entry.* = Conn.Stream.empty;
+    }
+    for (self.storage.slots) |*slot| {
+        slot.generation +%= 1;
+        slot.handle = .none;
+        slot.owe_reset = false;
+        slot.owe_stop = false;
+    }
+    for (self.storage.records) |*record| record.* = Record.empty;
+    self.phase = .idle;
+    self.failure = error.ConnectionClosed;
+    self.received_at = 0;
+    self.app_ack_deadline = null;
+    self.app_ack_eliciting = 0;
+    self.app_ack_immediate = false;
+    self.app_last_pn = null;
+    self.owe_control = 0;
+    self.released_streams = 0;
+    self.active_records = 0;
+    self.opened = Conn.StreamLimits.empty;
+    self.peer_opened = Conn.StreamLimits.empty;
+    self.pending_close = null;
+    self.pending_replay = null;
+    self.pending_probe = null;
+    self.events.clear();
+    self.recovery_spaces = .{ &loss.spaces[0], &loss.spaces[1], &loss.spaces[2] };
+    self.recovery = .init(loss.shared, &self.recovery_spaces);
+}
+
+/// Start a connection at monotonic time `now`. For a server, `first` is the
+/// client's opening Initial datagram.
+pub fn begin(
+    self: *Driver,
+    config: Conn.Config,
+    now: Duration,
+    scratch: *Scratch,
+    first: ?[]u8,
+) void {
+    assert(self.phase == .idle);
+    assert(scratch.scratch.len >= initial_payload_floor);
+    self.conn.* = .init(config);
+    self.phase = .handshaking;
+    self.received_at = now;
+    if (first) |data| self.feed(now, null, data, scratch);
+}
+
+/// Maximum datagram size `pollTransmit` can emit.
+pub fn maxTransmit(self: *const Driver) u32 {
+    return self.storage.max_datagram;
+}
+
+/// Pop the next queued event, or null when empty.
+pub fn pollEvent(self: *Driver) ?Event {
+    return self.events.pop();
+}
+
+/// Returns true if the event queue overflowed since the last call, and clears
+/// the sticky flag.
+pub fn takeEventsOverflowed(self: *Driver) bool {
+    const was = self.events.overflowed;
+    self.events.overflowed = false;
+    return was;
+}
+
+/// Check if the connection is still usable (neither closing nor closed).
+pub fn alive(self: *const Driver) Failure!void {
+    if (self.phase == .closed or self.phase == .closing) return self.failure;
+}
+
+/// Feed one received datagram at `now`.
+///
+/// `source` is validated against `self.peer`; null means the configured peer
+/// (connected UDP socket). Foreign-source datagrams are dropped silently
+/// without updating the idle timer.
+pub fn feed(
+    self: *Driver,
+    now: Duration,
+    source: ?Address,
+    datagram: []u8,
+    scratch: *Scratch,
+) void {
+    if (self.phase == .idle or self.phase == .closing or self.phase == .closed) return;
+    if (source) |from| {
+        if (!from.eql(self.peer)) return;
+    }
+    if (datagram.len == 0) return;
+
+    if (self.phase == .handshaking and self.conn.role == .client) {
+        self.onSetupResponse(datagram) catch |err| return self.fail(err);
+        if (self.phase == .closing or self.phase == .closed) return;
+    }
+
+    const prev_streams = self.conn.stream_table.count();
+    const prev_bidi_credit = self.conn.peer_max_streams.bidi;
+    const prev_uni_credit = self.conn.peer_max_streams.uni;
+
+    var walk: Conn.Datagram = .init(datagram);
+    while (true) {
+        const opened = walk.next(
+            self.conn,
+            scratch.plaintext,
+            scratch.frames,
+            scratch.stream_events,
+            scratch.events,
+            now,
+        ) catch |err| return self.fail(err);
+        const pkt = opened orelse break;
+        self.received_at = now;
+        self.onPacket(pkt, now, scratch) catch |err| return self.fail(err);
+        if (self.phase == .closing or self.phase == .closed) return;
+    }
+
+    if (self.conn.peer_max_streams.bidi > prev_bidi_credit) {
+        self.events.push(.{ .stream_credit = .bidi });
+    }
+    if (self.conn.peer_max_streams.uni > prev_uni_credit) {
+        self.events.push(.{ .stream_credit = .uni });
+    }
+    self.settle(prev_streams);
+}
+
+/// Advance idle, loss, and probe timers to `now`. Does not transmit; call
+/// `pollTransmit` afterward to drain any queued retransmissions or probes.
+pub fn advance(self: *Driver, now: Duration, scratch: *Scratch) void {
+    if (self.phase == .idle or self.phase == .closing or self.phase == .closed) return;
+    if (self.idleDeadline()) |deadline| {
+        if (now >= deadline) return self.fail(error.IdleTimeout);
+    }
+    const due = self.recovery.deadline(self.conn.recoveryOptions());
+    if (due.kind != .none and !self.recoveryAffordable(due)) return;
+    self.pollRecovery(now, scratch) catch |err| self.fail(err);
+}
+
+/// Seal and return at most one outgoing datagram into `out`.
+///
+/// Checks `out.len >= maxTransmit()` before mutating any state. Returns null
+/// when nothing is currently due to transmit.
+pub fn pollTransmit(
+    self: *Driver,
+    now: Duration,
+    out: []u8,
+    scratch: *Scratch,
+) TransmitError!?Transmit {
+    if (out.len < self.storage.max_datagram) return error.BufferTooSmall;
+    const buf = out[0..self.storage.max_datagram];
+
+    if (self.phase == .idle or self.phase == .closed) return null;
+    if (self.phase == .closing) return self.emitPendingClose(now, buf, scratch);
+
+    const len = self.pollOnePacket(now, buf, scratch) catch |err| {
+        self.fail(err);
+        if (self.phase == .closing) return self.emitPendingClose(now, buf, scratch);
+        return null;
+    };
+    if (!self.conn.ackOwed(.app)) {
+        self.app_ack_eliciting = 0;
+        self.app_ack_immediate = false;
+        self.app_ack_deadline = null;
+    }
+    if (len) |n| return .{ .len = n, .dest = self.peer };
+    return null;
+}
+
+/// Next monotonic deadline (in the same units as `now`), or null when no timer
+/// is pending.
+pub fn nextDeadline(self: *const Driver) ?Duration {
+    if (self.phase == .idle or self.phase == .closed) return null;
+    var at = self.idleDeadline();
+    const due = self.recovery.deadline(self.conn.recoveryOptions());
+    if (due.kind != .none and self.recoveryAffordable(due)) {
+        at = if (at) |idle| @min(idle, due.at) else due.at;
+    }
+    if (self.conn.ackOwed(.app)) {
+        if (self.app_ack_deadline) |ack_at| {
+            at = if (at) |existing| @min(existing, ack_at) else ack_at;
+        }
+    }
+    return at;
+}
+
+/// Whether `pollTransmit` currently has a packet ready to emit without waiting
+/// for a timer or another application write.
+pub fn hasImmediateTransmit(self: *const Driver, now: Duration) bool {
+    if (self.phase == .closing) return true;
+    if (self.phase == .idle or self.phase == .closed) return false;
+    if (self.pending_replay != null or self.pending_probe != null) return true;
+    if (self.phase != .established) return true;
+    if (self.conn.initial != null or self.conn.handshake != null) return true;
+    if (self.conn.role == .server and
+        (!self.conn.confirmation_sent or self.conn.confirmation == .lost)) return true;
+    if (self.owe_control > 0) return true;
+    if (self.conn.ackOwed(.app) and self.appAckDue(now)) return true;
+    if (self.conn.hasFlowControlOwed()) return true;
+    for (self.conn.stream_table.iterator()) |slot| {
+        const send = slot.send orelse continue;
+        const seg = send.peekSegment(1) orelse continue;
+        if (seg.retransmit or seg.data.len == 0 or self.conn.send_window.available() > 0) return true;
+    }
+    return false;
+}
+
+/// Request a graceful application close (`CONNECTION_CLOSE` type 0x1d, §10.2).
+/// Transitions to `.closing`; the next `pollTransmit` emits the close datagram.
+pub fn close(self: *Driver, code: u64) void {
+    if (self.phase == .idle or self.phase == .closing or self.phase == .closed) return;
+    self.failure = error.ConnectionClosed;
+    self.pending_close = .{ .error_code = code, .application = true };
+    self.phase = .closing;
+}
+
+/// End the connection with transport/protocol error `err`.
+///
+/// Errors that forbid sending `CONNECTION_CLOSE` (`ConnectionClosed`,
+/// `IdleTimeout`, `VersionNegotiation`) transition straight to `.closed`.
+/// All other errors transition to `.closing` and queue a transport
+/// `CONNECTION_CLOSE` for the next `pollTransmit`.
+pub fn fail(self: *Driver, err: Failure) void {
+    if (self.phase == .closed or self.phase == .closing) return;
+    self.failure = err;
+    self.events.push(.{ .failed = err });
+    switch (err) {
+        error.ConnectionClosed, error.IdleTimeout, error.VersionNegotiation => {
+            self.phase = .closed;
+            self.events.push(.closed);
+        },
+        else => {
+            self.pending_close = .{
+                .error_code = self.transportCode(err),
+                .application = false,
+            };
+            self.phase = .closing;
+        },
+    }
+}
+
+// -- Non-blocking stream operations ----------------------------------------
+
+/// Open the next local stream of `direction` without blocking.
+///
+/// Returns `error.NotEstablished` while handshaking, `error.NoStreamCredit`
+/// when peer credit is exhausted, and `error.StreamLimit` when the local table
+/// has no free slot past the peer reserve.
+pub fn tryOpenStream(self: *Driver, direction: stream_id.Direction) OpenError!Held {
+    try self.alive();
+    if (self.phase != .established) return error.NotEstablished;
+    const kind: stream_id.Kind = .{ .initiator = self.initiator(), .direction = direction };
+    const count = switch (direction) {
+        .bidi => &self.opened.bidi,
+        .uni => &self.opened.uni,
+    };
+    const id = kind.at(count.*) catch return error.StreamLimit;
+    const reserved = self.reserve();
+    if (self.freeEntries() <= reserved) return error.StreamLimit;
+    try self.arm(reserved + 1);
+    const entry = self.conn.openStream(id) catch |err| switch (err) {
+        error.NoStreamCredit => return error.NoStreamCredit,
+        else => |e| return e,
+    };
+    count.* += 1;
+    const index = self.indexOf(entry);
+    assert(self.storage.slots[index].handle == .none);
+    return self.hold(index);
+}
+
+/// Accept the lowest-numbered peer-opened stream, or return null if none are
+/// pending.
+pub fn acceptStream(self: *Driver) Failure!?Held {
+    if (try self.takePending()) |index| {
+        const taken = self.hold(index);
+        self.replenish();
+        return taken;
+    }
+    try self.alive();
+    return null;
+}
+
+/// Validate a stream handle and return its underlying `Conn.Stream`.
+pub fn heldStream(self: *Driver, h: Held) error{StreamClosed}!*Conn.Stream {
+    const slot = &self.storage.slots[h.index];
+    if (slot.generation != h.generation) return error.StreamClosed;
+    assert(slot.handle == .held);
+    return &self.conn.streams[h.index];
+}
+
+/// Read available bytes from a held stream into `dest`. Returns 0 on peer FIN,
+/// `error.WouldBlock` when open with no bytes yet, and `error.StreamReset` on
+/// peer `RESET_STREAM`.
+pub fn readStream(self: *Driver, h: Held, dest: []u8) StreamReadError!usize {
+    var slices = [_][]u8{dest};
+    return self.readStreamVec(h, &slices);
+}
+
+/// Scatter-read available bytes from a held stream into `data`.
+pub fn readStreamVec(self: *Driver, h: Held, data: [][]u8) StreamReadError!usize {
+    const entry = try self.heldStream(h);
+    if (!entry.canRecv()) return error.WrongDirection;
+    const recv = &entry.recv;
+    if (recv.state == .reset_recvd) return error.StreamReset;
+    if (recv.state == .reset_read) return error.StreamClosed;
+    var copied: usize = 0;
+    for (data) |slice| {
+        const n = recv.readInto(slice) catch unreachable;
+        copied += n;
+        if (n < slice.len) break;
+    }
+    if (copied > 0) return copied;
+    if (recv.state == .data_read) return 0;
+    try self.alive();
+    return error.WouldBlock;
+}
+
+/// Queue bytes into a held stream's send ring. Returns `error.WouldBlock` when
+/// the send ring is full.
+pub fn writeStream(self: *Driver, h: Held, bytes: []const u8) StreamWriteError!usize {
+    if (bytes.len == 0) return 0;
+    const room = try self.streamSendRoom(h);
+    if (room == 0) return error.WouldBlock;
+    const count = @min(room, bytes.len);
+    const entry = try self.heldStream(h);
+    entry.send.write(bytes[0..count]) catch unreachable;
+    return count;
+}
+
+/// Free send-ring bytes available on a held stream.
+pub fn streamSendRoom(
+    self: *Driver,
+    h: Held,
+) (Failure || error{ StreamClosed, StreamReset, WrongDirection })!usize {
+    const entry = try self.heldStream(h);
+    try self.alive();
+    if (!entry.canSend()) return error.WrongDirection;
+    const send = &entry.send;
+    if (send.stop_sending_code != null) return error.StreamReset;
+    if (send.reset_code != null or send.final_size != null) return error.StreamClosed;
+    assert(send.acked <= send.written);
+    assert(send.written - send.acked <= send.buffer.len);
+    return send.buffer.len - @as(usize, @intCast(send.written - send.acked));
+}
+
+/// Queue a FIN on the send half of a held stream.
+pub fn finishSending(self: *Driver, h: Held) (Failure || error{StreamClosed})!void {
+    _ = try self.heldStream(h);
+    try self.alive();
+    self.finishSendingIndex(h.index);
+}
+
+pub fn finishSendingIndex(self: *Driver, index: u16) void {
+    const entry = &self.conn.streams[index];
+    if (!entry.canSend()) return;
+    if (entry.send.final_size != null or entry.send.reset_code != null) return;
+    entry.send.finish() catch unreachable;
+}
+
+/// Queue a `RESET_STREAM` with `code` on a held stream.
+pub fn resetSending(self: *Driver, h: Held, code: u64) (Failure || error{StreamClosed})!void {
+    _ = try self.heldStream(h);
+    try self.alive();
+    self.resetSendingIndex(h.index, code);
+}
+
+pub fn resetSendingIndex(self: *Driver, index: u16, code: u64) void {
+    const entry = &self.conn.streams[index];
+    if (!entry.canSend()) return;
+    entry.send.reset(code) catch return;
+    self.setOweReset(index);
+}
+
+/// Queue a `STOP_SENDING` with `code` on a held stream.
+pub fn stopReceiving(self: *Driver, h: Held, code: u64) (Failure || error{StreamClosed})!void {
+    _ = try self.heldStream(h);
+    try self.alive();
+    self.stopReceivingIndex(h.index, code);
+}
+
+pub fn stopReceivingIndex(self: *Driver, index: u16, code: u64) void {
+    const entry = &self.conn.streams[index];
+    if (!entry.canRecv()) return;
+    if (entry.recv.onStopSending(code) == null) return;
+    self.setOweStop(index);
+}
+
+/// Release a held stream slot so it can be reclaimed once both halves terminate.
+pub fn releaseStream(self: *Driver, h: Held) void {
+    if (self.storage.slots[h.index].generation != h.generation) return;
+    self.releaseIndex(h.index);
+}
+
+pub fn releaseIndex(self: *Driver, index: u16) void {
+    const slot = &self.storage.slots[index];
+    assert(slot.handle == .held);
+    slot.handle = .released;
+    self.released_streams += 1;
+    slot.generation +%= 1;
+    self.reclaim(index);
+}
+
+/// Give buffers to the lowest `count` free stream entries when using a `Pool`.
+pub fn arm(self: *Driver, count: usize) error{OutOfMemory}!void {
+    const pool = self.pool orelse return;
+    const entries = self.storage.streams;
+    var cut: usize = 0;
+    var free: usize = 0;
+    while (free < count) : (cut += 1) {
+        assert(cut < entries.len);
+        free += @intFromBool(!entries[cut].isOpen());
+    }
+    var hole: usize = 0;
+    for (entries[cut..]) |*donor| {
+        if (donor.isOpen() or donor.send_buffer.len == 0) continue;
+        const buffers = disarm(donor);
+        if (nextBare(entries[0..cut], hole)) |index| {
+            place(&entries[index], buffers);
+            hole = index + 1;
+        } else {
+            pool.destroy(pool.context, buffers);
+        }
+    }
+    while (nextBare(entries[0..cut], hole)) |index| : (hole = index + 1) {
+        place(&entries[index], try pool.create(pool.context));
+    }
+}
+
+// -- Internal protocol mechanics -------------------------------------------
+
+fn emitPendingClose(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) ?Transmit {
+    const args = self.pending_close orelse {
+        self.phase = .closed;
+        self.events.push(.closed);
+        return null;
+    };
+    self.pending_close = null;
+    const sealed = self.conn.close(
+        .{
+            .error_code = args.error_code,
+            .application = args.application,
+            .frame_type = 0,
+            .reason = "",
+        },
+        scratch.scratch,
+        out,
+        self.payloadCap(),
+        now,
+    ) catch null;
+    self.phase = .closed;
+    self.events.push(.closed);
+    if (sealed) |length| return .{ .len = length, .dest = self.peer };
+    return null;
+}
+
+fn pollOnePacket(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) Failure!?u32 {
+    // 1. Queued crypto replay (Retry or loss in Initial/Handshake space).
+    if (self.pending_replay) |*replay| {
+        if (try self.pollReplayChunk(replay, now, out, scratch)) |len| return len;
+    }
+
+    // 2. Queued PTO probes.
+    if (self.pending_probe) |*probe_state| {
+        if (try self.pollProbePacket(probe_state, now, out, scratch)) |len| return len;
+    }
+
+    // 3. Handshake CRYPTO bytes.
+    if (!self.conn.handshake_done or self.conn.initial != null or self.conn.handshake != null) {
+        if (try self.conn.writeHandshake(scratch.scratch, out, self.payloadCap(), now)) |len| {
+            self.noteEstablished();
+            return len;
+        }
+    }
+    self.noteEstablished();
+
+    // 4. Server HANDSHAKE_DONE confirmation.
+    if (self.conn.role == .server and
+        (!self.conn.confirmation_sent or self.conn.confirmation == .lost))
+    {
+        if (self.sentHasRoom(.app)) {
+            if (try self.conn.writeConfirmation(out, self.payloadCap(), now)) |len| return len;
+        }
+    }
+
+    // 5. 1-RTT control, flow control, and stream data.
+    if (self.conn.app != null) {
+        if (try self.pollControl(now, out, scratch)) |len| return len;
+        if (self.sentHasRoom(.app)) {
+            if (try self.conn.writeFlowControl(
+                scratch.control,
+                scratch.scratch,
+                out,
+                self.payloadCap(),
+                now,
+            )) |len| return len;
+        }
+        if (try self.pollStreamPacket(now, out, scratch)) |len| return len;
+    }
+
+    // 6. Standalone ACKs.
+    var owed: [3]Conn.SpaceId = undefined;
+    for (self.conn.acksOwed(&owed)) |id| {
+        if (id == .app and !self.appAckDue(now)) continue;
+        if (try self.conn.writeAck(id, out, self.payloadCap(), now)) |len| return len;
+    }
+    return null;
+}
+
+fn pollReplayChunk(
+    self: *Driver,
+    replay: *PendingReplay,
+    now: Duration,
+    out: []u8,
+    scratch: *Scratch,
+) Failure!?u32 {
+    const id = replay.space;
+    const bytes = self.conn.replayCrypto(id);
+    if (replay.offset >= bytes.len or !self.sentHasRoom(id)) {
+        if (replay.offset >= bytes.len) self.pending_replay = null;
+        return null;
+    }
+    const cap = self.payloadCap();
+    const packet_room: usize = out.len -| packet_overhead;
+    const bound = @min(@as(usize, cap), @min(scratch.scratch.len, packet_room));
+    const room = bound -| max_crypto_frame_overhead;
+    if (room == 0) return null;
+    const chunk = @min(room, bytes.len - replay.offset);
+    var writer: Writer = .init(scratch.scratch);
+    try frame.write(&writer, .{ .crypto = .{
+        .offset = replay.offset,
+        .data = bytes[replay.offset..][0..chunk],
+    } });
+    const payload = self.padded(id, &writer, scratch.scratch, cap) orelse return null;
+    const length = try self.conn.writeFrames(id, payload, out, .data(now));
+    replay.offset += chunk;
+    if (replay.offset >= bytes.len) self.pending_replay = null;
+    return length;
+}
+
+fn pollProbePacket(
+    self: *Driver,
+    probe_state: *PendingProbe,
+    now: Duration,
+    out: []u8,
+    scratch: *Scratch,
+) Failure!?u32 {
+    const id = probe_state.space;
+    if (id != .app and self.conn.replayCrypto(id).len > 0) {
+        self.pending_probe = null;
+        self.queueReplay(id);
+        return if (self.pending_replay) |*replay|
+            try self.pollReplayChunk(replay, now, out, scratch)
+        else
+            null;
+    }
+    if (probe_state.remaining == 0 or !self.sentHasRoom(id)) {
+        if (probe_state.remaining == 0) self.pending_probe = null;
+        return null;
+    }
+    var writer: Writer = .init(scratch.scratch);
+    try frame.write(&writer, .ping);
+    const payload = self.padded(id, &writer, scratch.scratch, self.payloadCap()) orelse return null;
+    const length = try self.conn.writeFrames(id, payload, out, .data(now));
+    probe_state.remaining -= 1;
+    if (probe_state.remaining == 0) self.pending_probe = null;
+    return length;
+}
+
+fn pollControl(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) Failure!?u32 {
+    if (self.owe_control == 0) return null;
+    for (self.storage.slots, self.conn.streams, 0..) |*slot, *entry, index| {
+        if (!entry.isOpen()) continue;
+        if (slot.owe_reset) {
+            if (!self.appHasRoom()) return null;
+            const len = try self.sealOwed(.{ .reset_stream = idOf(entry) }, now, out, scratch);
+            if (len) |n| {
+                self.clearOweReset(@intCast(index));
+                return n;
+            }
+            if (!try self.needsOwed(.{ .reset_stream = idOf(entry) })) {
+                self.clearOweReset(@intCast(index));
+            }
+        }
+        if (slot.owe_stop) {
+            if (!self.appHasRoom()) return null;
+            const len = try self.sealOwed(.{ .stop_sending = idOf(entry) }, now, out, scratch);
+            if (len) |n| {
+                self.clearOweStop(@intCast(index));
+                return n;
+            }
+            if (!try self.needsOwed(.{ .stop_sending = idOf(entry) })) {
+                self.clearOweStop(@intCast(index));
+            }
+        }
+    }
+    return null;
+}
+
+fn needsOwed(self: *Driver, owed: Entry) Failure!bool {
+    return switch (owed) {
+        .reset_stream => |id| blk: {
+            const entry = self.conn.stream(id) orelse break :blk false;
+            break :blk entry.canSend() and entry.send.reset_code != null;
+        },
+        .stop_sending => |id| blk: {
+            const entry = self.conn.stream(id) orelse break :blk false;
+            break :blk entry.canRecv() and entry.recv.stop_sending_code != null;
+        },
+    };
+}
+
+fn sealOwed(
+    self: *Driver,
+    owed: Entry,
+    now: Duration,
+    out: []u8,
+    scratch: *Scratch,
+) Failure!?u32 {
+    var writer: Writer = .init(scratch.scratch);
+    if (!try self.rewrite(&writer, owed)) return null;
+    if (writer.written().len > self.payloadCap()) return null;
+    const number = self.conn.app.?.next_packet_number;
+    const length = try self.conn.writeFrames(.app, writer.written(), out, .data(now));
+    self.claimRecord(number, owed);
+    return length;
+}
+
+fn pollStreamPacket(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) Failure!?u32 {
+    if (!self.sentHasRoom(.app)) return null;
+    var count: usize = 0;
+    for (self.conn.stream_table.iterator()) |slot| {
+        const send = slot.send orelse continue;
+        if (send.peekSegment(@intCast(out.len)) == null) continue;
+        if (count >= scratch.offers.len) break;
+        scratch.offers[count] = .{ .stream_id = slot.id, .length = @intCast(out.len) };
+        count += 1;
+    }
+    if (count == 0) return null;
+    const pkt = (try self.conn.writeStreams(.{
+        .offers = scratch.offers[0..count],
+        .frames = scratch.scratch,
+        .out = out,
+        .written = scratch.written,
+        .max_payload = self.payloadCap(),
+        .now = now,
+    })) orelse return null;
+    return pkt.length;
+}
+
+fn onSetupResponse(self: *Driver, data: []u8) Failure!void {
+    switch (setupResponse(data) orelse return) {
+        .version_negotiation => |*response| switch (try self.conn.onVersionNegotiation(response)) {
+            .ignore => return,
+            .abandon, .negotiate => return error.VersionNegotiation,
+        },
+        .retry => |*retry| {
+            const outcome = self.conn.onRetry(retry, data) catch |err| switch (err) {
+                error.IntegrityCheckFailed, error.EmptyToken, error.NoSpace => return,
+                else => return err,
+            };
+            switch (outcome) {
+                .ignored => return,
+                .accepted => self.queueReplay(.initial),
+            }
+        },
+    }
+}
+
+pub const SetupResponse = union(enum) {
+    version_negotiation: packet.VersionNegotiation,
+    retry: packet.Retry,
+};
+
+pub fn setupResponse(data: []const u8) ?SetupResponse {
+    const invariant = packet.parseInvariant(data) catch return null;
+    if (invariant.version == .negotiation) {
+        return .{ .version_negotiation = packet.parseVersionNegotiation(invariant) catch return null };
+    }
+    const kind = packet.kindFromWire(invariant.version, @intCast((invariant.first >> 4) & 0x03));
+    if (kind != .retry) return null;
+    return .{ .retry = packet.parseRetry(invariant) catch return null };
+}
+
+fn onPacket(self: *Driver, opened: Conn.Opened, now: Duration, scratch: *Scratch) Failure!void {
+    if (opened.space == .app) {
+        const pn = opened.packet_number;
+        const out_of_order = if (self.app_last_pn) |last| pn != last + 1 else false;
+        if (self.app_last_pn == null or pn > self.app_last_pn.?) {
+            self.app_last_pn = pn;
+        }
+        if (opened.ack_eliciting) {
+            self.app_ack_eliciting +|= 1;
+            if (out_of_order) self.app_ack_immediate = true;
+            if (self.app_ack_deadline == null) {
+                self.app_ack_deadline = now +| self.max_ack_delay;
+            }
+        }
+    }
+    try self.onAcked(opened.space, scratch.events.ackedPackets());
+    self.onLost(opened.space, scratch.events.lostPackets());
+    for (opened.streams) |event| self.onStreamEvent(event);
+    for (opened.frames) |value| switch (value) {
+        .connection_close => return self.fail(error.ConnectionClosed),
+        else => {},
+    };
+}
+
+fn onAcked(self: *Driver, id: Conn.SpaceId, packets: []const Recovery.SentPacket) Failure!void {
+    if (id != .app) return;
+    if (self.active_records > 0) {
+        for (packets) |pkt| {
+            const index = self.findRecord(pkt.packet_number) orelse continue;
+            switch (self.storage.records[index].entry.?) {
+                .reset_stream => |id_reset| reset_blk: {
+                    const stream = self.conn.stream(id_reset) orelse break :reset_blk;
+                    if (!stream.canSend() or stream.send.state != .reset_sent) break :reset_blk;
+                    stream.send.onResetAcked() catch unreachable;
+                },
+                .stop_sending => {},
+            }
+            self.storage.records[index] = Record.empty;
+            self.active_records -= 1;
+        }
+    }
+    if (packets.len > 0) {
+        self.events.push(.{ .stream_writable = 0 });
+    }
+}
+
+fn onLost(self: *Driver, id: Conn.SpaceId, packets: []const Recovery.SentPacket) void {
+    if (packets.len == 0) return;
+    if (id != .app) {
+        self.queueReplay(id);
+        return;
+    }
+    for (packets) |pkt| {
+        const index = self.findRecord(pkt.packet_number) orelse continue;
+        const entry = self.storage.records[index].entry.?;
+        self.storage.records[index] = Record.empty;
+        self.active_records -= 1;
+        self.reowe(entry);
+    }
+}
+
+fn onStreamEvent(self: *Driver, event: Conn.StreamEvent) void {
+    const entry = self.conn.stream(event.stream_id) orelse return;
+    const index = self.indexOf(entry);
+    if (event.reset_owed) |code| {
+        self.setOweReset(index);
+        self.events.push(.{ .stream_stopped = .{ .stream_id = event.stream_id, .error_code = code } });
+    }
+    if (event.reset) {
+        const code = if (entry.canRecv()) entry.recv.reset_code orelse 0 else 0;
+        self.events.push(.{ .stream_reset = .{ .stream_id = event.stream_id, .error_code = code } });
+    }
+    if (event.readable or event.finished or event.reset) {
+        self.events.push(.{ .stream_readable = event.stream_id });
+    }
+}
+
+fn settle(self: *Driver, prev_streams: usize) void {
+    const streams_changed = self.conn.stream_table.count() != prev_streams;
+    if (streams_changed) {
+        for (self.conn.stream_table.iterator()) |table_slot| {
+            const entry = self.conn.stream(table_slot.id) orelse unreachable;
+            const index = self.indexOf(entry);
+            const slot = &self.storage.slots[index];
+            if (slot.handle != .none) continue;
+            if (stream_id.isLocal(table_slot.id, self.initiator())) continue;
+            slot.handle = .pending;
+            switch (stream_id.direction(table_slot.id)) {
+                .bidi => self.peer_opened.bidi += 1,
+                .uni => self.peer_opened.uni += 1,
+            }
+            self.events.push(.{ .stream_opened = table_slot.id });
+        }
+    }
+    const had_released = self.released_streams > 0;
+    if (had_released) {
+        for (0..self.storage.slots.len) |index| {
+            self.reclaim(@intCast(index));
+            if (self.released_streams == 0) break;
+        }
+    }
+    if (streams_changed or had_released or self.phase == .handshaking) {
+        self.rearm();
+        self.replenish();
+    }
+    self.noteEstablished();
+}
+
+pub fn noteEstablished(self: *Driver) void {
+    if (self.phase != .handshaking or !self.isEstablished()) return;
+    self.phase = .established;
+    self.events.push(.established);
+}
+
+pub fn isEstablished(self: *const Driver) bool {
+    return switch (self.conn.role) {
+        .server => self.conn.handshakeConfirmed(),
+        .client => self.conn.app != null and self.conn.peer != null,
+    };
+}
+
+pub fn appAckDue(self: *const Driver, now: Duration) bool {
+    if (!self.conn.handshakeConfirmed()) return true;
+    if (self.app_ack_eliciting >= 2) return true;
+    if (self.app_ack_immediate) return true;
+    if (self.app_ack_deadline) |deadline| {
+        if (now >= deadline) return true;
+    }
+    return self.max_ack_delay == 0;
+}
+
+fn pollRecovery(self: *Driver, now: Duration, scratch: *Scratch) Failure!void {
+    const side: Recovery.Side = switch (self.conn.role) {
+        .client => .client,
+        .server => .server,
+    };
+    const options = self.conn.recoveryOptions();
+    const fired = (try self.recovery.poll(now, options, side, scratch.events)) orelse return;
+    const id: Conn.SpaceId = @fromBackingInt(@intCast(fired.space));
+    switch (fired.kind) {
+        .loss => {
+            self.conn.onPacketsLost(id, scratch.events.lostPackets());
+            self.onLost(id, scratch.events.lostPackets());
+        },
+        .probe => {
+            self.pending_probe = .{ .space = id, .remaining = @max(fired.probes, 1) };
+        },
+    }
+}
+
+pub fn queueReplay(self: *Driver, id: Conn.SpaceId) void {
+    if (self.conn.replayCrypto(id).len == 0) return;
+    self.pending_replay = .{ .space = id, .offset = 0 };
+}
+
+fn padded(self: *const Driver, id: Conn.SpaceId, writer: *const Writer, buf: []u8, cap: u32) ?[]const u8 {
+    _ = self;
+    if (writer.pos > cap) return null;
+    if (id != .initial or writer.pos >= initial_payload_floor) return writer.written();
+    if (cap < initial_payload_floor) return null;
+    @memset(buf[writer.pos..initial_payload_floor], 0);
+    return buf[0..initial_payload_floor];
+}
+
+fn reowe(self: *Driver, owed: Entry) void {
+    const id = switch (owed) {
+        .reset_stream => |value| value,
+        .stop_sending => |value| value,
+    };
+    const stream = self.conn.stream(id) orelse return;
+    const index = self.indexOf(stream);
+    switch (owed) {
+        .reset_stream => self.setOweReset(index),
+        .stop_sending => self.setOweStop(index),
+    }
+}
+
+fn rewrite(self: *Driver, writer: *Writer, entry: Entry) Failure!bool {
+    return switch (entry) {
+        .reset_stream => |id| writeReset(writer, self.conn.stream(id) orelse return false),
+        .stop_sending => |id| writeStop(writer, self.conn.stream(id) orelse return false),
+    };
+}
+
+fn writeReset(writer: *Writer, entry: *const Conn.Stream) Failure!bool {
+    if (!entry.canSend() or entry.send.state != .reset_sent) return false;
+    try frame.write(writer, .{ .reset_stream = .{
+        .stream_id = entry.send.id,
+        .error_code = entry.send.reset_code.?,
+        .final_size = entry.send.sent,
+    } });
+    return true;
+}
+
+fn writeStop(writer: *Writer, entry: *const Conn.Stream) Failure!bool {
+    if (!entry.canRecv()) return false;
+    const code = entry.recv.stop_sending_code orelse return false;
+    switch (entry.recv.state) {
+        .recv, .size_known => {},
+        .data_recvd, .data_read, .reset_recvd, .reset_read => return false,
+    }
+    try frame.write(writer, .{ .stop_sending = .{
+        .stream_id = entry.recv.id,
+        .error_code = code,
+    } });
+    return true;
+}
+
+fn setOweReset(self: *Driver, index: u16) void {
+    const slot = &self.storage.slots[index];
+    if (!slot.owe_reset) {
+        slot.owe_reset = true;
+        self.owe_control += 1;
+    }
+}
+
+fn setOweStop(self: *Driver, index: u16) void {
+    const slot = &self.storage.slots[index];
+    if (!slot.owe_stop) {
+        slot.owe_stop = true;
+        self.owe_control += 1;
+    }
+}
+
+fn clearOweReset(self: *Driver, index: u16) void {
+    const slot = &self.storage.slots[index];
+    if (slot.owe_reset) {
+        slot.owe_reset = false;
+        self.owe_control -= 1;
+    }
+}
+
+fn clearOweStop(self: *Driver, index: u16) void {
+    const slot = &self.storage.slots[index];
+    if (slot.owe_stop) {
+        slot.owe_stop = false;
+        self.owe_control -= 1;
+    }
+}
+
+fn reclaim(self: *Driver, index: u16) void {
+    const slot = &self.storage.slots[index];
+    if (slot.handle != .released) return;
+    const entry = &self.conn.streams[index];
+    const id = idOf(entry);
+    if (entry.canRecv()) drain(&entry.recv);
+    self.conn.closeStream(id) catch return;
+    self.resetSlot(index);
+    self.events.push(.{ .stream_closed = id });
+}
+
+fn resetSlot(self: *Driver, index: u16) void {
+    self.clearOweReset(index);
+    self.clearOweStop(index);
+    if (self.storage.slots[index].handle == .released) {
+        self.released_streams -= 1;
+    }
+    self.storage.slots[index].handle = .none;
+}
+
+fn drain(recv: *ReceiveStream) void {
+    if (recv.state == .reset_recvd) {
+        _ = recv.readReset() catch unreachable;
+        return;
+    }
+    if (recv.state != .data_recvd) return;
+    var sink: [256]u8 = undefined;
+    while (recv.readable() > 0) _ = recv.readInto(&sink) catch unreachable;
+    _ = recv.readInto(sink[0..0]) catch unreachable;
+}
+
+fn takePending(self: *Driver) Failure!?u16 {
+    var best: ?usize = null;
+    for (self.storage.slots, 0..) |slot, index| {
+        if (slot.handle != .pending) continue;
+        if (best) |other| {
+            if (idOf(&self.conn.streams[other]) < idOf(&self.conn.streams[index])) continue;
+        }
+        best = index;
+    }
+    const index = best orelse return null;
+    const entry = &self.conn.streams[index];
+    const id = idOf(entry);
+    if (stream_id.direction(id) == .bidi and !entry.canSend()) _ = try self.conn.joinStream(id);
+    return @intCast(index);
+}
+
+fn hold(self: *Driver, index: u16) Held {
+    const slot = &self.storage.slots[index];
+    assert(slot.handle == .none or slot.handle == .pending);
+    slot.handle = .held;
+    const entry = &self.conn.streams[index];
+    const id = idOf(entry);
+    return .{ .index = index, .generation = slot.generation, .id = id };
+}
+
+fn unspent(self: *const Driver, direction: stream_id.Direction) u64 {
+    return switch (direction) {
+        .bidi => self.conn.streams_allowed.bidi -| self.peer_opened.bidi,
+        .uni => self.conn.streams_allowed.uni -| self.peer_opened.uni,
+    };
+}
+
+fn reserve(self: *const Driver) usize {
+    return @intCast(self.unspent(.bidi) + self.unspent(.uni));
+}
+
+fn freeEntries(self: *const Driver) usize {
+    var count: usize = 0;
+    for (self.storage.streams) |*entry| count += @intFromBool(!entry.isOpen());
+    return count;
+}
+
+fn pendingCount(self: *const Driver, direction: stream_id.Direction) u64 {
+    var count: u64 = 0;
+    for (self.storage.slots, self.storage.streams) |slot, *entry| {
+        if (slot.handle != .pending) continue;
+        count += @intFromBool(stream_id.direction(idOf(entry)) == direction);
+    }
+    return count;
+}
+
+pub fn rearm(self: *Driver) void {
+    self.arm(self.reserve()) catch |err| switch (err) {
+        error.OutOfMemory => return,
+    };
+}
+
+pub fn replenish(self: *Driver) void {
+    assert(self.phase != .idle);
+    if (self.phase == .closed or self.phase == .closing) return;
+    for ([_]stream_id.Direction{ .bidi, .uni }) |direction| {
+        const backlog = switch (direction) {
+            .bidi => self.peer_backlog.bidi,
+            .uni => self.peer_backlog.uni,
+        };
+        while (self.unspent(direction) + self.pendingCount(direction) < backlog) {
+            const reserved = self.reserve();
+            if (self.freeEntries() <= reserved) break;
+            self.arm(reserved + 1) catch break;
+            self.conn.allowStreams(direction, 1) catch break;
+        }
+    }
+}
+
+fn nextBare(entries: []const Conn.Stream, from: usize) ?usize {
+    for (entries[from..], from..) |*entry, index| {
+        if (!entry.isOpen() and entry.send_buffer.len == 0) return index;
+    }
+    return null;
+}
+
+fn place(entry: *Conn.Stream, buffers: Buffers) void {
+    assert(!entry.isOpen());
+    assert(entry.send_buffer.len == 0);
+    assert(buffers.send.len > 0);
+    assert(buffers.recv.len > 0);
+    entry.send_buffer = buffers.send;
+    entry.recv_buffer = buffers.recv;
+    entry.recv_limit_bytes = buffers.recv.len;
+}
+
+fn disarm(entry: *Conn.Stream) Buffers {
+    assert(!entry.isOpen());
+    const buffers: Buffers = .{ .send = entry.send_buffer, .recv = entry.recv_buffer };
+    entry.* = Conn.Stream.empty;
+    return buffers;
+}
+
+pub fn idleDeadline(self: *const Driver) ?Duration {
+    var timeout = self.idle_timeout;
+    if (self.conn.peer) |peer| {
+        if (peer.max_idle_timeout != 0) {
+            timeout = if (timeout == 0) peer.max_idle_timeout else @min(timeout, peer.max_idle_timeout);
+        }
+    }
+    if (timeout == 0) return null;
+    return self.received_at +| timeout;
+}
+
+pub fn payloadCap(self: *const Driver) u32 {
+    return capFor(self.conn.amplificationBudget(), self.storage.max_datagram);
+}
+
+pub fn capFor(budget: ?u64, datagram: usize) u32 {
+    const packet_room: u64 = datagram -| packet_overhead;
+    const limit = if (budget) |remaining| @min(remaining -| packet_overhead, packet_room) else packet_room;
+    return @intCast(@min(limit, math.maxInt(u32)));
+}
+
+fn recoveryAffordable(self: *const Driver, due: RecoveryDriver.Deadline) bool {
+    return recoveryFits(
+        self.conn.amplificationBudget(),
+        self.storage.max_datagram,
+        @fromBackingInt(@intCast(due.space)),
+    );
+}
+
+pub fn recoveryFits(budget: ?u64, datagram: usize, space: Conn.SpaceId) bool {
+    const cap = capFor(budget, datagram);
+    return switch (space) {
+        .initial => cap >= initial_payload_floor,
+        .handshake => cap > max_crypto_frame_overhead,
+        .app => cap > 0,
+    };
+}
+
+fn transportCode(self: *const Driver, err: Failure) u64 {
+    if (err == error.HandshakeFailed) {
+        return if (self.conn.tls) |tls| tls.errorCode() else error_code.Transport.internal_error.toInt();
+    }
+    return error_code.forConnectionError(err).toInt();
+}
+
+fn appHasRoom(self: *const Driver) bool {
+    return self.sentHasRoom(.app) and self.freeRecord() != null;
+}
+
+fn sentHasRoom(self: *const Driver, id: Conn.SpaceId) bool {
+    const space = switch (id) {
+        .initial => self.conn.initial,
+        .handshake => self.conn.handshake,
+        .app => self.conn.app,
+    } orelse return false;
+    return space.recovery.hasRoom();
+}
+
+fn findRecord(self: *const Driver, number: u64) ?usize {
+    for (self.storage.records, 0..) |record, index| {
+        if (record.entry != null and record.packet_number == number) return index;
+    }
+    return null;
+}
+
+fn freeRecord(self: *const Driver) ?usize {
+    for (self.storage.records, 0..) |record, index| {
+        if (record.entry == null) return index;
+    }
+    return null;
+}
+
+fn claimRecord(self: *Driver, number: u64, entry: Entry) void {
+    const index = self.freeRecord().?;
+    self.storage.records[index] = .{ .packet_number = number, .entry = entry };
+    self.active_records += 1;
+}
+
+pub fn indexOf(self: *const Driver, entry: *const Conn.Stream) u16 {
+    const base = @intFromPtr(self.conn.streams.ptr);
+    const at = @intFromPtr(entry);
+    assert(at >= base);
+    const offset = (at - base) / @sizeOf(Conn.Stream);
+    assert(offset < self.conn.streams.len);
+    return @intCast(offset);
+}
+
+fn initiator(self: *const Driver) stream_id.Initiator {
+    return switch (self.conn.role) {
+        .client => .client,
+        .server => .server,
+    };
+}
+
+fn idOf(entry: *const Conn.Stream) u64 {
+    return if (entry.canSend()) entry.send.id else entry.recv.id;
+}
+
+// -- Tests -----------------------------------------------------------------
+
+const TestPair = struct {
+    const max_dg = 1280;
+    const stream_cap = 4;
+
+    client_conn: Conn = undefined,
+    server_conn: Conn = undefined,
+    client_driver: Driver = undefined,
+    server_driver: Driver = undefined,
+
+    client_shared: Recovery = undefined,
+    server_shared: Recovery = undefined,
+    client_spaces: [3]Recovery.Space = undefined,
+    server_spaces: [3]Recovery.Space = undefined,
+    client_sent: [3][32]Recovery.SentPacket = undefined,
+    server_sent: [3][32]Recovery.SentPacket = undefined,
+    client_sent_streams: [32]Conn.SentStreams = undefined,
+    server_sent_streams: [32]Conn.SentStreams = undefined,
+
+    client_streams: [stream_cap]Conn.Stream = @splat(Conn.Stream.empty),
+    server_streams: [stream_cap]Conn.Stream = @splat(Conn.Stream.empty),
+    client_stream_slots: [stream_cap]StreamTable.Slot = undefined,
+    server_stream_slots: [stream_cap]StreamTable.Slot = undefined,
+    client_slots: [stream_cap]Slot = @splat(Slot.empty),
+    server_slots: [stream_cap]Slot = @splat(Slot.empty),
+    client_records: [32]Record = @splat(Record.empty),
+    server_records: [32]Record = @splat(Record.empty),
+
+    client_send_bufs: [stream_cap][4096]u8 = undefined,
+    client_recv_bufs: [stream_cap][4096]u8 = undefined,
+    server_send_bufs: [stream_cap][4096]u8 = undefined,
+    server_recv_bufs: [stream_cap][4096]u8 = undefined,
+
+    client_crypto_in: [3][1024]u8 = undefined,
+    server_crypto_in: [3][1024]u8 = undefined,
+    client_crypto_sent: [3][1024]u8 = undefined,
+    server_crypto_sent: [3][1024]u8 = undefined,
+    client_param_bytes: [128]u8 = undefined,
+    server_param_bytes: [128]u8 = undefined,
+    client_cid: [8]u8 = .{ 0xc1, 0, 0, 0, 0, 0, 0, 1 },
+    server_cid: [8]u8 = .{ 0x5e, 0, 0, 0, 0, 0, 0, 2 },
+    orig_dcid: [8]u8 = .{ 0xd0, 0, 0, 0, 0, 0, 0, 3 },
+    adopted_cid: [20]u8 = undefined,
+
+    client_stub: handshake.Stub = undefined,
+    server_stub: handshake.Stub = undefined,
+    app_client_secret: [protection.secret_length]u8 = @splat(0x31),
+    app_server_secret: [protection.secret_length]u8 = @splat(0x42),
+
+    scratch_buf: [max_dg]u8 = undefined,
+    plaintext_buf: [max_dg]u8 = undefined,
+    frames_buf: [64]frame.Frame = undefined,
+    stream_events_buf: [64]Conn.StreamEvent = undefined,
+    offers_buf: [stream_cap]Conn.Offer = undefined,
+    written_buf: [32]Conn.Written = undefined,
+    control_buf: [16]frame.Frame = undefined,
+    acked_buf: [32]Recovery.SentPacket = undefined,
+    lost_buf: [32]Recovery.SentPacket = undefined,
+    events_rep: Recovery.Events = undefined,
+
+    const client_addr: Address = .ip4(.{ 127, 0, 0, 1 }, 40001);
+    const server_addr: Address = .ip4(.{ 127, 0, 0, 1 }, 40002);
+
+    fn scratch(self: *TestPair) Scratch {
+        return .{
+            .scratch = &self.scratch_buf,
+            .plaintext = &self.plaintext_buf,
+            .frames = &self.frames_buf,
+            .stream_events = &self.stream_events_buf,
+            .offers = &self.offers_buf,
+            .written = &self.written_buf,
+            .control = &self.control_buf,
+            .events = &self.events_rep,
+        };
+    }
+
+    fn init(self: *TestPair, idle_ms: u64, peer_bidi: u64, now: Duration) !void {
+        self.client_shared = .init();
+        self.server_shared = .init();
+        for (0..3) |i| {
+            self.client_spaces[i] = self.client_shared.space(&self.client_sent[i]);
+            self.server_spaces[i] = self.server_shared.space(&self.server_sent[i]);
+        }
+        self.events_rep = .init(&self.acked_buf, &self.lost_buf);
+        for (0..stream_cap) |i| {
+            self.client_streams[i] = Conn.Stream.init(&self.client_send_bufs[i], &self.client_recv_bufs[i], 4096);
+            self.server_streams[i] = Conn.Stream.init(&self.server_send_bufs[i], &self.server_recv_bufs[i], 4096);
+        }
+
+        const c_loss: Conn.Loss = .{
+            .shared = &self.client_shared,
+            .spaces = &self.client_spaces,
+            .sent_initial = &self.client_sent[0],
+            .sent_handshake = &self.client_sent[1],
+            .sent_app = &self.client_sent[2],
+            .sent_streams = &self.client_sent_streams,
+        };
+        const s_loss: Conn.Loss = .{
+            .shared = &self.server_shared,
+            .spaces = &self.server_spaces,
+            .sent_initial = &self.server_sent[0],
+            .sent_handshake = &self.server_sent[1],
+            .sent_app = &self.server_sent[2],
+            .sent_streams = &self.server_sent_streams,
+        };
+
+        var c_tp = TransportParameters.empty;
+        c_tp.initial_source_connection_id = &self.client_cid;
+        c_tp.initial_max_data = 4 * 4096;
+        c_tp.initial_max_stream_data_bidi_local = 4096;
+        c_tp.initial_max_stream_data_bidi_remote = 4096;
+        c_tp.initial_max_streams_bidi = 1;
+        c_tp.max_idle_timeout = idle_ms;
+        var cw: Writer = .init(&self.client_param_bytes);
+        try TransportParameters.encode(&cw, c_tp, .client);
+
+        var s_tp = TransportParameters.empty;
+        s_tp.original_destination_connection_id = &self.orig_dcid;
+        s_tp.initial_source_connection_id = &self.server_cid;
+        s_tp.initial_max_data = 4 * 4096;
+        s_tp.initial_max_stream_data_bidi_local = 4096;
+        s_tp.initial_max_stream_data_bidi_remote = 4096;
+        s_tp.initial_max_streams_bidi = peer_bidi;
+        s_tp.max_idle_timeout = idle_ms;
+        var sw: Writer = .init(&self.server_param_bytes);
+        try TransportParameters.encode(&sw, s_tp, .server);
+
+        self.client_stub = .{
+            .app_secrets = .{ .client = &self.app_client_secret, .server = &self.app_server_secret },
+            .peer_parameters = sw.written(),
+        };
+        self.server_stub = .{
+            .app_secrets = .{ .client = &self.app_client_secret, .server = &self.app_server_secret },
+            .confirmed = true,
+            .peer_parameters = cw.written(),
+        };
+
+        self.client_driver.init(.{
+            .peer = server_addr,
+            .conn = &self.client_conn,
+            .storage = .{
+                .streams = &self.client_streams,
+                .stream_slots = &self.client_stream_slots,
+                .slots = &self.client_slots,
+                .records = &self.client_records,
+                .max_datagram = max_dg,
+            },
+            .loss = c_loss,
+            .idle_timeout_ms = idle_ms,
+            .max_ack_delay_ms = TransportParameters.default_max_ack_delay,
+            .pool = null,
+            .peer_streams = .{ .bidi = 1, .uni = 0 },
+        });
+        self.server_driver.init(.{
+            .peer = client_addr,
+            .conn = &self.server_conn,
+            .storage = .{
+                .streams = &self.server_streams,
+                .stream_slots = &self.server_stream_slots,
+                .slots = &self.server_slots,
+                .records = &self.server_records,
+                .max_datagram = max_dg,
+            },
+            .loss = s_loss,
+            .idle_timeout_ms = idle_ms,
+            .max_ack_delay_ms = TransportParameters.default_max_ack_delay,
+            .pool = null,
+            .peer_streams = .{ .bidi = 2, .uni = 0 },
+        });
+
+        var c_cfg = Conn.clientConfig(&self.orig_dcid, &self.client_cid, c_loss);
+        c_cfg.destination_connection_id = &self.server_cid;
+        c_cfg.connection_id_storage = &self.adopted_cid;
+        c_cfg.tls = self.client_stub.driver();
+        c_cfg.transport_parameters = cw.written();
+        c_cfg.crypto = .{
+            .initial = &self.client_crypto_in[0],
+            .handshake = &self.client_crypto_in[1],
+            .app = &self.client_crypto_in[2],
+        };
+        c_cfg.crypto_sent = .{
+            .initial = &self.client_crypto_sent[0],
+            .handshake = &self.client_crypto_sent[1],
+            .app = &self.client_crypto_sent[2],
+        };
+        c_cfg.stream_slots = &self.client_stream_slots;
+        c_cfg.streams = &self.client_streams;
+        c_cfg.receive_limit = 4 * 4096;
+        c_cfg.max_streams_bidi = 1;
+
+        const s_cfg: Conn.Config = .{
+            .role = .server,
+            .loss = s_loss,
+            .original_destination_connection_id = &self.orig_dcid,
+            .destination_connection_id = &self.client_cid,
+            .source_connection_id = &self.server_cid,
+            .peer_address_validated = true,
+            .tls = self.server_stub.driver(),
+            .transport_parameters = sw.written(),
+            .crypto = .{
+                .initial = &self.server_crypto_in[0],
+                .handshake = &self.server_crypto_in[1],
+                .app = &self.server_crypto_in[2],
+            },
+            .crypto_sent = .{
+                .initial = &self.server_crypto_sent[0],
+                .handshake = &self.server_crypto_sent[1],
+                .app = &self.server_crypto_sent[2],
+            },
+            .stream_slots = &self.server_stream_slots,
+            .streams = &self.server_streams,
+            .receive_limit = 4 * 4096,
+            .max_streams_bidi = peer_bidi,
+        };
+
+        var sc = self.scratch();
+        self.client_driver.begin(c_cfg, now, &sc, null);
+        self.server_driver.begin(s_cfg, now, &sc, null);
+    }
+
+    fn pump(self: *TestPair, now: Duration) !void {
+        var sc = self.scratch();
+        var out: [max_dg]u8 = undefined;
+        for (0..16) |_| {
+            var moved = false;
+            while (try self.client_driver.pollTransmit(now, &out, &sc)) |tx| {
+                self.server_driver.feed(now, client_addr, out[0..tx.len], &sc);
+                moved = true;
+            }
+            while (try self.server_driver.pollTransmit(now, &out, &sc)) |tx| {
+                self.client_driver.feed(now, server_addr, out[0..tx.len], &sc);
+                moved = true;
+            }
+            if (!moved) break;
+        }
+    }
+};
+
+var test_pair: TestPair = undefined;
+
+// RFC 9000 §10.2 — local close enters `.closing` and emits CONNECTION_CLOSE on
+// the next `pollTransmit`, without sending inside `close()` or `feed()`.
+test "Driver: pull-mode close queues CONNECTION_CLOSE for pollTransmit and enforces buffer cap" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 1_000_000_000;
+    try pair.init(5_000, 2, t0);
+    try pair.pump(t0);
+    try testing.expectEqual(Phase.established, pair.client_driver.phase);
+    try testing.expectEqual(Phase.established, pair.server_driver.phase);
+
+    // A short output buffer fails with BufferTooSmall before mutating state.
+    var sc = pair.scratch();
+    var tiny: [64]u8 = undefined;
+    try testing.expectError(
+        error.BufferTooSmall,
+        pair.client_driver.pollTransmit(t0, &tiny, &sc),
+    );
+    try testing.expectEqual(Phase.established, pair.client_driver.phase);
+
+    // Local close queues CONNECTION_CLOSE; phase stays `.closing` until polled.
+    pair.client_driver.close(42);
+    try testing.expectEqual(Phase.closing, pair.client_driver.phase);
+    var out: [TestPair.max_dg]u8 = undefined;
+    const tx = (try pair.client_driver.pollTransmit(t0, &out, &sc)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(TestPair.server_addr, tx.dest);
+    try testing.expectEqual(Phase.closed, pair.client_driver.phase);
+
+    // Feeding that datagram to the server closes the server cleanly.
+    pair.server_driver.feed(t0, TestPair.client_addr, out[0..tx.len], &sc);
+    try testing.expectEqual(Phase.closed, pair.server_driver.phase);
+    try testing.expectEqual(error.ConnectionClosed, pair.server_driver.failure);
+}
+
+// RFC 9000 §4.6 — opening a stream before establishment or without peer credit
+// returns a retryable error rather than blocking, and succeeds once credit lands.
+test "Driver: non-blocking tryOpenStream before established and without peer credit" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 1_000_000_000;
+    // Start with zero peer bidi stream credit.
+    try pair.init(5_000, 0, t0);
+    try testing.expectEqual(Phase.handshaking, pair.client_driver.phase);
+    try testing.expectError(error.NotEstablished, pair.client_driver.tryOpenStream(.bidi));
+
+    try pair.pump(t0);
+    try testing.expectEqual(Phase.established, pair.client_driver.phase);
+    try testing.expectError(error.NoStreamCredit, pair.client_driver.tryOpenStream(.bidi));
+
+    // Server grants 1 bidi stream; client receives MAX_STREAMS + `.stream_credit`.
+    try pair.server_driver.conn.allowStreams(.bidi, 1);
+    while (pair.client_driver.pollEvent() != null) {}
+    try pair.pump(t0 + Recovery.ms(1));
+
+    var saw_credit = false;
+    while (pair.client_driver.pollEvent()) |ev| {
+        if (ev == .stream_credit and ev.stream_credit == .bidi) saw_credit = true;
+    }
+    try testing.expect(saw_credit);
+
+    const h = try pair.client_driver.tryOpenStream(.bidi);
+    try testing.expectEqual(@as(u64, 0), h.id);
+    try testing.expectEqual(@as(usize, 4), try pair.client_driver.writeStream(h, "ping"));
+    try pair.pump(t0 + Recovery.ms(2));
+
+    const sh = (try pair.server_driver.acceptStream()) orelse return error.TestUnexpectedResult;
+    var buf: [16]u8 = undefined;
+    const n = try pair.server_driver.readStream(sh, &buf);
+    try testing.expectEqualStrings("ping", buf[0..n]);
+}
+
+// RFC 9000 §9 & §10.1 — foreign-source datagrams are silently dropped without
+// resetting the idle timer, and `advance` closes on idle expiry.
+test "Driver: foreign-source drop, idle timeout, and dropped/reordered/duplicated delivery" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 5_000_000_000;
+    try pair.init(100, 2, t0);
+    try pair.pump(t0);
+
+    const h = try pair.client_driver.tryOpenStream(.bidi);
+    var sc = pair.scratch();
+    var pkt1: [TestPair.max_dg]u8 = undefined;
+    var pkt2: [TestPair.max_dg]u8 = undefined;
+
+    // Emit two packets carrying distinct stream writes; deliver them out of
+    // order and duplicate the second, plus inject a foreign-source copy.
+    _ = try pair.client_driver.writeStream(h, "hello ");
+    const tx1 = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(1), &pkt1, &sc)).?;
+    _ = try pair.client_driver.writeStream(h, "world");
+    const tx2 = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(2), &pkt2, &sc)).?;
+
+    // Foreign source is dropped silently and does not touch server state.
+    const foreign: Address = .ip4(.{ 127, 0, 0, 2 }, 55555);
+    var copy_foreign = pkt1;
+    pair.server_driver.feed(t0 + Recovery.ms(50), foreign, copy_foreign[0..tx1.len], &sc);
+    try testing.expectEqual(t0, pair.server_driver.received_at);
+
+    // Reordered delivery (pkt2 before pkt1) + duplicate of pkt2.
+    var dup2 = pkt2;
+    pair.server_driver.feed(t0 + Recovery.ms(5), TestPair.client_addr, pkt2[0..tx2.len], &sc);
+    pair.server_driver.feed(t0 + Recovery.ms(6), TestPair.client_addr, dup2[0..tx2.len], &sc);
+    pair.server_driver.feed(t0 + Recovery.ms(7), TestPair.client_addr, pkt1[0..tx1.len], &sc);
+
+    const sh = (try pair.server_driver.acceptStream()) orelse return error.TestUnexpectedResult;
+    var read_buf: [32]u8 = undefined;
+    const n = try pair.server_driver.readStream(sh, &read_buf);
+    try testing.expectEqualStrings("hello world", read_buf[0..n]);
+
+    // Drop a third packet, then let the PTO timer fire via `advance` and prove
+    // recovery retransmits the dropped bytes.
+    try pair.pump(t0 + Recovery.ms(8));
+    _ = try pair.client_driver.writeStream(h, "!");
+    var dropped: [TestPair.max_dg]u8 = undefined;
+    _ = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(9), &dropped, &sc)).?;
+    // Advance past PTO (initial_rtt 333ms -> ~1s) while keeping idle alive on client.
+    pair.client_driver.idle_timeout = 5_000 * std.time.ns_per_ms;
+    pair.server_driver.idle_timeout = 5_000 * std.time.ns_per_ms;
+    const deadline = pair.client_driver.nextDeadline().?;
+    pair.client_driver.advance(deadline, &sc);
+    // Probe + retransmit delivers "!" after recovery declares the dropped packet lost.
+    try pair.pump(deadline + Recovery.ms(1));
+    // Trigger loss detection by delivering the probe + ACK, then advancing loss timer.
+    if (pair.client_driver.nextDeadline()) |d2| {
+        pair.client_driver.advance(d2, &sc);
+        try pair.pump(d2 + Recovery.ms(1));
+    }
+    const n2 = try pair.server_driver.readStream(sh, &read_buf);
+    try testing.expectEqualStrings("!", read_buf[0..n2]);
+
+    // Idle timeout closes the connection without queuing CONNECTION_CLOSE.
+    pair.client_driver.idle_timeout = 50 * std.time.ns_per_ms;
+    const idle_at = pair.client_driver.idleDeadline().?;
+    pair.client_driver.advance(idle_at, &sc);
+    try testing.expectEqual(Phase.closed, pair.client_driver.phase);
+    try testing.expectEqual(error.IdleTimeout, pair.client_driver.failure);
+    try testing.expectEqual(@as(?Transmit, null), try pair.client_driver.pollTransmit(idle_at, &pkt1, &sc));
+}
+
+// RFC 9000 §10.2 — a protocol error transitions to `.closing` without sending
+// inline; `BufferTooSmall` leaves `.closing` intact for retry, and the next
+// adequately sized `pollTransmit` emits transport CONNECTION_CLOSE.
+test "Driver: protocol fail queues transport CONNECTION_CLOSE and survives BufferTooSmall" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 2_000_000_000;
+    try pair.init(5_000, 2, t0);
+    try pair.pump(t0);
+
+    var sc = pair.scratch();
+    pair.client_driver.fail(error.ProtocolViolation);
+    try testing.expectEqual(Phase.closing, pair.client_driver.phase);
+
+    var tiny: [32]u8 = undefined;
+    try testing.expectError(
+        error.BufferTooSmall,
+        pair.client_driver.pollTransmit(t0, &tiny, &sc),
+    );
+    try testing.expectEqual(Phase.closing, pair.client_driver.phase);
+
+    var out: [TestPair.max_dg]u8 = undefined;
+    const tx = (try pair.client_driver.pollTransmit(t0, &out, &sc)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(Phase.closed, pair.client_driver.phase);
+
+    pair.server_driver.feed(t0, TestPair.client_addr, out[0..tx.len], &sc);
+    try testing.expectEqual(Phase.closed, pair.server_driver.phase);
+    try testing.expectEqual(error.ConnectionClosed, pair.server_driver.failure);
+}
+
+// RFC 9001 §6 — peer-initiated 1-RTT key update succeeds through `Driver` and
+// application streams continue seamlessly on the new key phase.
+test "Driver: peer-initiated 1-RTT key update" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 3_000_000_000;
+    try pair.init(5_000, 2, t0);
+    try pair.pump(t0);
+
+    const h = try pair.client_driver.tryOpenStream(.bidi);
+    _ = try pair.client_driver.writeStream(h, "before");
+    try pair.pump(t0 + Recovery.ms(1));
+
+    const sh = (try pair.server_driver.acceptStream()) orelse return error.TestUnexpectedResult;
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("before", buf[0..try pair.server_driver.readStream(sh, &buf)]);
+
+    // Server rotates 1-RTT keys and replies on key phase 1.
+    try pair.server_driver.conn.initiateKeyUpdate();
+    _ = try pair.server_driver.writeStream(sh, "after-ku");
+    try pair.pump(t0 + Recovery.ms(2));
+
+    try testing.expectEqualStrings("after-ku", buf[0..try pair.client_driver.readStream(h, &buf)]);
+    try testing.expectEqual(
+        pair.server_driver.conn.app_keys.key_phase,
+        pair.client_driver.conn.app_keys.key_phase,
+    );
+    try testing.expect(pair.client_driver.conn.app_keys.key_phase);
+}
+
+// RFC 9000 §4.6 — a bounded pending-open queue above `Driver` drains
+// deterministically on `.established` and `.stream_credit` and fails cleanly on close.
+test "Driver: bounded pending-open queue drains on credit and fails on close" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 4_000_000_000;
+    try pair.init(5_000, 1, t0);
+
+    // Queue 3 pending opens while handshaking.
+    var pending: [32]u8 = undefined;
+    var pending_head: usize = 0;
+    var pending_len: usize = 0;
+    for (0..3) |tag| {
+        try testing.expectError(error.NotEstablished, pair.client_driver.tryOpenStream(.bidi));
+        pending[pending_len] = @intCast(tag);
+        pending_len += 1;
+    }
+
+    // Establish: exactly 1 credit available -> first pending open succeeds, second gets NoStreamCredit.
+    try pair.pump(t0);
+    var opened: [3]?Held = .{ null, null, null };
+    while (pending_len > 0) {
+        const h = pair.client_driver.tryOpenStream(.bidi) catch |err| switch (err) {
+            error.NotEstablished, error.NoStreamCredit => break,
+            else => return err,
+        };
+        opened[pending[pending_head]] = h;
+        pending_head += 1;
+        pending_len -= 1;
+    }
+    try testing.expect(opened[0] != null);
+    try testing.expectEqual(@as(u64, 0), opened[0].?.id);
+    try testing.expectEqual(@as(usize, 2), pending_len);
+
+    // Server grants 1 more bidi credit -> second pending open succeeds in FIFO order.
+    try pair.server_driver.conn.allowStreams(.bidi, 1);
+    try pair.pump(t0 + Recovery.ms(1));
+    while (pending_len > 0) {
+        const h = pair.client_driver.tryOpenStream(.bidi) catch |err| switch (err) {
+            error.NotEstablished, error.NoStreamCredit => break,
+            else => return err,
+        };
+        opened[pending[pending_head]] = h;
+        pending_head += 1;
+        pending_len -= 1;
+    }
+    try testing.expect(opened[1] != null);
+    try testing.expectEqual(@as(u64, 4), opened[1].?.id);
+    try testing.expectEqual(@as(usize, 1), pending_len);
+
+    // Connection closes -> remaining pending open fails deterministically with ConnectionClosed.
+    pair.server_driver.close(0);
+    try pair.pump(t0 + Recovery.ms(2));
+    try testing.expectError(error.ConnectionClosed, pair.client_driver.tryOpenStream(.bidi));
+}
