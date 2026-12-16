@@ -7,6 +7,27 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- RFC 9001 §6 1-RTT key updates: `protection.updateSecret`,
+  `protection.updateKeys`, `protection.unprotectHeader`, and
+  `protection.decryptPayload` derive next-generation keys using the version's
+  `ku_label` (`quic ku` / `quicv2 ku`) without changing header protection keys;
+  `Conn` responds to peer-initiated `KeyPhase` flips, retains previous receive
+  keys for reordered packets (§6.5), rejects unconfirmed key updates with
+  `error.KeyUpdate` (`KEY_UPDATE_ERROR`, `0x0e`) only after AEAD
+  authentication (§6.2, §6.3), and exposes `Conn.initiateKeyUpdate()`.
+- 1-RTT ACK piggybacking and RFC 9000 §13.2.2 delayed acknowledgments:
+  outgoing 1-RTT stream and flow-control packets carry owed ACK frames with
+  encoded §19.3 ACK delay when room allows, and confirmed 1-RTT connections in
+  `quic-io` defer standalone ACKs until a second ack-eliciting packet, an
+  out-of-order arrival, or `max_ack_delay` expires. Direct stream-write
+  flushing, deadline-tracked send-task wakeups, wake-after-unlock receive
+  broadcasts, open-stream table iteration, two-slice `ReceiveStream` ring
+  copies, non-ack-eliciting range recording (§13.2.1), and skipping redundant
+  post-confirmation Handshake key derivation (§4.9.2) remove hot-path CPU and
+  wakeup overhead on small request/response traffic. Client connections also
+  transition to established right after `writeHandshake` installs 1-RTT keys
+  (RFC 9001 §4.1.1) instead of waiting for `HANDSHAKE_DONE`, and
+  `SizingLimits.datagram` defaults to 1280 bytes (RFC 9000 §14.1).
 - RFC 10024 hybrid post-quantum key-exchange support in `quic-tls` and
   `quic-io`: `HybridPolicy` and `NamedGroup` exports; `Config.client` and
   `Endpoint.Connect` add `hybrid`, `advertised_groups`, and `key_share_groups`;

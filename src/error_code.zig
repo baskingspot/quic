@@ -94,6 +94,8 @@ pub fn forConnectionError(err: anyerror) Transport {
         error.StreamState => .stream_state_error,
         error.FinalSize => .final_size_error,
         error.TransportParameter => .transport_parameter_error,
+        // RFC 9001 §6.2: an invalid key update closes with KEY_UPDATE_ERROR.
+        error.KeyUpdate => .key_update_error,
         // RFC 9368 §4 and §10.2: a failed negotiation closes the connection
         // with VERSION_NEGOTIATION_ERROR, not with an unnamed 0x11.
         error.VersionNegotiation => .version_negotiation_error,
@@ -171,6 +173,10 @@ test "RFC 9000 §20.1, a truncated frame is FRAME_ENCODING_ERROR, not INTERNAL_E
     try testing.expectEqual(
         Transport.flow_control_error,
         forConnectionError(error.FlowControl),
+    );
+    try testing.expectEqual(
+        Transport.key_update_error,
+        forConnectionError(error.KeyUpdate),
     );
 }
 
