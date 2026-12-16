@@ -229,9 +229,11 @@ pub fn readInto(self: *ReceiveStream, dest: []u8) Error!usize {
         return 0;
     }
 
-    var i: usize = 0;
-    while (i < count) : (i += 1) {
-        dest[i] = self.buffer[@intCast((self.read_offset + i) % self.buffer.len)];
+    const start: usize = @intCast(self.read_offset % self.buffer.len);
+    const first = @min(count, self.buffer.len - start);
+    @memcpy(dest[0..first], self.buffer[start..][0..first]);
+    if (first < count) {
+        @memcpy(dest[first..count], self.buffer[0 .. count - first]);
     }
     self.read_offset += count;
     self.settleRead();
@@ -254,11 +256,16 @@ fn settleRead(self: *ReceiveStream) void {
 }
 
 fn store(self: *ReceiveStream, offset: u64, data: []const u8) void {
-    var i: usize = 0;
-    while (i < data.len) : (i += 1) {
-        const absolute = offset + i;
-        if (absolute < self.read_offset) continue;
-        self.buffer[@intCast(absolute % self.buffer.len)] = data[i];
+    const end = offset + data.len;
+    if (end <= self.read_offset) return;
+    const skip: usize = if (offset < self.read_offset) @intCast(self.read_offset - offset) else 0;
+    const src = data[skip..];
+    assert(src.len <= self.buffer.len);
+    const start: usize = @intCast((offset + skip) % self.buffer.len);
+    const first = @min(src.len, self.buffer.len - start);
+    @memcpy(self.buffer[start..][0..first], src[0..first]);
+    if (first < src.len) {
+        @memcpy(self.buffer[0 .. src.len - first], src[first..]);
     }
 }
 
@@ -576,4 +583,22 @@ test "the ring is the caller's limit, and a full one is backpressure" {
     _ = try stream.readInto(&out);
     try testing.expectEqual(Stored.accepted, try stream.onData(4, "e", false));
     try testing.expectEqual(@as(u64, 1), stream.readable());
+}
+
+test "RFC 9000 §2.2, ring wrap-around stores and reads across the buffer boundary" {
+    var ring: [8]u8 = undefined;
+    var stream: ReceiveStream = .init(0, &ring, 64);
+
+    // Advance read_offset to 5 so the next 6-byte write wraps across index 8 -> 0.
+    try testing.expectEqual(Stored.accepted, try stream.onData(0, "01234", false));
+    var out: [8]u8 = undefined;
+    try testing.expectEqual(@as(usize, 5), try stream.readInto(out[0..5]));
+    try testing.expectEqualStrings("01234", out[0..5]);
+
+    // Write 6 bytes starting at offset 5 (indices 5,6,7,0,1,2) with a 2-byte
+    // duplicate prefix behind read_offset.
+    try testing.expectEqual(Stored.accepted, try stream.onData(3, "34abcdef", false));
+    try testing.expectEqual(@as(u64, 6), stream.readable());
+    try testing.expectEqual(@as(usize, 6), try stream.readInto(out[0..6]));
+    try testing.expectEqualStrings("abcdef", out[0..6]);
 }

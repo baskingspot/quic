@@ -787,6 +787,7 @@ pub fn Endpoint(comptime S: type) type {
                     .storage = self.sizing.coreStorage(index),
                     .loss = self.sizing.loss(index),
                     .idle_timeout_ms = self.parameters.max_idle_timeout orelse 0,
+                    .max_ack_delay_ms = self.parameters.maxAckDelay(),
                     .pool = .{ .context = self, .create = createSlot, .destroy = destroySlot },
                     .peer_streams = .{ .bidi = bidi, .uni = uni },
                 });
@@ -1135,8 +1136,14 @@ pub const Stream = struct {
             if (!entry.canRecv()) return error.WrongDirection;
             if (try readAvailable(&entry.recv, data)) |count| {
                 // A read is what opens the window (§4.2), so the sender may now
-                // owe the peer a MAX_STREAM_DATA.
-                if (count > 0) core.socket.wake.signal(io);
+                // owe the peer a MAX_STREAM_DATA or MAX_DATA.
+                if (count > 0 and core.conn.hasFlowControlOwed()) {
+                    if (core.socket.started) {
+                        core.flushDirect();
+                    } else {
+                        core.socket.wakeSender();
+                    }
+                }
                 return count;
             }
             try core.alive();
@@ -1154,7 +1161,14 @@ pub const Stream = struct {
         while (true) {
             const count = self.writeAvailable(io, bytes) catch |err| switch (err) {
                 error.NoSpace => {
-                    try core.storage.slots[self.index].changed.wait(io, &core.socket.mutex);
+                    const slot = &core.storage.slots[self.index];
+                    slot.write_waiters += 1;
+                    core.write_waiters += 1;
+                    defer {
+                        slot.write_waiters -= 1;
+                        core.write_waiters -= 1;
+                    }
+                    try slot.changed.wait(io, &core.socket.mutex);
                     continue;
                 },
                 else => |e| return e,
@@ -1179,13 +1193,20 @@ pub const Stream = struct {
         const core = self.core;
         try core.socket.mutex.lock(io);
         defer core.socket.mutex.unlock(io);
+        const slot = &core.storage.slots[self.index];
         while (try self.sendRoom() == 0) {
-            try core.storage.slots[self.index].changed.wait(io, &core.socket.mutex);
+            slot.write_waiters += 1;
+            core.write_waiters += 1;
+            defer {
+                slot.write_waiters -= 1;
+                core.write_waiters -= 1;
+            }
+            try slot.changed.wait(io, &core.socket.mutex);
         }
     }
 
     /// One nonblocking write with the connection's mutex held.
-    fn writeAvailable(self: Stream, io: Io, bytes: []const u8) WriteError!usize {
+    fn writeAvailable(self: Stream, _: Io, bytes: []const u8) WriteError!usize {
         if (self.core.generation != self.connection_generation) return error.ConnectionClosed;
         if (bytes.len == 0) return 0;
         const room = try self.sendRoom();
@@ -1193,7 +1214,11 @@ pub const Stream = struct {
         const count = @min(room, bytes.len);
         const entry = try self.core.held(self.index, self.generation);
         entry.send.write(bytes[0..count]) catch unreachable;
-        self.core.socket.wake.signal(io);
+        if (self.core.socket.started) {
+            self.core.flushDirect();
+        } else {
+            self.core.socket.wakeSender();
+        }
         return count;
     }
 
@@ -1238,7 +1263,7 @@ pub const Stream = struct {
             },
         }
         core.storage.slots[self.index].changed.broadcast(io);
-        core.socket.wake.signal(io);
+        core.socket.wakeSender();
     }
 
     /// §19.4: abandon the send half with RESET_STREAM carrying application
@@ -1253,7 +1278,7 @@ pub const Stream = struct {
         try core.alive();
         core.resetSending(self.index, code);
         core.storage.slots[self.index].changed.broadcast(io);
-        core.socket.wake.signal(io);
+        core.socket.wakeSender();
     }
 
     /// §19.5: ask the peer to stop sending with application error `code`.
@@ -1269,7 +1294,7 @@ pub const Stream = struct {
         try core.alive();
         core.stopReceiving(self.index, code);
         core.storage.slots[self.index].changed.broadcast(io);
-        core.socket.wake.signal(io);
+        core.socket.wakeSender();
     }
 
     /// Close both directions and release the handle: a FIN after what was
@@ -1287,7 +1312,7 @@ pub const Stream = struct {
             core.stopReceiving(self.index, 0);
         }
         core.release(self.index);
-        core.socket.wake.signal(io);
+        core.socket.wakeSender();
     }
 
     /// A `std.Io.Reader` over `read`, as `Io.net.Stream.Reader` is over a
@@ -1514,15 +1539,15 @@ test "RFC 9000 §17.2.5, a client endpoint reserves room for a Retry" {
 test "SizingLimits.connections reserves four connections" {
     const one = Sizing(.{});
     const four = Sizing(.{ .connections = 4 });
-    try testing.expectEqual(133312, @sizeOf(Endpoint(one)));
-    try testing.expectEqual(35880, one.listenBytes(411));
-    try testing.expectEqual(31152, one.connect_bytes);
-    try testing.expectEqual(43248, one.allocation_bytes);
+    try testing.expectEqual(133424, @sizeOf(Endpoint(one)));
+    try testing.expectEqual(35896, one.listenBytes(411));
+    try testing.expectEqual(31168, one.connect_bytes);
+    try testing.expectEqual(43264, one.allocation_bytes);
 
-    try testing.expectEqual(478912, @sizeOf(Endpoint(four)));
-    try testing.expectEqual(150192, four.listenBytes(411));
-    try testing.expectEqual(132528, four.connect_bytes);
-    try testing.expectEqual(168616, four.allocation_bytes);
+    try testing.expectEqual(479216, @sizeOf(Endpoint(four)));
+    try testing.expectEqual(150256, four.listenBytes(411));
+    try testing.expectEqual(132592, four.connect_bytes);
+    try testing.expectEqual(168680, four.allocation_bytes);
 }
 
 test "SizingLimits.connections above Socket.max_connections is refused at listen" {

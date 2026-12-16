@@ -28,6 +28,7 @@ const Recovery = quic.Recovery;
 const RecoveryDriver = quic.RecoveryDriver;
 const stream_id = quic.stream_id;
 const StreamTable = quic.StreamTable;
+const TransportParameters = quic.TransportParameters;
 
 /// The handle above the core. These tests drive `Stream.write`, because that is
 /// what registers on the condition in production; the core alone cannot show
@@ -88,6 +89,8 @@ pub const Slot = struct {
     /// A STOP_SENDING the sender owes: `Stream.stopSending`, `shutdown(.recv)`,
     /// or a lost one.
     owe_stop: bool,
+    /// Writers currently parked on `changed` waiting for send-ring room.
+    write_waiters: u16,
 
     /// The slot of a stream nobody holds: what a fresh or reclaimed slot is.
     pub const empty: Slot = .{
@@ -96,6 +99,7 @@ pub const Slot = struct {
         .handle = .none,
         .owe_reset = false,
         .owe_stop = false,
+        .write_waiters = 0,
     };
 };
 
@@ -207,6 +211,24 @@ recovery: RecoveryDriver = undefined,
 received_at: Conn.Duration,
 /// This endpoint's max_idle_timeout, in nanoseconds; zero is none.
 idle_timeout: Conn.Duration,
+/// §13.2.2: maximum delay before sending a standalone 1-RTT ACK.
+max_ack_delay: Conn.Duration,
+/// §13.2.2: deadline for the currently deferred 1-RTT ACK, if any.
+app_ack_deadline: ?Conn.Duration,
+/// Ack-eliciting 1-RTT packets received since the last 1-RTT ACK was sent.
+app_ack_eliciting: u8,
+/// True when an out-of-order or gap 1-RTT packet requires an immediate ACK.
+app_ack_immediate: bool,
+/// Highest 1-RTT packet number observed by `onPacket`, to detect gaps/reordering.
+app_last_pn: ?u64,
+/// Total `owe_reset` + `owe_stop` flags set across `storage.slots`.
+owe_control: u16,
+/// Total writers currently parked across `storage.slots`.
+write_waiters: u16,
+/// Slots in `.released` state waiting for both stream halves to terminate.
+released_streams: u16,
+/// Occupied entries in `storage.records`.
+active_records: u16,
 /// How many streams this endpoint has opened, per direction.
 opened: Conn.StreamLimits,
 pool: Pool,
@@ -223,6 +245,7 @@ pub const Options = struct {
     storage: Storage,
     loss: Conn.Loss,
     idle_timeout_ms: u64,
+    max_ack_delay_ms: u64,
     pool: Pool,
     /// The stream counts this endpoint advertised, per direction.
     peer_streams: Conn.StreamLimits,
@@ -252,6 +275,15 @@ pub fn init(self: *Core, options: Options) void {
         .recovery = undefined,
         .received_at = 0,
         .idle_timeout = options.idle_timeout_ms *| std.time.ns_per_ms,
+        .max_ack_delay = options.max_ack_delay_ms *| std.time.ns_per_ms,
+        .app_ack_deadline = null,
+        .app_ack_eliciting = 0,
+        .app_ack_immediate = false,
+        .app_last_pn = null,
+        .owe_control = 0,
+        .write_waiters = 0,
+        .released_streams = 0,
+        .active_records = 0,
         .opened = Conn.StreamLimits.empty,
         .pool = options.pool,
         .peer_opened = Conn.StreamLimits.empty,
@@ -289,6 +321,7 @@ pub fn reset(self: *Core, loss: Conn.Loss) void {
         slot.handle = .none;
         slot.owe_reset = false;
         slot.owe_stop = false;
+        slot.write_waiters = 0;
     }
     for (self.storage.records) |*record| record.* = Record.empty;
     self.generation +%= 1;
@@ -297,6 +330,14 @@ pub fn reset(self: *Core, loss: Conn.Loss) void {
     self.initial_id = &.{};
     self.failure = error.ConnectionClosed;
     self.received_at = 0;
+    self.app_ack_deadline = null;
+    self.app_ack_eliciting = 0;
+    self.app_ack_immediate = false;
+    self.app_last_pn = null;
+    self.owe_control = 0;
+    self.write_waiters = 0;
+    self.released_streams = 0;
+    self.active_records = 0;
     self.opened = Conn.StreamLimits.empty;
     self.peer_opened = Conn.StreamLimits.empty;
     self.recovery_spaces = .{ &loss.spaces[0], &loss.spaces[1], &loss.spaces[2] };
@@ -464,6 +505,7 @@ pub fn release(self: *Core, index: u16) void {
     const slot = &self.storage.slots[index];
     assert(slot.handle == .held);
     slot.handle = .released;
+    self.released_streams += 1;
     slot.generation +%= 1;
     slot.changed.broadcast(self.socket.io);
     self.reclaim(index);
@@ -478,7 +520,7 @@ pub fn stopReceiving(self: *Core, index: u16, code: u64) void {
     const entry = &self.conn.streams[index];
     if (!entry.canRecv()) return;
     if (entry.recv.onStopSending(code) == null) return;
-    self.storage.slots[index].owe_stop = true;
+    self.setOweStop(index);
 }
 
 /// §3.1: abandon the send half with RESET_STREAM carrying application error
@@ -487,7 +529,39 @@ pub fn resetSending(self: *Core, index: u16, code: u64) void {
     const entry = &self.conn.streams[index];
     if (!entry.canSend()) return;
     entry.send.reset(code) catch return;
-    self.storage.slots[index].owe_reset = true;
+    self.setOweReset(index);
+}
+
+fn setOweReset(self: *Core, index: u16) void {
+    const slot = &self.storage.slots[index];
+    if (!slot.owe_reset) {
+        slot.owe_reset = true;
+        self.owe_control += 1;
+    }
+}
+
+fn setOweStop(self: *Core, index: u16) void {
+    const slot = &self.storage.slots[index];
+    if (!slot.owe_stop) {
+        slot.owe_stop = true;
+        self.owe_control += 1;
+    }
+}
+
+fn clearOweReset(self: *Core, index: u16) void {
+    const slot = &self.storage.slots[index];
+    if (slot.owe_reset) {
+        slot.owe_reset = false;
+        self.owe_control -= 1;
+    }
+}
+
+fn clearOweStop(self: *Core, index: u16) void {
+    const slot = &self.storage.slots[index];
+    if (slot.owe_stop) {
+        slot.owe_stop = false;
+        self.owe_control -= 1;
+    }
 }
 
 /// §3.1: end the send half with a FIN. Idempotent, and a no-op on a half that
@@ -510,17 +584,72 @@ pub fn finishSending(self: *Core, index: u16) void {
 /// wake, and with nothing else in flight there is no probe timer to give one
 /// (RFC 9002 A.8): the connection sits until its idle timeout.
 pub fn turn(self: *Core) Io.Cancelable!?Io.Timeout {
-    try self.onTimers();
+    const now = self.clock();
+    try self.onTimers(now);
     if (self.phase == .closed) return null;
-    try self.flush();
+    try self.flushAt(now);
     if (self.phase == .closed) return null;
     return self.nextTimeout();
 }
+
+/// Condition wakes deferred until `socket.mutex` is released, so woken
+/// application threads acquire the mutex without contending with the receiver.
+pub const PendingWakes = struct {
+    connection: ?*Core,
+    slots: [16]u16,
+    slot_len: u8,
+    all_slots: bool,
+    socket_changed: bool,
+    wake_sender: bool,
+
+    pub const empty: PendingWakes = .{
+        .connection = null,
+        .slots = undefined,
+        .slot_len = 0,
+        .all_slots = false,
+        .socket_changed = false,
+        .wake_sender = false,
+    };
+
+    pub fn addSlot(self: *PendingWakes, core: *Core, index: u16) void {
+        self.connection = core;
+        if (self.all_slots) return;
+        for (self.slots[0..self.slot_len]) |existing| {
+            if (existing == index) return;
+        }
+        if (self.slot_len < self.slots.len) {
+            self.slots[self.slot_len] = index;
+            self.slot_len += 1;
+        } else {
+            self.all_slots = true;
+        }
+    }
+
+    pub fn flush(self: *const PendingWakes, socket: *Socket) void {
+        if (self.connection) |core| {
+            if (self.all_slots) {
+                for (core.storage.slots) |*slot| slot.changed.broadcast(socket.io);
+            } else {
+                for (self.slots[0..self.slot_len]) |index| {
+                    core.storage.slots[index].changed.broadcast(socket.io);
+                }
+            }
+        }
+        if (self.socket_changed) socket.changed.broadcast(socket.io);
+        if (self.wake_sender) socket.wake.signal(socket.io);
+    }
+};
 
 // -- Receiving -------------------------------------------------------------
 
 /// Walk one datagram, every packet in it (§12.2), then settle what changed.
 pub fn onDatagram(self: *Core, data: []u8) void {
+    self.onDatagramDeferred(data, null);
+}
+
+/// Same as `onDatagram`, optionally deferring condition wakes into `wakes` so
+/// the caller can issue them after unlocking `socket.mutex`.
+pub fn onDatagramDeferred(self: *Core, data: []u8, wakes: ?*PendingWakes) void {
     const now = self.clock();
     // §17.2.5 and §6.2: a Retry and a Version Negotiation packet answer the
     // flight this endpoint sent; they are not packets the connection opens, and
@@ -535,6 +664,7 @@ pub fn onDatagram(self: *Core, data: []u8) void {
         if (self.phase == .closed) return;
     }
 
+    const prev_streams = self.conn.stream_table.count();
     var walk: Conn.Datagram = .init(data);
     while (true) {
         const opened = walk.next(
@@ -547,10 +677,10 @@ pub fn onDatagram(self: *Core, data: []u8) void {
         ) catch |err| return self.fail(err);
         const packet = opened orelse break;
         self.received_at = now;
-        self.onPacket(packet, now) catch |err| return self.fail(err);
+        self.onPacket(packet, now, wakes) catch |err| return self.fail(err);
         if (self.phase == .closed) return;
     }
-    self.settle();
+    self.settle(now, prev_streams, wakes);
 }
 
 /// The two datagrams that are answers to the attempt rather than packets in it,
@@ -626,11 +756,28 @@ const SetupResponse = union(enum) {
 
 /// Act on one opened packet: what its ACK cleared and lost, the streams it
 /// changed, and the frames the machine handed back.
-fn onPacket(self: *Core, opened: Conn.Opened, now: Conn.Duration) Failure!void {
+fn onPacket(self: *Core, opened: Conn.Opened, now: Conn.Duration, wakes: ?*PendingWakes) Failure!void {
+    if (opened.space == .app) {
+        const pn = opened.packet_number;
+        const out_of_order = if (self.app_last_pn) |last|
+            pn != last + 1
+        else
+            false;
+        if (self.app_last_pn == null or pn > self.app_last_pn.?) {
+            self.app_last_pn = pn;
+        }
+        if (opened.ack_eliciting) {
+            self.app_ack_eliciting +|= 1;
+            if (out_of_order) self.app_ack_immediate = true;
+            if (self.app_ack_deadline == null) {
+                self.app_ack_deadline = now +| self.max_ack_delay;
+            }
+        }
+    }
     // The report describes this packet alone; the next `next` clears it.
-    try self.onAcked(opened.space, self.socket.events.ackedPackets());
+    try self.onAcked(opened.space, self.socket.events.ackedPackets(), wakes);
     try self.onLost(opened.space, self.socket.events.lostPackets(), now);
-    for (opened.streams) |event| self.onStreamEvent(event);
+    for (opened.streams) |event| self.onStreamEvent(event, wakes);
     for (opened.frames) |value| switch (value) {
         // §10.2.2: the peer closed. The machine is draining and sends nothing.
         .connection_close => return self.fail(error.ConnectionClosed),
@@ -645,22 +792,40 @@ fn onPacket(self: *Core, opened: Conn.Opened, now: Conn.Duration) Failure!void {
 /// on its stream (§3.1). The machine already acknowledged the stream bytes, and
 /// a handshake space keeps no records. Wake writers because acknowledged bytes
 /// also free send-ring storage.
-fn onAcked(self: *Core, id: Conn.SpaceId, packets: []const Recovery.SentPacket) Failure!void {
+fn onAcked(
+    self: *Core,
+    id: Conn.SpaceId,
+    packets: []const Recovery.SentPacket,
+    wakes: ?*PendingWakes,
+) Failure!void {
     if (id != .app) return;
-    for (packets) |packet| {
-        const index = self.findRecord(packet.packet_number) orelse continue;
-        switch (self.storage.records[index].entry.?) {
-            .reset_stream => |id_reset| reset: {
-                const stream = self.conn.stream(id_reset) orelse break :reset;
-                if (!stream.canSend() or stream.send.state != .reset_sent) break :reset;
-                // Reset Sent is the one state the acknowledgment is legal in.
-                stream.send.onResetAcked() catch unreachable;
-            },
-            .stop_sending => {},
+    if (self.active_records > 0) {
+        for (packets) |packet| {
+            const index = self.findRecord(packet.packet_number) orelse continue;
+            switch (self.storage.records[index].entry.?) {
+                .reset_stream => |id_reset| reset: {
+                    const stream = self.conn.stream(id_reset) orelse break :reset;
+                    if (!stream.canSend() or stream.send.state != .reset_sent) break :reset;
+                    // Reset Sent is the one state the acknowledgment is legal in.
+                    stream.send.onResetAcked() catch unreachable;
+                },
+                .stop_sending => {},
+            }
+            self.storage.records[index] = Record.empty;
+            self.active_records -= 1;
         }
-        self.storage.records[index] = Record.empty;
     }
-    for (self.storage.slots) |*slot| slot.changed.broadcast(self.socket.io);
+    if (self.write_waiters > 0) {
+        for (self.storage.slots, 0..) |*slot, index| {
+            if (slot.write_waiters > 0) {
+                if (wakes) |pending| {
+                    pending.addSlot(self, @intCast(index));
+                } else {
+                    slot.changed.broadcast(self.socket.io);
+                }
+            }
+        }
+    }
 }
 
 /// Packets declared lost (§6.1 of RFC 9002): a handshake space replays its
@@ -672,39 +837,83 @@ fn onLost(self: *Core, id: Conn.SpaceId, packets: []const Recovery.SentPacket, n
     for (packets) |packet| try self.resend(packet.packet_number, now);
 }
 
-fn onStreamEvent(self: *Core, event: Conn.StreamEvent) void {
+fn onStreamEvent(self: *Core, event: Conn.StreamEvent, wakes: ?*PendingWakes) void {
     const entry = self.conn.stream(event.stream_id) orelse return;
     const index = self.indexOf(entry);
     // §3.5: the machine already reset the send half; the frame is ours to send.
-    if (event.reset_owed != null) self.storage.slots[index].owe_reset = true;
-    self.storage.slots[index].changed.broadcast(self.socket.io);
+    if (event.reset_owed != null) self.setOweReset(index);
+    if (wakes) |pending| {
+        pending.addSlot(self, index);
+    } else {
+        self.storage.slots[index].changed.broadcast(self.socket.io);
+    }
 }
 
 /// After a datagram: find the streams the peer opened, free the ones that
 /// ended, ready the entries for the next datagram, note the handshake, and wake
 /// everyone who might care.
-fn settle(self: *Core) void {
-    for (self.storage.slots, 0..) |*slot, index| {
-        if (slot.handle != .none) continue;
-        const entry = &self.conn.streams[index];
-        if (!entry.isOpen()) continue;
-        const id = idOf(entry);
-        if (stream_id.isLocal(id, self.initiator())) continue;
-        slot.handle = .pending;
-        switch (stream_id.direction(id)) {
-            .bidi => self.peer_opened.bidi += 1,
-            .uni => self.peer_opened.uni += 1,
+fn settle(self: *Core, now: Conn.Duration, prev_streams: usize, wakes: ?*PendingWakes) void {
+    const streams_changed = self.conn.stream_table.count() != prev_streams;
+    if (streams_changed) {
+        for (self.conn.stream_table.iterator()) |table_slot| {
+            const entry = self.conn.stream(table_slot.id) orelse unreachable;
+            const index = self.indexOf(entry);
+            const slot = &self.storage.slots[index];
+            if (slot.handle != .none) continue;
+            if (stream_id.isLocal(table_slot.id, self.initiator())) continue;
+            slot.handle = .pending;
+            switch (stream_id.direction(table_slot.id)) {
+                .bidi => self.peer_opened.bidi += 1,
+                .uni => self.peer_opened.uni += 1,
+            }
         }
     }
-    for (0..self.storage.slots.len) |index| self.reclaim(@intCast(index));
-    self.rearm();
-    self.replenish();
+    const had_released = self.released_streams > 0;
+    if (had_released) {
+        for (0..self.storage.slots.len) |index| {
+            self.reclaim(@intCast(index));
+            if (self.released_streams == 0) break;
+        }
+    }
+    if (streams_changed or had_released or self.phase == .handshaking) {
+        self.rearm();
+        self.replenish();
+    }
     if (self.phase == .handshaking and self.established()) {
         self.phase = .established;
         self.socket.established(self);
     }
-    self.socket.changed.broadcast(self.socket.io);
-    self.socket.wake.signal(self.socket.io);
+    const wake_sender = if (self.hasImmediateSend(now))
+        self.socket.takeSenderWake()
+    else if (self.phase != .closed and self.socket.send_sleeping)
+        self.socket.takeDeadlineWake(self.nextTimeout())
+    else
+        false;
+    if (wakes) |pending| {
+        pending.socket_changed = true;
+        if (wake_sender) pending.wake_sender = true;
+    } else {
+        self.socket.changed.broadcast(self.socket.io);
+        if (wake_sender) self.socket.wake.signal(self.socket.io);
+    }
+}
+
+/// Whether this connection owes a packet that must go out now rather than
+/// waiting for a timer or the next application write.
+fn hasImmediateSend(self: *Core, now: Conn.Duration) bool {
+    if (self.phase != .established) return true;
+    if (self.conn.initial != null or self.conn.handshake != null) return true;
+    if (self.conn.role == .server and
+        (!self.conn.confirmation_sent or self.conn.confirmation == .lost)) return true;
+    if (self.owe_control > 0) return true;
+    if (self.conn.ackOwed(.app) and self.appAckDue(now)) return true;
+    if (self.conn.hasFlowControlOwed()) return true;
+    for (self.conn.stream_table.iterator()) |slot| {
+        const send = slot.send orelse continue;
+        const seg = send.peekSegment(1) orelse continue;
+        if (seg.retransmit or seg.data.len == 0 or self.conn.send_window.available() > 0) return true;
+    }
+    return false;
 }
 
 /// Whether the handshake is far enough along for the application.
@@ -729,15 +938,18 @@ fn reclaim(self: *Core, index: u16) void {
     const entry = &self.conn.streams[index];
     if (entry.canRecv()) drain(&entry.recv);
     self.conn.closeStream(idOf(entry)) catch return;
-    resetSlot(slot);
+    self.resetSlot(index);
 }
 
-fn resetSlot(slot: *Slot) void {
+fn resetSlot(self: *Core, index: u16) void {
     // A writer can still be registered on `changed` until it returns from its
     // wait. Keep the condition alive; only the slot's bookkeeping resets.
-    slot.handle = .none;
-    slot.owe_reset = false;
-    slot.owe_stop = false;
+    self.clearOweReset(index);
+    self.clearOweStop(index);
+    if (self.storage.slots[index].handle == .released) {
+        self.released_streams -= 1;
+    }
+    self.storage.slots[index].handle = .none;
 }
 
 fn drain(recv: *quic.ReceiveStream) void {
@@ -896,14 +1108,32 @@ fn replenish(self: *Core) void {
         }
     }
     // The sender owes the peer a MAX_STREAMS now.
-    if (granted) self.socket.wake.signal(self.socket.io);
+    if (granted) self.socket.wakeSender();
 }
 
 // -- Sending ---------------------------------------------------------------
 
+/// Flush owed packets directly from an application thread holding `socket.mutex`,
+/// avoiding a round-trip wakeup through `sendTask`, then update `sendTask`'s
+/// timer only if the next deadline moved earlier.
+pub fn flushDirect(self: *Core) void {
+    if (self.phase == .closed) return;
+    self.flushOwed(self.clock()) catch |err| switch (err) {
+        error.Canceled => self.socket.io.recancel(),
+        else => |e| self.fail(e),
+    };
+    if (self.phase != .closed and self.socket.send_sleeping) {
+        self.socket.wakeForDeadline(self.nextTimeout());
+    }
+}
+
 /// Send everything owed, failing the connection on anything but cancelation.
 fn flush(self: *Core) Io.Cancelable!void {
-    self.flushOwed() catch |err| switch (err) {
+    return self.flushAt(self.clock());
+}
+
+fn flushAt(self: *Core, now: Conn.Duration) Io.Cancelable!void {
+    self.flushOwed(now) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => |e| self.fail(e),
     };
@@ -911,21 +1141,26 @@ fn flush(self: *Core) Io.Cancelable!void {
 
 /// Handshake bytes, HANDSHAKE_DONE, the stream control frames, window
 /// updates, stream data, then ACKs.
-fn flushOwed(self: *Core) Failure!void {
-    const now = self.clock();
+fn flushOwed(self: *Core, now: Conn.Duration) Failure!void {
     // One cap per packet, asked again every time: what one packet sends shrinks
     // the budget the next may spend, and a loop that kept the first answer
     // would overshoot it once for every packet after.
-    while (true) {
-        const length = (try self.conn.writeHandshake(
-            self.socket.storage.scratch,
-            self.socket.storage.datagram_out,
-            self.payloadCap(),
-            now,
-        )) orelse break;
-        try self.transmit(length);
+    if (!self.conn.handshake_done or self.conn.initial != null or self.conn.handshake != null) {
+        while (true) {
+            const length = (try self.conn.writeHandshake(
+                self.socket.storage.scratch,
+                self.socket.storage.datagram_out,
+                self.payloadCap(),
+                now,
+            )) orelse break;
+            try self.transmit(length);
+        }
     }
-    try self.sendConfirmation(now);
+    if (self.conn.role == .server and
+        (!self.conn.confirmation_sent or self.conn.confirmation == .lost))
+    {
+        try self.sendConfirmation(now);
+    }
     if (self.conn.app != null) {
         try self.sendControl(now);
         try self.sendFlowControl(now);
@@ -933,6 +1168,7 @@ fn flushOwed(self: *Core) Failure!void {
     }
     var owed: [3]Conn.SpaceId = undefined;
     for (self.conn.acksOwed(&owed)) |id| {
+        if (id == .app and !self.appAckDue(now)) continue;
         const length = (try self.conn.writeAck(
             id,
             self.socket.storage.datagram_out,
@@ -941,6 +1177,25 @@ fn flushOwed(self: *Core) Failure!void {
         )) orelse continue;
         try self.transmit(length);
     }
+    if (!self.conn.ackOwed(.app)) {
+        self.app_ack_eliciting = 0;
+        self.app_ack_immediate = false;
+        self.app_ack_deadline = null;
+    }
+}
+
+/// §13.2.1 & §13.2.2: send a standalone 1-RTT ACK immediately before handshake
+/// confirmation, after two ack-eliciting packets, when a gap or reordering was
+/// observed, or once `max_ack_delay` expires. Otherwise let the next outgoing
+/// 1-RTT packet piggyback it.
+fn appAckDue(self: *const Core, now: Conn.Duration) bool {
+    if (!self.conn.handshakeConfirmed()) return true;
+    if (self.app_ack_eliciting >= 2) return true;
+    if (self.app_ack_immediate) return true;
+    if (self.app_ack_deadline) |deadline| {
+        if (now >= deadline) return true;
+    }
+    return self.max_ack_delay == 0;
 }
 
 /// A server's HANDSHAKE_DONE. The machine says it is owed again when the
@@ -957,7 +1212,8 @@ fn sendConfirmation(self: *Core, now: Conn.Duration) Failure!void {
 
 /// The RESET_STREAM and STOP_SENDING frames owed, one per packet.
 fn sendControl(self: *Core, now: Conn.Duration) Failure!void {
-    for (self.storage.slots, self.conn.streams) |*slot, *entry| {
+    if (self.owe_control == 0) return;
+    for (self.storage.slots, self.conn.streams, 0..) |*slot, *entry, index| {
         if (!entry.isOpen()) continue;
         // The flag is cleared only once the frame has left: §8.1 can stop a
         // packet the budget cannot afford, and a frame that never left must stay
@@ -965,12 +1221,12 @@ fn sendControl(self: *Core, now: Conn.Duration) Failure!void {
         if (slot.owe_reset) {
             if (!self.appHasRoom()) return;
             if (!try self.sendOwed(.{ .reset_stream = idOf(entry) }, now)) return;
-            slot.owe_reset = false;
+            self.clearOweReset(@intCast(index));
         }
         if (slot.owe_stop) {
             if (!self.appHasRoom()) return;
             if (!try self.sendOwed(.{ .stop_sending = idOf(entry) }, now)) return;
-            slot.owe_stop = false;
+            self.clearOweStop(@intCast(index));
         }
     }
 }
@@ -1008,10 +1264,10 @@ fn sendStreams(self: *Core, now: Conn.Duration) Failure!void {
     const out = self.socket.storage.datagram_out;
     while (self.sentHasRoom(.app)) {
         var count: usize = 0;
-        for (self.conn.streams) |*entry| {
-            if (!entry.canSend()) continue;
-            if (entry.send.peekSegment(@intCast(out.len)) == null) continue;
-            self.socket.storage.offers[count] = .{ .stream_id = idOf(entry), .length = @intCast(out.len) };
+        for (self.conn.stream_table.iterator()) |slot| {
+            const send = slot.send orelse continue;
+            if (send.peekSegment(@intCast(out.len)) == null) continue;
+            self.socket.storage.offers[count] = .{ .stream_id = slot.id, .length = @intCast(out.len) };
             count += 1;
         }
         if (count == 0) return;
@@ -1024,6 +1280,7 @@ fn sendStreams(self: *Core, now: Conn.Duration) Failure!void {
             .now = now,
         })) orelse return;
         try self.transmit(packet.length);
+        if (packet.consumed.taken == count and packet.consumed.partial == 0) return;
     }
 }
 
@@ -1053,8 +1310,7 @@ fn transmit(self: *Core, length: u32) Io.Cancelable!void {
 // -- Timers and loss -------------------------------------------------------
 
 /// §10.1's idle timer, then the loss and probe timers of RFC 9002 §6.
-fn onTimers(self: *Core) Io.Cancelable!void {
-    const now = self.clock();
+fn onTimers(self: *Core, now: Conn.Duration) Io.Cancelable!void {
     if (self.idleDeadline()) |deadline| {
         if (now >= deadline) return self.fail(error.IdleTimeout);
     }
@@ -1160,6 +1416,7 @@ fn resend(self: *Core, number: u64, now: Conn.Duration) Failure!void {
     // The record is this frame's only memory of the packet that carried it, so
     // it is cleared only once the frame is sent again or handed back below.
     self.storage.records[index] = Record.empty;
+    self.active_records -= 1;
     if (!needed) return;
     // §8.1: a packet the budget cannot afford is not sent, and the frame goes
     // back to the slot that owed it rather than to a record no flush reads.
@@ -1169,6 +1426,7 @@ fn resend(self: *Core, number: u64, now: Conn.Duration) Failure!void {
     const fresh = self.conn.app.?.next_packet_number;
     const length = try self.conn.writeFrames(.app, writer.written(), self.socket.storage.datagram_out, .data(now));
     self.storage.records[index] = .{ .packet_number = fresh, .entry = entry };
+    self.active_records += 1;
     try self.transmit(length);
 }
 
@@ -1181,10 +1439,10 @@ fn reowe(self: *Core, owed: Entry) void {
         .stop_sending => |value| value,
     };
     const stream = self.conn.stream(id) orelse return;
-    const slot = &self.storage.slots[self.indexOf(stream)];
+    const index = self.indexOf(stream);
     switch (owed) {
-        .reset_stream => slot.owe_reset = true,
-        .stop_sending => slot.owe_stop = true,
+        .reset_stream => self.setOweReset(index),
+        .stop_sending => self.setOweStop(index),
     }
 }
 
@@ -1270,7 +1528,7 @@ fn end(self: *Core, err: Failure) void {
     self.failure = err;
     self.phase = .closed;
     self.socket.changed.broadcast(self.socket.io);
-    self.socket.wake.signal(self.socket.io);
+    self.socket.wakeSender();
     for (self.storage.slots) |*slot| slot.changed.broadcast(self.socket.io);
     self.socket.closed(self);
 }
@@ -1316,6 +1574,11 @@ fn nextTimeout(self: *Core) Io.Timeout {
     // every pass and it wakes in a tight loop with nothing to send.
     if (due.kind != .none and self.recoveryAffordable(due)) {
         at = if (at) |idle| @min(idle, due.at) else due.at;
+    }
+    if (self.conn.ackOwed(.app)) {
+        if (self.app_ack_deadline) |ack_at| {
+            at = if (at) |existing| @min(existing, ack_at) else ack_at;
+        }
     }
     const deadline = at orelse return .none;
     return .{ .deadline = .{
@@ -1387,10 +1650,7 @@ fn recoveryFits(budget: ?u64, datagram: usize, space: Conn.SpaceId) bool {
 /// slot and a free record of this shell's.
 fn appHasRoom(self: *Core) bool {
     if (!self.sentHasRoom(.app)) return false;
-    for (self.storage.records) |record| {
-        if (record.entry == null) return true;
-    }
-    return false;
+    return self.active_records < self.storage.records.len;
 }
 
 /// Room for one more tracked packet in `id`'s space: keys and a sent-table
@@ -1407,6 +1667,7 @@ fn claimRecord(self: *Core, number: u64, entry: Entry) void {
     for (self.storage.records) |*slot| {
         if (slot.entry != null) continue;
         slot.* = .{ .packet_number = number, .entry = entry };
+        self.active_records += 1;
         return;
     }
     unreachable;
@@ -1442,7 +1703,6 @@ fn idOf(entry: *const Conn.Stream) u64 {
 // -- Tests -------------------------------------------------------------------
 
 const testing = std.testing;
-const TransportParameters = quic.TransportParameters;
 
 /// A client core with 1-RTT keys from a stub driver, no tasks, and a socket
 /// whose peer is `observer`, beside a server machine with the same keys that
@@ -1622,6 +1882,7 @@ const LossFixture = struct {
             .storage = self.storage(),
             .loss = self.loss(0, &self.client_loss),
             .idle_timeout_ms = 0,
+            .max_ack_delay_ms = TransportParameters.default_max_ack_delay,
             .pool = no_pool,
             .peer_streams = Conn.StreamLimits.empty,
         });
@@ -2289,4 +2550,45 @@ test "RFC 9000 §13.3, a replay larger than a datagram leaves in packets that fi
     // The whole flight, in more than one packet.
     try testing.expectEqual(@as(usize, flight.len), received);
     try testing.expect(packets > 1);
+}
+
+test "RFC 9000 §13.2.2, a confirmed 1-RTT connection defers a standalone ACK until a second packet or max_ack_delay" {
+    const f = &loss_fixture;
+    f.* = .{};
+    try f.init();
+    defer f.deinit();
+
+    // Mark the handshake confirmed so delayed ACK applies to 1-RTT.
+    f.core.conn.handshake_done = true;
+
+    // One in-order ack-eliciting 1-RTT packet from the peer: owed, but deferred.
+    var p0: [64]u8 = undefined;
+    const len0 = try f.server.writeFrames(.app, &.{0x01}, &p0, .data(0));
+    f.core.onDatagram(p0[0..len0]);
+    try testing.expect(f.core.conn.ackOwed(.app));
+    try testing.expect(!f.core.appAckDue(f.core.clock()));
+    _ = try f.core.turn();
+    try testing.expect(f.core.conn.ackOwed(.app));
+
+    // A second ack-eliciting packet makes the ACK immediately due.
+    var p1: [64]u8 = undefined;
+    const len1 = try f.server.writeFrames(.app, &.{0x01}, &p1, .data(0));
+    f.core.onDatagram(p1[0..len1]);
+    try testing.expect(f.core.appAckDue(f.core.clock()));
+    _ = try f.core.turn();
+    try testing.expect(!f.core.conn.ackOwed(.app));
+
+    // A single packet followed by max_ack_delay elapsing also sends the ACK.
+    var p2: [64]u8 = undefined;
+    const len2 = try f.server.writeFrames(.app, &.{0x01}, &p2, .data(0));
+    f.core.onDatagram(p2[0..len2]);
+    try testing.expect(f.core.conn.ackOwed(.app));
+    try testing.expect(!f.core.appAckDue(f.core.clock()));
+    f.core.socket.origin = Io.Timestamp.subDuration(
+        f.core.socket.origin,
+        .fromMilliseconds(TransportParameters.default_max_ack_delay + 1),
+    );
+    try testing.expect(f.core.appAckDue(f.core.clock()));
+    _ = try f.core.turn();
+    try testing.expect(!f.core.conn.ackOwed(.app));
 }

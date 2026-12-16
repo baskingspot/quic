@@ -101,6 +101,10 @@ mutex: Io.Mutex,
 changed: Io.Condition,
 /// The sender has something to send.
 wake: Io.Condition,
+/// The deadline `sendTask` is currently parked on, protected by `mutex`.
+next_wake: Io.Timeout,
+/// Whether `sendTask` is parked inside `wake.waitTimeout`, protected by `mutex`.
+send_sleeping: bool,
 group: Io.Group,
 /// The zero of every `Conn.Duration` on this socket.
 origin: Io.Timestamp,
@@ -155,6 +159,8 @@ pub fn init(self: *Socket, options: Options) void {
         .mutex = .init,
         .changed = .init,
         .wake = .init,
+        .next_wake = .none,
+        .send_sleeping = false,
         .group = .init,
         .origin = Io.Timestamp.now(options.io, .awake),
         .storage = options.storage,
@@ -222,16 +228,20 @@ fn receiveTask(self: *Socket) Io.Cancelable!void {
                 return self.failAll(e);
             },
         };
-        try self.mutex.lock(self.io);
-        defer self.mutex.unlock(self.io);
-        switch (self.route(&message.from, message.data)) {
-            .deliver => |connection| connection.onDatagram(message.data),
-            .accept => if (self.handler) |handler| handler.accept(handler.context, &message.from, message.data),
-            .drop => {},
-            .stop => return,
+        var wakes: Core.PendingWakes = Core.PendingWakes.empty;
+        {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            switch (self.route(&message.from, message.data)) {
+                .deliver => |connection| connection.onDatagramDeferred(message.data, &wakes),
+                .accept => if (self.handler) |handler| handler.accept(handler.context, &message.from, message.data),
+                .drop => {},
+                .stop => return,
+            }
+            self.received += 1;
+            wakes.socket_changed = true;
         }
-        self.received += 1;
-        self.changed.broadcast(self.io);
+        wakes.flush(self);
     }
 }
 
@@ -357,6 +367,33 @@ fn destinationId(self: *Socket, data: []const u8) ?[]const u8 {
     return data[1..][0..width];
 }
 
+/// Claim a pending wake of the send task without signaling yet, so the caller
+/// can issue `wake.signal` after releasing `mutex`. `mutex` must be held.
+pub fn takeSenderWake(self: *Socket) bool {
+    if (!self.send_sleeping) return false;
+    self.send_sleeping = false;
+    return true;
+}
+
+/// Claim a pending wake of the send task only when `candidate` is strictly
+/// earlier than its parked deadline. `mutex` must be held.
+pub fn takeDeadlineWake(self: *Socket, candidate: Io.Timeout) bool {
+    if (!self.send_sleeping or !isEarlier(candidate, self.next_wake)) return false;
+    self.send_sleeping = false;
+    return true;
+}
+
+/// Wake the send task when it is parked. `mutex` must be held.
+pub fn wakeSender(self: *Socket) void {
+    if (self.takeSenderWake()) self.wake.signal(self.io);
+}
+
+/// Wake the send task only when `candidate` is strictly earlier than the
+/// deadline it is currently parked on. `mutex` must be held.
+pub fn wakeForDeadline(self: *Socket, candidate: Io.Timeout) void {
+    if (self.takeDeadlineWake(candidate)) self.wake.signal(self.io);
+}
+
 /// Fire every live connection's timers, send everything owed, and take the
 /// earliest next deadline. With no live connections, park for the first accept.
 fn sendTask(self: *Socket) Io.Cancelable!void {
@@ -364,11 +401,33 @@ fn sendTask(self: *Socket) Io.Cancelable!void {
     defer self.mutex.unlock(self.io);
     while (true) {
         const due = try self.turn();
+        self.next_wake = due;
+        self.send_sleeping = true;
         self.wake.waitTimeout(self.io, &self.mutex, due) catch |err| switch (err) {
             error.Timeout => {},
-            error.Canceled => return error.Canceled,
+            error.Canceled => {
+                self.send_sleeping = false;
+                self.next_wake = .none;
+                return error.Canceled;
+            },
         };
+        self.send_sleeping = false;
+        self.next_wake = .none;
     }
+}
+
+fn isEarlier(candidate: Io.Timeout, current: Io.Timeout) bool {
+    const next = switch (candidate) {
+        .none => return false,
+        .deadline => |deadline| deadline,
+        .duration => unreachable,
+    };
+    const existing = switch (current) {
+        .none => return true,
+        .deadline => |deadline| deadline,
+        .duration => unreachable,
+    };
+    return next.raw.nanoseconds < existing.raw.nanoseconds;
 }
 
 fn turn(self: *Socket) Io.Cancelable!Io.Timeout {

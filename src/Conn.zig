@@ -73,6 +73,14 @@ const Range = struct { smallest: u64, largest: u64 };
 /// first message (§8.2).
 pub const Parameters = enum { pending, handed };
 
+const SpacesInstalled = packed struct(u8) {
+    handshake: bool,
+    app: bool,
+    _pad: u6,
+
+    const none: SpacesInstalled = .{ .handshake = false, .app = false, ._pad = 0 };
+};
+
 /// How many separate received ranges a space tracks. Eight covers the
 /// reordering a handshake sees in practice; beyond it, the oldest range is
 /// forgotten, which §13.2.4 allows.
@@ -1030,6 +1038,12 @@ send_streams: PeerStreamLimits,
 /// The peer's `max_ack_delay`, which bounds a reported delay once the handshake
 /// is confirmed (§5.3 of RFC 9002).
 max_ack_delay: Duration,
+/// This endpoint's `ack_delay_exponent` (§18.2), used to encode the ACK Delay
+/// field in outgoing 1-RTT ACK frames (§19.3).
+own_ack_delay_exponent: u8,
+/// Arrival time of the largest 1-RTT packet number received so far, for the
+/// ACK Delay field of outgoing 1-RTT ACKs (§13.2.5).
+app_largest_received_at: Duration,
 /// §8.1: the bytes every datagram this endpoint has received added up to, and
 /// the bytes it has sent. The pair is what the three-times budget is measured
 /// from, so each is counted where the bytes cross the boundary: once per
@@ -1047,6 +1061,10 @@ initial: ?Space,
 handshake: ?Space = null,
 /// 1-RTT keys, same.
 app: ?Space = null,
+/// Whether the driver's Handshake and 1-RTT secrets have been installed once.
+/// Discarding a space sets the field back to null; these flags keep
+/// `installSecrets` from re-deriving keys that were already discarded.
+spaces_installed: SpacesInstalled,
 /// The handshake driver, when there is one. The machine calls it; it never
 /// implements TLS.
 tls: ?seam.Driver,
@@ -1089,8 +1107,6 @@ opened_local: StreamLimits,
 /// §4.6: how many streams the peer has permitted this endpoint to open, per
 /// direction, counting closed ones. MAX_STREAMS raises it and nothing lowers it.
 peer_max_streams: StreamLimits,
-/// Whether the driver has them yet. One call, before the first flight.
-transport_parameters_set: bool,
 
 /// Whether the connection is still at the address it was first used from.
 ///
@@ -1166,6 +1182,9 @@ pub fn init(config: Config) Conn {
         .retry_source_connection_id = "",
         .send_streams = PeerStreamLimits.empty,
         .max_ack_delay = 0,
+        .own_ack_delay_exponent = config.ack_delay_exponent,
+        .app_largest_received_at = 0,
+        .spaces_installed = SpacesInstalled.none,
         .bytes_received = 0,
         .bytes_sent = 0,
         .tls = config.tls,
@@ -1195,7 +1214,6 @@ pub fn init(config: Config) Conn {
         .parameters = .pending,
         .opened_local = StreamLimits.empty,
         .peer_max_streams = StreamLimits.empty,
-        .transport_parameters_set = false,
         .initial = .{
             .send_keys = if (config.role == .client) client else server,
             .receive_keys = if (config.role == .client) server else client,
@@ -1329,7 +1347,7 @@ pub fn feed(
 
     const raw = try self.open(try self.locate(datagram), plaintext);
     const opened = try self.finish(raw, frames, stream_events, events, now);
-    try self.commitPacket(raw.id, raw.packet_number, opened.ack_eliciting);
+    try self.commitPacket(raw.id, raw.packet_number, opened.ack_eliciting, now);
     return opened;
 }
 
@@ -1346,16 +1364,17 @@ pub fn feed(
 /// handshake on the client's Finished, and §4.9.2 discards the Handshake space
 /// there, so the space the walk was recording into has to be finished with
 /// first.
-fn commitPacket(self: *Conn, id: SpaceId, number: u64, ack_eliciting: bool) Error!void {
+fn commitPacket(self: *Conn, id: SpaceId, number: u64, ack_eliciting: bool, now: Duration) Error!void {
     // §8.1: "Once an endpoint has successfully processed a Handshake packet from
     // the peer, it can consider the peer address to have been validated." A
     // Handshake packet only opens if the peer received this endpoint's flight,
     // so the proof is in the space rather than in anything the caller can see.
     if (id == .handshake) self.peer_address_validated = true;
-    // §13.2.1: an acknowledgment is never owed for a packet that carried only
-    // ACK, PADDING, or CONNECTION_CLOSE. Recording it would owe one anyway,
-    // and two endpoints acknowledging each other's acknowledgments never stop.
-    if (ack_eliciting) self.commit(id, number);
+    // §13.2.1: record every valid packet number so non-ack-eliciting packets
+    // (such as standalone ACKs) do not create gaps in ACK ranges, while never
+    // owing a new acknowledgment for a packet that carried only ACK, PADDING,
+    // or CONNECTION_CLOSE.
+    self.commit(id, number, ack_eliciting, now);
     // The packet may have closed the connection, which is the one case where
     // there is nothing left to install and no error to report: the caller gets
     // the Opened it asked for.
@@ -1675,7 +1694,9 @@ fn onPacketAcked(self: *Conn, number: u64) Error!void {
     self.max_data_latest.onAcked(number);
     self.max_streams_latest.bidi.onAcked(number);
     self.max_streams_latest.uni.onAcked(number);
-    for (self.streams) |*entry| entry.max_stream_data.onAcked(number);
+    for (self.stream_table.iterator()) |*slot| {
+        streamOf(slot).max_stream_data.onAcked(number);
+    }
 
     const record = self.sentRecord(number) orelse return;
     defer record.len = 0;
@@ -1714,7 +1735,9 @@ fn onPacketLost(self: *Conn, number: u64) void {
     self.max_data_latest.onLost(number);
     self.max_streams_latest.bidi.onLost(number);
     self.max_streams_latest.uni.onLost(number);
-    for (self.streams) |*entry| entry.max_stream_data.onLost(number);
+    for (self.stream_table.iterator()) |*slot| {
+        streamOf(slot).max_stream_data.onLost(number);
+    }
 
     const record = self.sentRecord(number) orelse return;
     defer record.len = 0;
@@ -1795,7 +1818,7 @@ pub fn recoveryOptions(self: *const Conn) Recovery.Options {
 /// is not one: if parsing fails the connection is closing and the ACK is
 /// worthless, but recording it first would also make a caller that retried the
 /// parse believe the number had already been seen.
-fn commit(self: *Conn, id: SpaceId, number: u64) void {
+fn commit(self: *Conn, id: SpaceId, number: u64, ack_eliciting: bool, now: Duration) void {
     const space = self.spaceMaybe(id) orelse {
         // The packet opened in this space and nothing between then and here
         // discards it: a client's Initial keys go on a Handshake send, a
@@ -1803,11 +1826,20 @@ fn commit(self: *Conn, id: SpaceId, number: u64) void {
         assert(false);
         return;
     };
-    space.largest_received = if (space.largest_received) |largest|
-        @max(largest, number)
-    else
-        number;
+    const was_owed = space.ackOwed();
+    const is_new_largest = space.largest_received == null or number > space.largest_received.?;
+    if (is_new_largest) {
+        space.largest_received = number;
+        if (id == .app) self.app_largest_received_at = now;
+    }
     space.record(number);
+    if (!ack_eliciting) {
+        if (!was_owed) space.acked_through = space.largest_received;
+    } else if (!is_new_largest and !was_owed) {
+        // An out-of-order ack-eliciting packet below `largest_received` still
+        // owes an ACK (§13.2.1).
+        space.acked_through = null;
+    }
 }
 
 /// Give CRYPTO bytes to the driver in order, whatever order they arrived in.
@@ -1908,7 +1940,7 @@ pub const Datagram = struct {
             // packet to skip: the peer's own bytes arrived intact and say
             // something invalid (§12.4).
             const opened = try conn.finish(raw, frames, stream_events, events, now);
-            try conn.commitPacket(raw.id, raw.packet_number, opened.ack_eliciting);
+            try conn.commitPacket(raw.id, raw.packet_number, opened.ack_eliciting, now);
             return opened;
         }
         return null;
@@ -1933,6 +1965,8 @@ pub const Datagram = struct {
 pub fn installSpaces(self: *Conn) Error!void {
     self.pin();
     if (self.state != .open) return error.Closed;
+    if (self.handshake_done and self.handshake == null and self.spaces_installed.app and
+        self.peer != null and self.parameters == .handed) return;
     const tls = self.tls orelse return;
 
     switch (self.parameters) {
@@ -1952,7 +1986,10 @@ pub fn installSpaces(self: *Conn) Error!void {
     // endpoint learned it. `installSpaces` runs on the handshake's own call, so
     // a server's completion is noticed here; a client's HANDSHAKE_DONE is
     // noticed where the frame lands.
-    if (self.handshakeConfirmed()) self.discardIfPresent(.handshake);
+    if (self.handshakeConfirmed()) {
+        self.handshake_done = true;
+        self.discardIfPresent(.handshake);
+    }
 }
 
 /// Adopt the peer's transport parameters the moment the driver has them.
@@ -2334,9 +2371,10 @@ pub fn replayCrypto(self: *const Conn, id: SpaceId) []const u8 {
 }
 
 /// Install every space the driver can give secrets for, once each. A driver may
-/// report a level on every call; the machine asks only while a space is missing.
+/// report a level on every call; the machine asks only while a space has never
+/// been installed.
 fn installSecrets(self: *Conn, tls: seam.Driver) Error!void {
-    if (self.handshake != null and self.app != null) return;
+    if (self.spaces_installed.handshake and self.spaces_installed.app) return;
 
     // The suite is asked for only where a secret exists to protect with it, and
     // never defaulted: a machine that picked a suite would protect packets the
@@ -2345,12 +2383,12 @@ fn installSecrets(self: *Conn, tls: seam.Driver) Error!void {
     // (RFC 8446 §4.1.3) — so acting on it would refuse a connection over a
     // suite nobody chose. Each level asks for itself, because the application
     // secrets arrive after the handshake and the answer is final by then.
-    if (self.handshake == null) {
+    if (!self.spaces_installed.handshake and self.handshake == null) {
         if (try tls.secrets(.handshake)) |secrets| {
             try self.installSpace(.handshake, secrets, try tls.suite().protectionSuite());
         }
     }
-    if (self.app == null) {
+    if (!self.spaces_installed.app and self.app == null) {
         if (try tls.secrets(.app)) |secrets| {
             // RFC 9001 §8.2: never 1-RTT on guessed limits. The peer's
             // parameters are adopted first, and a driver that reports the
@@ -2386,8 +2424,14 @@ fn installSpace(
         // Initial keys are derived from the connection ID in `init`, and a
         // driver never has them (§5.2).
         .initial => unreachable,
-        .handshake => self.handshake = space,
-        .app => self.app = space,
+        .handshake => {
+            self.handshake = space;
+            self.spaces_installed.handshake = true;
+        },
+        .app => {
+            self.app = space;
+            self.spaces_installed.app = true;
+        },
     }
 }
 
@@ -3203,7 +3247,12 @@ pub fn writeStreams(self: *Conn, packing: Packing) Error!?Packet {
     // Nothing went in: no packet, no packet number, and no stream moved.
     if (packer.count == 0) return null;
 
+    // §13.2: piggyback an owed 1-RTT ACK when it fits beside the STREAM frames,
+    // avoiding a standalone ACK packet on request/response traffic.
+    const piggybacked_ack = self.appendAppAck(space, &packer.writer, room, packing.now);
+
     const length = try self.writeFrames(.app, packer.writer.written(), packing.out, .data(packing.now));
+    if (piggybacked_ack) space.acked_through = space.largest_received;
     const frames = packing.written[0..packer.count];
     record.* = .{ .packet_number = number, .len = @intCast(frames.len), .frames = undefined };
     @memcpy(record.frames[0..frames.len], frames);
@@ -3345,6 +3394,20 @@ pub fn onMaxData(self: *Conn, limit: u64) void {
     self.send_window.onMaxData(limit);
 }
 
+/// Whether any flow-control frame (MAX_DATA, MAX_STREAM_DATA, or MAX_STREAMS)
+/// is currently owed.
+pub fn hasFlowControlOwed(self: *Conn) bool {
+    if (self.state != .open) return false;
+    if (self.maxDataOwed() != null) return true;
+    for (self.stream_table.iterator()) |*slot| {
+        if (slot.recv == null) continue;
+        if (maxStreamDataOwed(streamOf(slot)) != null) return true;
+    }
+    if (self.maxStreamsOwed(.bidi) != null) return true;
+    if (self.maxStreamsOwed(.uni) != null) return true;
+    return false;
+}
+
 /// §4.2: the MAX_DATA, every MAX_STREAM_DATA, and the MAX_STREAMS that are due,
 /// in that order, written into `out` and returned as a prefix of it.
 ///
@@ -3451,8 +3514,11 @@ pub fn writeFlowControl(
     // rise only after the seal, so the whole set stays owed and the next call
     // offers it again.
     if (writer.written().len > max_payload) return null;
+    const room: u32 = @intCast(@min(@as(u64, max_payload), @as(u64, frames.len)));
+    const piggybacked_ack = self.appendAppAck(space, &writer, room, now);
     const number = space.next_packet_number;
     const length = try self.writeFrames(.app, writer.written(), out, .data(now));
+    if (piggybacked_ack) space.acked_through = space.largest_received;
     self.onFlowControlSent(number, owed);
     return length;
 }
@@ -3879,7 +3945,7 @@ pub fn writeAck(self: *Conn, id: SpaceId, out: []u8, max_payload: u32, now: Dura
     const space = try self.spaceFor(id);
 
     var payload: [ack_payload_len]u8 = undefined;
-    const bytes = try ackPayload(space, &payload);
+    const bytes = try ackPayloadWithDelay(space, self.encodedAckDelay(id, now), &payload);
 
     // An ACK is never retransmitted, so a cap that cannot hold it sends
     // nothing: the ranges are recomputed by the next call, and `acked_through`
@@ -3933,12 +3999,36 @@ pub fn writeConfirmation(self: *Conn, out: []u8, max_payload: u32, now: Duration
     return total;
 }
 
+/// Encode the elapsed delay since `app_largest_received_at` in units of
+/// `2^own_ack_delay_exponent` microseconds (§19.3). Initial and Handshake ACKs
+/// carry zero (§13.2.5).
+fn encodedAckDelay(self: *const Conn, id: SpaceId, now: Duration) u64 {
+    if (id != .app) return 0;
+    const elapsed_us = (now -| self.app_largest_received_at) / std.time.ns_per_us;
+    const scaled = elapsed_us >> @intCast(self.own_ack_delay_exponent);
+    return @min(scaled, varint.max);
+}
+
+/// Append an owed 1-RTT ACK frame to `writer` when it fits within `room`.
+fn appendAppAck(self: *const Conn, space: *const Space, writer: *Writer, room: u32, now: Duration) bool {
+    if (!space.ackOwed()) return false;
+    var payload: [ack_payload_len]u8 = undefined;
+    const bytes = ackPayloadWithDelay(space, self.encodedAckDelay(.app, now), &payload) catch unreachable;
+    if (writer.pos + bytes.len > room) return false;
+    writer.put(bytes) catch unreachable;
+    return true;
+}
+
 /// The payload of one ACK frame describing everything `space` has received.
 ///
 /// Split from `writeAck` so that the widest frame a full range table can produce
 /// can be read back by a test without a peer: the scratch is sized from
 /// `range_capacity`, and this is where the two are held in step.
 fn ackPayload(space: *const Space, payload: []u8) Error![]const u8 {
+    return ackPayloadWithDelay(space, 0, payload);
+}
+
+fn ackPayloadWithDelay(space: *const Space, delay: u64, payload: []u8) Error![]const u8 {
     if (space.range_count == 0) return error.NothingToAcknowledge;
 
     var scratch: [ack_range_scratch_len]u8 = undefined;
@@ -3958,7 +4048,7 @@ fn ackPayload(space: *const Space, payload: []u8) Error![]const u8 {
 
     const ack: frame.Ack = .{
         .largest = first.largest,
-        .delay = 0,
+        .delay = delay,
         .first_range = first.largest - first.smallest,
         .range_count = space.range_count - 1,
         .bytes = scratch_writer.written(),
@@ -4259,7 +4349,7 @@ test "RFC 9000 §8.1, the sending budget is a server's until the peer proves it 
     // the peer, it can consider the peer address to have been validated." The
     // machine sees that for itself, so a budget ends and does not have to be
     // lifted by the caller.
-    try server.commitPacket(.handshake, 1, false);
+    try server.commitPacket(.handshake, 1, false, 0);
     try testing.expect(server.amplificationBudget() == null);
 
     // §21.1.1.1: a client establishing a connection is never limited this way,
@@ -11448,4 +11538,162 @@ test "RFC 9000 §13.1, an ACK for a packet never sent is PROTOCOL_VIOLATION" {
         error.ProtocolViolation,
         f.feedBytes(&f.client, &f.server, .app, writer.written()),
     );
+}
+
+test "RFC 9001 §4.9.2, installSpaces does not re-install discarded Handshake keys" {
+    const dcid = [_]u8{ 0x81, 0x82 };
+    const hs_client: [protection.secret_length]u8 = @splat(0x11);
+    const hs_server: [protection.secret_length]u8 = @splat(0x22);
+    const app_client: [protection.secret_length]u8 = @splat(0x33);
+    const app_server: [protection.secret_length]u8 = @splat(0x44);
+
+    // Wrap `seam.Stub` with a call counter on `.secrets` so a regression that
+    // re-queries and re-derives Handshake keys after discard fails loudly.
+    const Spy = struct {
+        const Self = @This();
+        inner: seam.Stub,
+        handshake_secret_calls: usize = 0,
+
+        fn driver(self: *Self) seam.Driver {
+            return .{
+                .ctx = self,
+                .vtable = &.{
+                    .setTransportParameters = setTp,
+                    .peerTransportParameters = peerTp,
+                    .feed = feedFn,
+                    .next = nextFn,
+                    .secrets = secretsFn,
+                    .suite = suiteFn,
+                    .confirmed = confirmedFn,
+                    .alpn = alpnFn,
+                    .errorCode = errCodeFn,
+                },
+            };
+        }
+
+        fn setTp(ctx: *anyopaque, bytes: []const u8) seam.Error!void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            return self.inner.driver().setTransportParameters(bytes);
+        }
+        fn peerTp(ctx: *anyopaque) seam.Error!?[]const u8 {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            return self.inner.driver().peerTransportParameters();
+        }
+        fn feedFn(ctx: *anyopaque, level: seam.Level, bytes: []const u8) seam.Error!void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            return self.inner.driver().feed(level, bytes);
+        }
+        fn nextFn(ctx: *anyopaque) seam.Error!?seam.Message {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            return self.inner.driver().next();
+        }
+        fn secretsFn(ctx: *anyopaque, level: seam.Level) seam.Error!?seam.Secrets {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (level == .handshake) self.handshake_secret_calls += 1;
+            return self.inner.driver().secrets(level);
+        }
+        fn suiteFn(ctx: *anyopaque) seam.Suite {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            return self.inner.driver().suite();
+        }
+        fn confirmedFn(ctx: *anyopaque) bool {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            return self.inner.driver().confirmed();
+        }
+        fn alpnFn(ctx: *anyopaque) ?[]const u8 {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            return self.inner.driver().alpn();
+        }
+        fn errCodeFn(ctx: *anyopaque) u64 {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            return self.inner.driver().errorCode();
+        }
+    };
+
+    var spy: Spy = .{ .inner = .{
+        .handshake_secrets = .{ .client = &hs_client, .server = &hs_server },
+        .app_secrets = .{ .client = &app_client, .server = &app_server },
+        .confirmed = true,
+        .peer_parameters = identityParameters(.client, &dcid, &.{0x8a}),
+    } };
+    var loss: LossTables = .{};
+    var server: Conn = .init(.{
+        .role = .server,
+        .loss = loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &.{0x8a},
+        .source_connection_id = &dcid,
+        .tls = spy.driver(),
+        .transport_parameters = identityParameters(.server, &dcid, &dcid),
+    });
+
+    try server.installSpaces();
+    try testing.expect(server.handshake == null);
+    try testing.expect(server.app != null);
+    try testing.expect(server.handshakeConfirmed());
+    try testing.expectEqual(@as(usize, 1), spy.handshake_secret_calls);
+
+    // Subsequent calls after confirmation must not re-query or re-derive keys.
+    try server.installSpaces();
+    try server.installSpaces();
+    try testing.expect(server.handshake == null);
+    try testing.expectEqual(@as(usize, 1), spy.handshake_secret_calls);
+}
+
+test "RFC 9000 §13.2.1, non-ack-eliciting packets record ranges without gaps or owing an ACK" {
+    var f: ResendFixture = .{};
+    f.init(16);
+    var plaintext: [1400]u8 = undefined;
+    var frames: [8]frame.Frame = undefined;
+    var stream_events: [4]StreamEvent = undefined;
+
+    // Packet 0: ack-eliciting.
+    const p0 = try f.client.writeFrames(.app, &pings(1), &f.datagram, .data(0));
+    _ = try f.server.feed(f.datagram[0..p0], &plaintext, &frames, &stream_events, &f.report, 0);
+    try testing.expect(f.server.ackOwed(.app));
+    const ack0 = (try f.server.writeAck(.app, &f.datagram, @intCast(f.datagram.len), 0)).?;
+    _ = try f.client.feed(f.datagram[0..ack0], &plaintext, &frames, &stream_events, &f.report, 0);
+    try testing.expect(!f.client.ackOwed(.app));
+
+    // Packet 1: non-ack-eliciting (PADDING only). It must be recorded in the
+    // received range so packet 2 does not create a gap, yet owe no ACK.
+    const quiet: Write = .{ .now = 0, .ack_eliciting = false, .in_flight = false };
+    const p1 = try f.client.writeFrames(.app, &[_]u8{0x00}, &f.datagram, quiet);
+    const o1 = try f.server.feed(f.datagram[0..p1], &plaintext, &frames, &stream_events, &f.report, 0);
+    try testing.expect(!o1.ack_eliciting);
+    try testing.expect(!f.server.ackOwed(.app));
+
+    // Packet 2: ack-eliciting. Ranges stay contiguous (range_count == 1).
+    const p2 = try f.client.writeFrames(.app, &pings(1), &f.datagram, .data(0));
+    _ = try f.server.feed(f.datagram[0..p2], &plaintext, &frames, &stream_events, &f.report, 0);
+    try testing.expect(f.server.ackOwed(.app));
+    try testing.expectEqual(@as(u4, 1), f.server.app.?.range_count);
+    try testing.expectEqual(@as(u64, 0), f.server.app.?.ranges[0].smallest);
+    try testing.expectEqual(@as(u64, 2), f.server.app.?.ranges[0].largest);
+}
+
+test "RFC 9000 §13.2, writeStreams piggybacks an owed 1-RTT ACK" {
+    var f: ResendFixture = .{};
+    f.init(16);
+    var plaintext: [1400]u8 = undefined;
+    var frames: [8]frame.Frame = undefined;
+    var stream_events: [4]StreamEvent = undefined;
+
+    // Server sends an ack-eliciting packet at t=0; client owes an ACK.
+    const ping = try f.server.writeFrames(.app, &pings(1), &f.datagram, .data(0));
+    _ = try f.client.feed(f.datagram[0..ping], &plaintext, &frames, &stream_events, &f.report, 0);
+    try testing.expect(f.client.ackOwed(.app));
+
+    // Client sends stream data at t=1ms: the owed ACK rides in the same packet.
+    const entry = try f.client.openStream(0);
+    try entry.send.write("hello");
+    var packing = f.packing(512);
+    packing.now = Recovery.ms(1);
+    const sent = (try f.client.writeStreams(packing)) orelse return error.TestUnexpectedResult;
+    try testing.expect(!f.client.ackOwed(.app));
+
+    // Server opens the single packet and receives both STREAM data and its ACK.
+    _ = try f.server.feed(f.datagram[0..sent.length], &plaintext, &frames, &stream_events, &f.report, Recovery.ms(1));
+    try testing.expectEqual(@as(usize, 1), f.report.ackedPackets().len);
+    try testing.expectEqual(@as(u64, 0), f.report.ackedPackets()[0].packet_number);
 }
