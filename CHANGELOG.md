@@ -16,7 +16,10 @@ All notable changes to quic are recorded here. The format follows
   broadcasts, open-stream table iteration, two-slice `ReceiveStream` ring
   copies, non-ack-eliciting range recording (§13.2.1), and skipping redundant
   post-confirmation Handshake key derivation (§4.9.2) remove hot-path CPU and
-  wakeup overhead on small request/response traffic.
+  wakeup overhead on small request/response traffic. Client connections also
+  transition to established right after `writeHandshake` installs 1-RTT keys
+  (RFC 9001 §4.1.1) instead of waiting for `HANDSHAKE_DONE`, and
+  `SizingLimits.datagram` defaults to 1280 bytes (RFC 9000 §14.1).
 - RFC 10024 hybrid post-quantum key-exchange support in `quic-tls` and
   `quic-io`: `HybridPolicy` and `NamedGroup` exports; `Config.client` and
   `Endpoint.Connect` add `hybrid`, `advertised_groups`, and `key_share_groups`;

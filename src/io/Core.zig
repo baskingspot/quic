@@ -879,10 +879,7 @@ fn settle(self: *Core, now: Conn.Duration, prev_streams: usize, wakes: ?*Pending
         self.rearm();
         self.replenish();
     }
-    if (self.phase == .handshaking and self.established()) {
-        self.phase = .established;
-        self.socket.established(self);
-    }
+    self.noteEstablished(wakes);
     const wake_sender = if (self.hasImmediateSend(now))
         self.socket.takeSenderWake()
     else if (self.phase != .closed and self.socket.send_sleeping)
@@ -914,6 +911,20 @@ fn hasImmediateSend(self: *Core, now: Conn.Duration) bool {
         if (seg.retransmit or seg.data.len == 0 or self.conn.send_window.available() > 0) return true;
     }
     return false;
+}
+
+/// Transition from `.handshaking` to `.established` once the handshake is
+/// far enough along for the application, notifying waiters on `socket.changed`.
+fn noteEstablished(self: *Core, wakes: ?*PendingWakes) void {
+    if (self.phase == .handshaking and self.established()) {
+        self.phase = .established;
+        self.socket.established(self);
+        if (wakes) |pending| {
+            pending.socket_changed = true;
+        } else {
+            self.socket.changed.broadcast(self.socket.io);
+        }
+    }
 }
 
 /// Whether the handshake is far enough along for the application.
@@ -1155,6 +1166,10 @@ fn flushOwed(self: *Core, now: Conn.Duration) Failure!void {
             )) orelse break;
             try self.transmit(length);
         }
+        // Writing a client's Finished derives its 1-RTT keys inside
+        // `writeHandshake`; transition now instead of waiting for a later
+        // datagram (such as HANDSHAKE_DONE) to run `settle`.
+        self.noteEstablished(null);
     }
     if (self.conn.role == .server and
         (!self.conn.confirmation_sent or self.conn.confirmation == .lost))
@@ -2591,4 +2606,36 @@ test "RFC 9000 §13.2.2, a confirmed 1-RTT connection defers a standalone ACK un
     try testing.expect(f.core.appAckDue(f.core.clock()));
     _ = try f.core.turn();
     try testing.expect(!f.core.conn.ackOwed(.app));
+}
+
+test "RFC 9001 §4.1.1, a client establishes after sending Finished without waiting for HANDSHAKE_DONE" {
+    const f = &loss_fixture;
+    f.* = .{};
+    try f.init();
+    defer f.deinit();
+
+    // Put the client core back into the pre-Finished state: peer transport
+    // parameters are adopted, Handshake keys are present, and the TLS driver
+    // holds a queued Finished message plus 1-RTT secrets, while `conn.app` is
+    // still uninstalled.
+    f.core.phase = .handshaking;
+    f.core.conn.app = null;
+    f.core.conn.spaces_installed.app = false;
+    f.core.conn.handshake_done = false;
+    var sent_handshake: [64]u8 = undefined;
+    f.core.conn.crypto_sent[@backingInt(Conn.SpaceId.handshake)] = .{
+        .bytes = &sent_handshake,
+        .len = 0,
+        .sent = 0,
+    };
+    const finished = "client finished";
+    f.client_stub.outbox = &.{.{ .level = .handshake, .bytes = finished }};
+    f.client_stub.outbox_at = 0;
+
+    // `turn` drives `flushOwed` -> `writeHandshake`, which installs `conn.app`
+    // and sends Finished. The client must transition to `.established` right
+    // away, with no trailing datagram or HANDSHAKE_DONE required.
+    _ = try f.core.turn();
+    try testing.expect(f.core.conn.app != null);
+    try testing.expectEqual(Phase.established, f.core.phase);
 }

@@ -3514,7 +3514,10 @@ pub fn writeFlowControl(
     // rise only after the seal, so the whole set stays owed and the next call
     // offers it again.
     if (writer.written().len > max_payload) return null;
-    const room: u32 = @intCast(@min(@as(u64, max_payload), @as(u64, frames.len)));
+    const room: u32 = @intCast(@min(
+        @as(u64, max_payload),
+        @min(@as(u64, frames.len), payloadRoom(self, .app, out)),
+    ));
     const piggybacked_ack = self.appendAppAck(space, &writer, room, now);
     const number = space.next_packet_number;
     const length = try self.writeFrames(.app, writer.written(), out, .data(now));
@@ -4004,6 +4007,7 @@ pub fn writeConfirmation(self: *Conn, out: []u8, max_payload: u32, now: Duration
 /// carry zero (§13.2.5).
 fn encodedAckDelay(self: *const Conn, id: SpaceId, now: Duration) u64 {
     if (id != .app) return 0;
+    assert(self.own_ack_delay_exponent <= TransportParameters.max_ack_delay_exponent);
     const elapsed_us = (now -| self.app_largest_received_at) / std.time.ns_per_us;
     const scaled = elapsed_us >> @intCast(self.own_ack_delay_exponent);
     return @min(scaled, varint.max);
@@ -11696,4 +11700,40 @@ test "RFC 9000 §13.2, writeStreams piggybacks an owed 1-RTT ACK" {
     _ = try f.server.feed(f.datagram[0..sent.length], &plaintext, &frames, &stream_events, &f.report, Recovery.ms(1));
     try testing.expectEqual(@as(usize, 1), f.report.ackedPackets().len);
     try testing.expectEqual(@as(u64, 0), f.report.ackedPackets()[0].packet_number);
+}
+
+test "RFC 9000 §13.2, writeFlowControl bounds piggybacked ACK by output buffer room" {
+    var f: ResendFixture = .{};
+    f.init(16);
+    var plaintext: [1400]u8 = undefined;
+    var frames: [8]frame.Frame = undefined;
+    var stream_events: [4]StreamEvent = undefined;
+
+    // Server sends an ack-eliciting packet so client owes an ACK.
+    const ping = try f.server.writeFrames(.app, &pings(1), &f.datagram, .data(0));
+    _ = try f.client.feed(f.datagram[0..ping], &plaintext, &frames, &stream_events, &f.report, 0);
+    try testing.expect(f.client.ackOwed(.app));
+
+    // Client grants stream credit so MAX_STREAMS is owed (2 bytes encoded).
+    try f.client.allowStreams(.bidi, 1);
+
+    // Tight output buffer: holds the 1-RTT framing plus MAX_STREAMS, but not
+    // an extra 5-byte ACK. Passing a generous `max_payload` must still succeed
+    // without overflowing `out` and leave the ACK owed.
+    var control: [4]frame.Frame = undefined;
+    const owed = f.client.flowControlOwed(&control);
+    var measure: Writer = .init(&f.frame_bytes);
+    for (owed) |value| try frame.write(&measure, value);
+    const overhead = 1 + f.client.destination_connection_id.len + f.client.packet_number_len + protection.tag_length;
+    var tight_out: [64]u8 = undefined;
+    const exact = overhead + measure.written().len;
+    const sent = (try f.client.writeFlowControl(
+        &control,
+        &f.frame_bytes,
+        tight_out[0..exact],
+        512,
+        0,
+    )) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, @intCast(exact)), sent);
+    try testing.expect(f.client.ackOwed(.app));
 }

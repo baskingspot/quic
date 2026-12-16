@@ -114,7 +114,10 @@ pub const SizingLimits = struct {
     /// driver queues there is `error.NoSpace` before any of it is framed.
     crypto: u32 = 4096,
     /// One datagram, in and out, and the max_udp_payload_size advertised.
-    datagram: u16 = 1500,
+    /// Defaults to 1280 bytes so pre-PMTU-discovery Initial packets (RFC 9000
+    /// §14.1), including hybrid post-quantum ClientHellos, stay within IPv6
+    /// 1500-MTU and peer receive-buffer ceilings.
+    datagram: u16 = 1280,
     /// What the handshake may carry: certificate chain, ALPN name, transport
     /// parameters, and post-handshake messages. Four numbers of their own,
     /// each a bound on what the peer decides, and the chain one on this
@@ -1536,15 +1539,21 @@ test "RFC 9000 §17.2.5, a client endpoint reserves room for a Retry" {
     }
 }
 
+test "SizingLimits.datagram defaults to 1280 for pre-PMTU-discovery interop" {
+    const defaults: SizingLimits = .{};
+    try testing.expectEqual(@as(u16, 1280), defaults.datagram);
+    try testing.expect(defaults.datagram <= 1280);
+}
+
 test "SizingLimits.connections reserves four connections" {
     const one = Sizing(.{});
     const four = Sizing(.{ .connections = 4 });
-    try testing.expectEqual(133424, @sizeOf(Endpoint(one)));
+    try testing.expectEqual(132544, @sizeOf(Endpoint(one)));
     try testing.expectEqual(35896, one.listenBytes(411));
     try testing.expectEqual(31168, one.connect_bytes);
     try testing.expectEqual(43264, one.allocation_bytes);
 
-    try testing.expectEqual(479216, @sizeOf(Endpoint(four)));
+    try testing.expectEqual(478336, @sizeOf(Endpoint(four)));
     try testing.expectEqual(150256, four.listenBytes(411));
     try testing.expectEqual(132592, four.connect_bytes);
     try testing.expectEqual(168680, four.allocation_bytes);
