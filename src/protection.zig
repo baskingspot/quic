@@ -159,6 +159,41 @@ pub fn deriveKeys(secret: []const u8, suite: Suite, wire_version: version.Versio
     return keys;
 }
 
+/// RFC 9001 §6.1, RFC 9369 §3.3.2: derive the next 1-RTT traffic secret from
+/// the current one (`HKDF-Expand-Label(secret, "quic ku" / "quicv2 ku", "", 32)`).
+pub fn updateSecret(secret: [secret_length]u8, wire_version: version.Version) [secret_length]u8 {
+    const label = version.properties(wire_version).ku_label;
+    return hkdf.expandLabel(secret_length, secret, label, "");
+}
+
+/// RFC 9001 §6.1: derive updated 1-RTT AEAD key and IV from the next traffic
+/// secret while preserving the existing header protection key unchanged.
+pub fn updateKeys(
+    secret: [secret_length]u8,
+    hp: [32]u8,
+    suite: Suite,
+    wire_version: version.Version,
+) Keys {
+    var keys: Keys = .{
+        .suite = suite,
+        .key = @splat(0),
+        .iv = @splat(0),
+        .hp = hp,
+    };
+    const labels = version.properties(wire_version);
+    keys.iv = hkdf.expandLabel(nonce_length, secret, labels.iv_label, "");
+    switch (suite) {
+        .aes_128_gcm => {
+            const key = hkdf.expandLabel(16, secret, labels.key_label, "");
+            @memcpy(keys.key[0..16], &key);
+        },
+        .chacha20_poly1305 => {
+            keys.key = hkdf.expandLabel(32, secret, labels.key_label, "");
+        },
+    }
+    return keys;
+}
+
 /// §5.3: the IV with the packet number exclusive-ored into its low bytes.
 pub fn nonce(keys: *const Keys, pn: u64) [nonce_length]u8 {
     var npub = keys.iv;
@@ -346,6 +381,62 @@ pub fn sealPacket(
     return @intCast(total);
 }
 
+/// A packet whose header protection has been removed, before AEAD decryption.
+pub const UnprotectedHeader = struct {
+    /// The full packet number, recovered from the truncated one (§17.1 of
+    /// RFC 9000).
+    packet_number: u64,
+    /// The header, through the packet number: the AEAD's associated data.
+    header_len: u32,
+    /// The key phase bit (0x04) from byte 0 of a short header (RFC 9001 §6).
+    key_phase: bool,
+};
+
+/// Remove header protection in place and decode the packet number without
+/// decrypting the payload yet. Short-header callers inspect `key_phase` to
+/// select the current, previous, or next 1-RTT keys (RFC 9001 §6.3).
+pub fn unprotectHeader(
+    keys: *const Keys,
+    packet: []u8,
+    pn_offset: u32,
+    largest_received: ?u64,
+) Error!UnprotectedHeader {
+    const pn_len = try removeHeaderProtection(keys, packet, pn_offset);
+
+    const header_len: u32 = pn_offset + pn_len;
+    if (packet.len < @as(usize, header_len) + tag_length) return error.Truncated;
+
+    const truncated = readTruncated(packet[pn_offset..][0..pn_len]);
+    const pn = packet_number.decode(truncated, @as(u6, pn_len) * 8, largest_received);
+    return .{
+        .packet_number = pn,
+        .header_len = header_len,
+        .key_phase = (packet[0] & 0x04) != 0,
+    };
+}
+
+/// Verify and decrypt a packet whose header was already unprotected by
+/// `unprotectHeader`.
+pub fn decryptPayload(
+    keys: *const Keys,
+    packet: []const u8,
+    header: UnprotectedHeader,
+    plaintext: []u8,
+) Error!Opened {
+    const ciphertext = packet[header.header_len .. packet.len - tag_length];
+    if (plaintext.len < ciphertext.len) return error.NoSpace;
+    var tag: [tag_length]u8 = undefined;
+    @memcpy(&tag, packet[packet.len - tag_length ..]);
+
+    try open(keys, header.packet_number, packet[0..header.header_len], ciphertext, tag, plaintext[0..ciphertext.len]);
+
+    return .{
+        .packet_number = header.packet_number,
+        .header_len = header.header_len,
+        .payload = plaintext[0..ciphertext.len],
+    };
+}
+
 /// Remove protection from one packet in place and recover its number.
 ///
 /// `packet` is exactly one packet, not the datagram: the tag sits at its end.
@@ -358,26 +449,8 @@ pub fn openPacket(
     largest_received: ?u64,
     plaintext: []u8,
 ) Error!Opened {
-    const pn_len = try removeHeaderProtection(keys, packet, pn_offset);
-
-    const header_len: u32 = pn_offset + pn_len;
-    if (packet.len < @as(usize, header_len) + tag_length) return error.Truncated;
-
-    const truncated = readTruncated(packet[pn_offset..][0..pn_len]);
-    const pn = packet_number.decode(truncated, @as(u6, pn_len) * 8, largest_received);
-
-    const ciphertext = packet[header_len .. packet.len - tag_length];
-    if (plaintext.len < ciphertext.len) return error.NoSpace;
-    var tag: [tag_length]u8 = undefined;
-    @memcpy(&tag, packet[packet.len - tag_length ..]);
-
-    try open(keys, pn, packet[0..header_len], ciphertext, tag, plaintext[0..ciphertext.len]);
-
-    return .{
-        .packet_number = pn,
-        .header_len = header_len,
-        .payload = plaintext[0..ciphertext.len],
-    };
+    const header = try unprotectHeader(keys, packet, pn_offset, largest_received);
+    return decryptPayload(keys, packet, header, plaintext);
 }
 
 fn readTruncated(bytes: []const u8) u64 {
@@ -692,6 +765,21 @@ test "RFC 9001 §5.3, a flipped tag fails to verify" {
         error.AuthenticationFailed,
         open(&keys, 9, &wrong_header, sealed[0..plaintext.len], sealed[plaintext.len..][0..tag_length].*, &opened),
     );
+}
+
+test "RFC 9001 §6.1 and RFC 9369 §3.3.2, key update rotates key and iv while keeping hp" {
+    const secret: [secret_length]u8 = @splat(0x5a);
+    const v1_init = try deriveKeys(&secret, .aes_128_gcm, .v1);
+    const v1_next_secret = updateSecret(secret, .v1);
+    const v1_next = updateKeys(v1_next_secret, v1_init.hp, .aes_128_gcm, .v1);
+
+    try testing.expect(!mem.eql(u8, &v1_init.key, &v1_next.key));
+    try testing.expect(!mem.eql(u8, &v1_init.iv, &v1_next.iv));
+    try testing.expectEqualSlices(u8, &v1_init.hp, &v1_next.hp);
+
+    // QUIC v2 uses "quicv2 ku", producing a distinct next secret from v1.
+    const v2_next_secret = updateSecret(secret, .v2);
+    try testing.expect(!mem.eql(u8, &v1_next_secret, &v2_next_secret));
 }
 
 test "a sealed packet opens back to what it held" {

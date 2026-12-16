@@ -7,6 +7,14 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- RFC 9001 §6 1-RTT key updates: `protection.updateSecret`,
+  `protection.updateKeys`, `protection.unprotectHeader`, and
+  `protection.decryptPayload` derive next-generation keys using the version's
+  `ku_label` (`quic ku` / `quicv2 ku`) without changing header protection keys;
+  `Conn` responds to peer-initiated `KeyPhase` flips, retains previous receive
+  keys for reordered packets (§6.5), rejects unconfirmed key updates with
+  `error.KeyUpdate` (`KEY_UPDATE_ERROR`, `0x0e`) only after AEAD
+  authentication (§6.2, §6.3), and exposes `Conn.initiateKeyUpdate()`.
 - 1-RTT ACK piggybacking and RFC 9000 §13.2.2 delayed acknowledgments:
   outgoing 1-RTT stream and flow-control packets carry owed ACK frames with
   encoded §19.3 ACK delay when room allows, and confirmed 1-RTT connections in

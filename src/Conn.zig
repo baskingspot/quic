@@ -73,6 +73,52 @@ const Range = struct { smallest: u64, largest: u64 };
 /// first message (§8.2).
 pub const Parameters = enum { pending, handed };
 
+/// RFC 9001 §6: 1-RTT key-update state retained beside `app`.
+const AppKeyState = struct {
+    /// True once 1-RTT secrets were retained by `installSpace(.app)`.
+    has_secrets: bool,
+    /// Current 1-RTT key phase bit carried in short headers.
+    key_phase: bool,
+    /// True after a locally initiated key update until the peer sends its
+    /// first packet under the new phase; packets with the opposite phase bit
+    /// still belong to `prev_receive_keys`.
+    awaiting_peer_update: bool,
+    /// True once a packet sent in the current key phase was acknowledged
+    /// (RFC 9001 §6.2: required before initiating another key update).
+    send_acked: bool,
+    send_secret: [protection.secret_length]u8,
+    receive_secret: [protection.secret_length]u8,
+    /// Previous generation receive keys for reordered packets with
+    /// `pn < receive_first_pn` (RFC 9001 §6.5) or in-flight packets during a
+    /// locally initiated update.
+    prev_receive_keys: ?protection.Keys,
+    /// Lowest packet number received under the current `key_phase`.
+    receive_first_pn: ?u64,
+    /// Lowest packet number sent under the current `key_phase`.
+    send_first_pn: ?u64,
+
+    const empty: AppKeyState = .{
+        .has_secrets = false,
+        .key_phase = false,
+        .awaiting_peer_update = false,
+        .send_acked = true,
+        .send_secret = @splat(0),
+        .receive_secret = @splat(0),
+        .prev_receive_keys = null,
+        .receive_first_pn = null,
+        .send_first_pn = null,
+    };
+
+    fn clear(self: *AppKeyState) void {
+        std.crypto.secureZero(u8, &self.send_secret);
+        std.crypto.secureZero(u8, &self.receive_secret);
+        if (self.prev_receive_keys) |*prev| {
+            std.crypto.secureZero(u8, mem.asBytes(prev));
+        }
+        self.* = empty;
+    }
+};
+
 const SpacesInstalled = packed struct(u8) {
     handshake: bool,
     app: bool,
@@ -154,6 +200,10 @@ pub const Error = protection.Error ||
         /// §12.4 Table 3: the frame is not permitted in this packet number
         /// space, which is PROTOCOL_VIOLATION.
         WrongFrameSpace,
+        /// RFC 9001 §6.2: an illegal 1-RTT key update (before handshake
+        /// confirmation or while a prior update is still unacknowledged).
+        /// Closes with KEY_UPDATE_ERROR (0x0e).
+        KeyUpdate,
         /// §2.1: the stream cannot carry data in this direction, or it is the
         /// other endpoint's to open.
         WrongDirection,
@@ -1061,6 +1111,8 @@ initial: ?Space,
 handshake: ?Space = null,
 /// 1-RTT keys, same.
 app: ?Space = null,
+/// RFC 9001 §6: 1-RTT traffic secrets and key-phase tracking for key updates.
+app_keys: AppKeyState,
 /// Whether the driver's Handshake and 1-RTT secrets have been installed once.
 /// Discarding a space sets the field back to null; these flags keep
 /// `installSecrets` from re-deriving keys that were already discarded.
@@ -1185,6 +1237,7 @@ pub fn init(config: Config) Conn {
         .own_ack_delay_exponent = config.ack_delay_exponent,
         .app_largest_received_at = 0,
         .spaces_installed = SpacesInstalled.none,
+        .app_keys = AppKeyState.empty,
         .bytes_received = 0,
         .bytes_sent = 0,
         .tls = config.tls,
@@ -1289,6 +1342,7 @@ fn clear(self: *Conn, id: SpaceId) void {
         .handshake => self.handshake = null,
         .app => {
             self.app = null;
+            self.app_keys.clear();
             self.forgetSent();
         },
     }
@@ -1458,22 +1512,21 @@ const Raw = struct {
 fn open(self: *Conn, at: Located, plaintext: []u8) Error!Raw {
     const space = try self.spaceFor(at.id);
 
-    const opened = try protection.openPacket(
-        &space.receive_keys,
-        at.bytes,
-        at.pn_offset,
-        space.largest_received,
-        plaintext,
-    );
-
-    // §17.2 and §17.3.1: the reserved bits are zero before protection, and an
-    // endpoint that finds them set after removing both header and packet
-    // protection closes the connection with PROTOCOL_VIOLATION. The AEAD covers
-    // this byte, so only a peer holding the keys reaches the check, and a
-    // masked byte an attacker can flip never becomes a close (§9.5 of
-    // RFC 9001). It is a connection error and not a dropped packet: `Datagram`
-    // returns this one rather than skipping the bytes.
-    if (packet.reservedBitsSet(at.bytes[0])) return error.ProtocolViolation;
+    const opened = if (at.id == .app and (at.bytes[0] & 0x80) == 0)
+        try self.openShortHeader(space, at.bytes, at.pn_offset, plaintext)
+    else blk: {
+        const dec = try protection.openPacket(
+            &space.receive_keys,
+            at.bytes,
+            at.pn_offset,
+            space.largest_received,
+            plaintext,
+        );
+        // §17.2: check reserved bits after removing both header and packet
+        // protection.
+        if (packet.reservedBitsSet(at.bytes[0])) return error.ProtocolViolation;
+        break :blk dec;
+    };
 
     // §7.2: the long header's Source Connection ID is the name the peer uses,
     // and it is only trusted once the packet it arrived in decrypts.
@@ -1499,6 +1552,149 @@ fn open(self: *Conn, at: Located, plaintext: []u8) Error!Raw {
         .packet_len = @intCast(at.bytes.len),
         .payload = opened.payload,
     };
+}
+
+/// Unprotect a 1-RTT short-header packet, handling RFC 9001 §6 key-phase
+/// rotation, reordered previous-phase packets (§6.5), and forged key-phase
+/// flips (§6.3).
+fn openShortHeader(
+    self: *Conn,
+    space: *Space,
+    bytes: []u8,
+    pn_offset: u32,
+    plaintext: []u8,
+) Error!protection.Opened {
+    const hdr = try protection.unprotectHeader(
+        &space.receive_keys,
+        bytes,
+        pn_offset,
+        space.largest_received,
+    );
+
+    if (hdr.key_phase == self.app_keys.key_phase) {
+        const opened = try protection.decryptPayload(&space.receive_keys, bytes, hdr, plaintext);
+        if (packet.reservedBitsSet(bytes[0])) return error.ProtocolViolation;
+        if (self.app_keys.awaiting_peer_update) {
+            self.app_keys.receive_first_pn = hdr.packet_number;
+            self.app_keys.awaiting_peer_update = false;
+        }
+        return opened;
+    }
+
+    // Opposite key phase: try previous keys first for reordered packets
+    // (pn < receive_first_pn) or in-flight peer packets during a locally
+    // initiated key update (RFC 9001 §6.5).
+    const use_prev = self.app_keys.awaiting_peer_update or
+        (self.app_keys.receive_first_pn != null and
+            hdr.packet_number < self.app_keys.receive_first_pn.?);
+    if (use_prev) {
+        if (self.app_keys.prev_receive_keys) |*prev| {
+            const opened = try protection.decryptPayload(prev, bytes, hdr, plaintext);
+            if (packet.reservedBitsSet(bytes[0])) return error.ProtocolViolation;
+            return opened;
+        }
+        return error.AuthenticationFailed;
+    }
+
+    // Candidate peer-initiated key update (RFC 9001 §6.2 & §6.3): derive next
+    // receive keys and authenticate before mutating any state, so a forged
+    // key-phase bit is discarded with zero state change.
+    if (!self.app_keys.has_secrets) return error.AuthenticationFailed;
+    var next_recv_secret = protection.updateSecret(self.app_keys.receive_secret, self.version);
+    defer std.crypto.secureZero(u8, &next_recv_secret);
+    var next_recv_keys = protection.updateKeys(
+        next_recv_secret,
+        space.receive_keys.hp,
+        space.receive_keys.suite,
+        self.version,
+    );
+    errdefer std.crypto.secureZero(u8, mem.asBytes(&next_recv_keys));
+
+    const opened = try protection.decryptPayload(&next_recv_keys, bytes, hdr, plaintext);
+    // RFC 9001 §6.2: an endpoint MUST NOT initiate a key update prior to
+    // handshake confirmation. Checked after AEAD succeeds so an unauthenticated
+    // bit flip cannot close the connection.
+    if (!self.handshakeConfirmed()) return error.KeyUpdate;
+    if (packet.reservedBitsSet(bytes[0])) return error.ProtocolViolation;
+
+    // Commit receive key rotation and retain the previous generation for
+    // reordered packets.
+    if (self.app_keys.prev_receive_keys) |*old_prev| {
+        std.crypto.secureZero(u8, mem.asBytes(old_prev));
+    }
+    self.app_keys.prev_receive_keys = space.receive_keys;
+    space.receive_keys = next_recv_keys;
+    self.app_keys.receive_secret = next_recv_secret;
+    self.app_keys.receive_first_pn = hdr.packet_number;
+    self.app_keys.key_phase = hdr.key_phase;
+
+    // RFC 9001 §6.2: respond to a peer-initiated key update by rotating send
+    // keys immediately so all subsequent outgoing 1-RTT packets use the new
+    // key phase.
+    var next_send_secret = protection.updateSecret(self.app_keys.send_secret, self.version);
+    defer std.crypto.secureZero(u8, &next_send_secret);
+    const next_send_keys = protection.updateKeys(
+        next_send_secret,
+        space.send_keys.hp,
+        space.send_keys.suite,
+        self.version,
+    );
+    std.crypto.secureZero(u8, mem.asBytes(&space.send_keys));
+    space.send_keys = next_send_keys;
+    self.app_keys.send_secret = next_send_secret;
+    self.app_keys.send_first_pn = null;
+    self.app_keys.send_acked = false;
+
+    return opened;
+}
+
+/// RFC 9001 §6.2: initiate a 1-RTT key update locally.
+///
+/// Requires the handshake to be confirmed and at least one packet sent in the
+/// current key phase to have been acknowledged. Rotates both send and receive
+/// keys while retaining the previous receive keys for in-flight peer packets
+/// until the peer responds under the new key phase.
+pub fn initiateKeyUpdate(self: *Conn) Error!void {
+    self.pin();
+    if (self.state != .open) return error.Closed;
+    const space = try self.spaceFor(.app);
+    if (!self.app_keys.has_secrets or !self.handshakeConfirmed() or !self.app_keys.send_acked) {
+        return error.KeyUpdate;
+    }
+
+    var next_send_secret = protection.updateSecret(self.app_keys.send_secret, self.version);
+    defer std.crypto.secureZero(u8, &next_send_secret);
+    const next_send_keys = protection.updateKeys(
+        next_send_secret,
+        space.send_keys.hp,
+        space.send_keys.suite,
+        self.version,
+    );
+
+    var next_recv_secret = protection.updateSecret(self.app_keys.receive_secret, self.version);
+    defer std.crypto.secureZero(u8, &next_recv_secret);
+    const next_recv_keys = protection.updateKeys(
+        next_recv_secret,
+        space.receive_keys.hp,
+        space.receive_keys.suite,
+        self.version,
+    );
+
+    std.crypto.secureZero(u8, mem.asBytes(&space.send_keys));
+    space.send_keys = next_send_keys;
+    self.app_keys.send_secret = next_send_secret;
+    self.app_keys.send_first_pn = null;
+    self.app_keys.send_acked = false;
+
+    if (self.app_keys.prev_receive_keys) |*old_prev| {
+        std.crypto.secureZero(u8, mem.asBytes(old_prev));
+    }
+    self.app_keys.prev_receive_keys = space.receive_keys;
+    space.receive_keys = next_recv_keys;
+    self.app_keys.receive_secret = next_recv_secret;
+    self.app_keys.receive_first_pn = null;
+    self.app_keys.awaiting_peer_update = true;
+    self.app_keys.key_phase = !self.app_keys.key_phase;
 }
 
 /// §7.2: learn the name this endpoint sends to, and discard a long header that
@@ -1690,6 +1886,9 @@ fn onAck(
 /// §13.3: a 1-RTT packet was acknowledged, so its STREAM ranges are delivered
 /// and any control frame whose newest copy it carried is no longer owed.
 fn onPacketAcked(self: *Conn, number: u64) Error!void {
+    if (self.app_keys.send_first_pn) |first_pn| {
+        if (number >= first_pn) self.app_keys.send_acked = true;
+    }
     self.confirmation.onAcked(number);
     self.max_data_latest.onAcked(number);
     self.max_streams_latest.bidi.onAcked(number);
@@ -1929,7 +2128,7 @@ pub const Datagram = struct {
                 // is the peer's own bytes saying something invalid. Dropping it
                 // would hide a protocol violation, so the walk stops as it does
                 // for a frame that will not parse.
-                error.ProtocolViolation => return err,
+                error.ProtocolViolation, error.KeyUpdate => return err,
                 else => {
                     assert(self.dropped < math.maxInt(u16));
                     self.dropped += 1;
@@ -2431,6 +2630,12 @@ fn installSpace(
         .app => {
             self.app = space;
             self.spaces_installed.app = true;
+            self.app_keys = AppKeyState.empty;
+            const send_secret = if (self.role == .client) secrets.client else secrets.server;
+            const recv_secret = if (self.role == .client) secrets.server else secrets.client;
+            self.app_keys.send_secret = send_secret[0..protection.secret_length].*;
+            self.app_keys.receive_secret = recv_secret[0..protection.secret_length].*;
+            self.app_keys.has_secrets = true;
         },
     }
 }
@@ -3868,6 +4073,7 @@ fn sealFrames(self: *Conn, id: SpaceId, frames: []const u8, out: []u8, write: Wr
         .app => (try packet.writeShort(&writer, .{
             .destination_connection_id = self.destination_connection_id,
             .packet_number_len = pn_len,
+            .key_phase = self.app_keys.key_phase,
             .clear_quic_bit = self.clearsQuicBit(),
         })).packet_number,
     };
@@ -3899,6 +4105,7 @@ fn sealFrames(self: *Conn, id: SpaceId, frames: []const u8, out: []u8, write: Wr
     // §17.2.5.2: a Retry that arrives after this endpoint has sent a 1-RTT
     // packet is discarded, because the handshake has plainly moved on.
     if (id == .app) {
+        if (self.app_keys.send_first_pn == null) self.app_keys.send_first_pn = pn;
         if (self.attempt) |*attempt| attempt.onOneRttSent();
     }
 
@@ -11736,4 +11943,150 @@ test "RFC 9000 §13.2, writeFlowControl bounds piggybacked ACK by output buffer 
     )) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u32, @intCast(exact)), sent);
     try testing.expect(f.client.ackOwed(.app));
+}
+
+test "RFC 9001 §6, 1-RTT key update rotates phases, handles reordered packets, and resists forged flips" {
+    const dcid = [_]u8{ 0x11, 0x22, 0x33, 0x44 };
+    const scid = [_]u8{ 0x55, 0x66, 0x77, 0x88 };
+    const app_client: [protection.secret_length]u8 = @splat(0x31);
+    const app_server: [protection.secret_length]u8 = @splat(0x42);
+
+    var client_stub: seam.Stub = .{
+        .app_secrets = .{ .client = &app_client, .server = &app_server },
+        .peer_parameters = identityParameters(.server, &dcid, &scid),
+    };
+    var server_stub: seam.Stub = .{
+        .app_secrets = .{ .client = &app_client, .server = &app_server },
+        .confirmed = true,
+        .peer_parameters = identityParameters(.client, &dcid, &dcid),
+    };
+    var client_loss: LossTables = .{};
+    var server_loss: LossTables = .{};
+    var client_streams: [2]Stream = @splat(Stream.empty);
+    var server_streams: [2]Stream = @splat(Stream.empty);
+    var client_slots: [2]StreamTable.Slot = undefined;
+    var server_slots: [2]StreamTable.Slot = undefined;
+    var client: Conn = .init(.{
+        .role = .client,
+        .loss = client_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &scid,
+        .source_connection_id = &dcid,
+        .tls = client_stub.driver(),
+        .transport_parameters = identityParameters(.client, &dcid, &dcid),
+        .stream_slots = &client_slots,
+        .streams = &client_streams,
+    });
+    var server: Conn = .init(.{
+        .role = .server,
+        .loss = server_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &scid,
+        .tls = server_stub.driver(),
+        .transport_parameters = identityParameters(.server, &dcid, &scid),
+        .stream_slots = &server_slots,
+        .streams = &server_streams,
+    });
+    try client.installSpaces();
+    try server.installSpaces();
+    // Confirm the client handshake via HANDSHAKE_DONE (§4.1.2).
+    var buf: [256]u8 = undefined;
+    var plaintext: [256]u8 = undefined;
+    var frames_buf: [8]frame.Frame = undefined;
+    var stream_events: [4]StreamEvent = undefined;
+    var acked: [16]Recovery.SentPacket = undefined;
+    var lost: [16]Recovery.SentPacket = undefined;
+    var report: Recovery.Events = .init(&acked, &lost);
+
+    // Before client confirmation, an authenticated server key update must fail
+    // with KeyUpdate (KEY_UPDATE_ERROR), while a forged flip is AuthenticationFailed.
+    {
+        var forged: [128]u8 = undefined;
+        const flen = try server.writeFrames(.app, &pings(1), &forged, .data(0));
+        forged[0] ^= 0x04;
+        try testing.expectError(
+            error.AuthenticationFailed,
+            client.feed(forged[0..flen], &plaintext, &frames_buf, &stream_events, &report, 0),
+        );
+        try testing.expect(!client.app_keys.key_phase);
+
+        // Build an authenticated phase-1 packet before client confirmation.
+        const next_secret = protection.updateSecret(server.app_keys.send_secret, .v1);
+        const next_keys = protection.updateKeys(
+            next_secret,
+            server.app.?.send_keys.hp,
+            server.app.?.send_keys.suite,
+            .v1,
+        );
+        var premature: [128]u8 = undefined;
+        var w: Writer = .init(&premature);
+        const pn_off = (try packet.writeShort(&w, .{
+            .destination_connection_id = &dcid,
+            .packet_number_len = 2,
+            .key_phase = true,
+        })).packet_number;
+        try packet_number.write(&w, 9, 2);
+        const plen = try protection.sealPacket(&next_keys, 9, pn_off, 2, &pings(4), &premature);
+        try testing.expectError(
+            error.KeyUpdate,
+            client.feed(premature[0..plen], &plaintext, &frames_buf, &stream_events, &report, 0),
+        );
+        try testing.expect(!client.app_keys.key_phase);
+    }
+
+    // Confirm client handshake.
+    const done_len = (try server.writeConfirmation(&buf, @intCast(buf.len), 0)).?;
+    _ = try client.feed(buf[0..done_len], &plaintext, &frames_buf, &stream_events, &report, 0);
+    try testing.expect(client.handshakeConfirmed());
+
+    // Exchange one phase-0 packet and ACK so both sides have acknowledged sends.
+    const c0 = try client.writeFrames(.app, &pings(1), &buf, .data(0));
+    _ = try server.feed(buf[0..c0], &plaintext, &frames_buf, &stream_events, &report, 0);
+    const s_ack0 = (try server.writeAck(.app, &buf, @intCast(buf.len), 0)).?;
+    _ = try client.feed(buf[0..s_ack0], &plaintext, &frames_buf, &stream_events, &report, 0);
+
+    // Hold back one phase-0 server packet to deliver reordered after the update.
+    var delayed_phase0: [128]u8 = undefined;
+    const delayed_len = try server.writeFrames(.app, &pings(1), &delayed_phase0, .data(0));
+
+    // Server initiates key update (phase 0 -> 1); client rotates both rx and tx.
+    try server.initiateKeyUpdate();
+    try testing.expect(server.app_keys.key_phase);
+    const s1 = try server.writeFrames(.app, &pings(1), &buf, .data(0));
+    _ = try client.feed(buf[0..s1], &plaintext, &frames_buf, &stream_events, &report, 0);
+    try testing.expect(client.app_keys.key_phase);
+
+    // Delayed phase-0 packet still opens using prev_receive_keys without
+    // rolling back client.app_keys.key_phase (§6.5).
+    _ = try client.feed(delayed_phase0[0..delayed_len], &plaintext, &frames_buf, &stream_events, &report, 0);
+    try testing.expect(client.app_keys.key_phase);
+
+    // Client responds under phase 1; server opens it and clears awaiting_peer_update.
+    const c1 = try client.writeFrames(.app, &pings(1), &buf, .data(0));
+    _ = try server.feed(buf[0..c1], &plaintext, &frames_buf, &stream_events, &report, 0);
+    try testing.expect(!server.app_keys.awaiting_peer_update);
+
+    // Client ACK of server's phase-1 packet lets server initiate phase 1 -> 0.
+    const c_ack1 = (try client.writeAck(.app, &buf, @intCast(buf.len), 0)).?;
+    _ = try server.feed(buf[0..c_ack1], &plaintext, &frames_buf, &stream_events, &report, 0);
+    try testing.expect(server.app_keys.send_acked);
+
+    // Second key update (phase 1 -> 0).
+    try server.initiateKeyUpdate();
+    try testing.expect(!server.app_keys.key_phase);
+    const s2 = try server.writeFrames(.app, &pings(1), &buf, .data(0));
+    _ = try client.feed(buf[0..s2], &plaintext, &frames_buf, &stream_events, &report, 0);
+    try testing.expect(!client.app_keys.key_phase);
+
+    // Client responds under phase 0.
+    const c2 = try client.writeFrames(.app, &pings(1), &buf, .data(0));
+    _ = try server.feed(buf[0..c2], &plaintext, &frames_buf, &stream_events, &report, 0);
+    try testing.expect(!server.app_keys.awaiting_peer_update);
+
+    // Discarding `.app` zeroes the retained traffic secrets.
+    try client.discard(.app);
+    try testing.expect(!client.app_keys.has_secrets);
+    try testing.expectEqualSlices(u8, &@as([protection.secret_length]u8, @splat(0)), &client.app_keys.send_secret);
+    try testing.expectEqualSlices(u8, &@as([protection.secret_length]u8, @splat(0)), &client.app_keys.receive_secret);
 }
