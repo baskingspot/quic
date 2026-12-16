@@ -124,8 +124,12 @@ pub const Buffers = struct {
     /// certificate chain is the one that grows.
     peer_bytes: Inbound,
     /// Storage the server retains the client's key shares in. Must be
-    /// `handshake_core.Server.peer_share_storage_len` bytes.
+    /// `handshake_core.peer_share_storage_len` bytes.
     peer_shares: []u8,
+    /// Storage the handshake core retains the peer's leaf public key in during
+    /// certificate verification. Must be `handshake_core.leaf_key_storage_len`
+    /// bytes.
+    leaf_key: []u8,
     /// Slots for the peer's extension payloads, behind the sink the core
     /// fills them through. One slot is enough: QUIC reads one extension,
     /// 0x0039. The core keeps the pointer for the handshake's life, so the
@@ -403,6 +407,7 @@ pub fn Fixed(comptime limits: Limits) type {
         slots: [output_slots]tls.level.Output,
         peer_app: [limits.post_handshake]u8,
         peer_shares: [core.peer_share_storage_len]u8,
+        leaf_key: [core.leaf_key_storage_len]u8,
         extension_slots: [1]tls.extension_type.ExtraExtension,
         /// What the core writes the peer's extensions into. It holds the
         /// pointer until the handshake ends, so the sink lives here beside its
@@ -509,6 +514,7 @@ pub fn Fixed(comptime limits: Limits) type {
                     .app = &self.peer_app,
                 },
                 .peer_shares = &self.peer_shares,
+                .leaf_key = &self.leaf_key,
                 .extension_sink = &self.extension_sink,
                 .our_parameters = &self.our_parameters,
                 .peer_parameters = &self.peer_parameters,
@@ -757,6 +763,7 @@ pub const Tls = struct {
 
                 var client = core.Client.init(storage.slots, client_config.policy);
                 client.useKeypairs(self.keypairs);
+                client.useLeafKeyStorage(storage.leaf_key);
                 client.receiveExtensions(&allowed_extensions, self.extension_sink.items);
                 client.offerAlpn(client_config.alpn);
                 client.hybrid = client_config.hybrid;
@@ -788,6 +795,7 @@ pub const Tls = struct {
                 var server = core.Server.init(storage.slots);
                 server.useKeypairs(self.keypairs);
                 server.usePeerShareStorage(storage.peer_shares);
+                server.useLeafKeyStorage(storage.leaf_key);
                 server.receiveExtensions(&allowed_extensions, self.extension_sink);
                 server.supportAlpn(server_config.alpn);
                 if (server_config.hybrid_groups.len != 0) {
@@ -1231,6 +1239,7 @@ const test_storage = struct {
     var handshake: [4096]u8 = undefined;
     var app: [256]u8 = undefined;
     var peer_shares: [core.peer_share_storage_len]u8 = undefined;
+    var leaf_key: [core.leaf_key_storage_len]u8 = undefined;
     var extension_slots: [1]tls.extension_type.ExtraExtension = undefined;
     var extension_sink: tls.extension_type.ExtensionSink = undefined;
     var our_parameters: [512]u8 = undefined;
@@ -1245,6 +1254,7 @@ const test_storage = struct {
             .out = &out,
             .peer_bytes = .{ .initial = &initial, .handshake = &handshake, .app = &app },
             .peer_shares = &peer_shares,
+            .leaf_key = &leaf_key,
             .extension_sink = &extension_sink,
             .our_parameters = &our_parameters,
             .peer_parameters = &peer_parameters,
@@ -1651,11 +1661,10 @@ test "the flight Flight.lengths allows for bounds the core's flightBufferLen" {
 // and answers with the largest hybrid KEM share fits the buffer set aside for it.
 test "server_hello_len holds the longest ServerHello this driver composes" {
     var out: [server_hello_len]u8 = undefined;
-    var kem_data: @FieldType(@FieldType(tls.server_hello.KeyShare, "kem"), "data") = .empty;
-    kem_data.appendSliceAssumeCapacity(&@as([tls.server_hello.max_kem_share_len]u8, @splat(0x42)));
+    const kem_data: [tls.server_hello.max_kem_share_len]u8 = @splat(0x42);
     const share: tls.server_hello.KeyShare = .{ .kem = .{
         .group = .secp384r1_mlkem1024,
-        .data = kem_data,
+        .data = &kem_data,
     } };
     const session_id: [32]u8 = @splat(0);
     const hello = try tls.server_hello.encodeWithKeyShare(&out, test_random, &session_id, .aes_128_gcm_sha256, &share);

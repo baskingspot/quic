@@ -85,6 +85,7 @@ test "RFC 9001 §4, a client and a server complete a TLS handshake through Conn"
             .app = &client_app,
         },
         .peer_shares = &client_shares,
+        .leaf_key = &client_leaf_key,
         .extension_sink = &client_extension_sink,
         .our_parameters = &client_our_parameters,
         .peer_parameters = &client_peer_parameters,
@@ -110,6 +111,7 @@ test "RFC 9001 §4, a client and a server complete a TLS handshake through Conn"
             .app = &server_app,
         },
         .peer_shares = &server_shares,
+        .leaf_key = &server_leaf_key,
         .extension_sink = &server_extension_sink,
         .our_parameters = &server_our_parameters,
         .peer_parameters = &server_peer_parameters,
@@ -301,6 +303,8 @@ var client_app: [512]u8 = undefined;
 var server_app: [512]u8 = undefined;
 var client_shares: [core.peer_share_storage_len]u8 = undefined;
 var server_shares: [core.peer_share_storage_len]u8 = undefined;
+var client_leaf_key: [core.leaf_key_storage_len]u8 = undefined;
+var server_leaf_key: [core.leaf_key_storage_len]u8 = undefined;
 var client_extension_slots: [1]tls.extension_type.ExtraExtension = undefined;
 var server_extension_slots: [1]tls.extension_type.ExtraExtension = undefined;
 var client_extension_sink: tls.extension_type.ExtensionSink = .init(&client_extension_slots);
