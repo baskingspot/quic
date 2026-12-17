@@ -270,6 +270,10 @@ pub const Options = struct {
     loss: Conn.Loss,
     idle_timeout_ms: u64,
     max_ack_delay_ms: u64,
+    /// Number of ack-eliciting 1-RTT packets that triggers an ACK before the
+    /// delayed-ACK timer. Two is RFC 9000 §13.2.1's recommendation; larger
+    /// values reduce ACK traffic for bulk transfers.
+    ack_eliciting_threshold: u8 = 2,
     pool: ?Pool,
     peer_streams: Conn.StreamLimits,
 };
@@ -347,6 +351,7 @@ idle_timeout: Duration,
 max_ack_delay: Duration,
 app_ack_deadline: ?Duration,
 app_ack_eliciting: u8,
+ack_eliciting_threshold: u8,
 app_ack_immediate: bool,
 app_last_pn: ?u64,
 owe_control: u16,
@@ -385,6 +390,7 @@ pub fn init(self: *Driver, options: Options) void {
         .max_ack_delay = options.max_ack_delay_ms *| std.time.ns_per_ms,
         .app_ack_deadline = null,
         .app_ack_eliciting = 0,
+        .ack_eliciting_threshold = options.ack_eliciting_threshold,
         .app_ack_immediate = false,
         .app_last_pn = null,
         .owe_control = 0,
@@ -1362,7 +1368,7 @@ pub fn isEstablished(self: *const Driver) bool {
 
 pub fn appAckDue(self: *const Driver, now: Duration) bool {
     if (!self.conn.handshakeConfirmed()) return true;
-    if (self.app_ack_eliciting >= 2) return true;
+    if (self.app_ack_eliciting >= self.ack_eliciting_threshold) return true;
     if (self.app_ack_immediate) return true;
     if (self.app_ack_deadline) |deadline| {
         if (now >= deadline) return true;

@@ -104,6 +104,9 @@ pub const SizingLimits = struct {
     stream_ring: u32 = 4096,
     /// Sent packets tracked per packet number space for loss recovery.
     sent_packets: u16 = 32,
+    /// Ack-eliciting 1-RTT packets that trigger an ACK before the delayed-ACK
+    /// timer. Larger values cut ACK traffic for bulk receipts.
+    ack_eliciting_threshold: u8 = 2,
     /// CRYPTO reassembly and replay at the Initial and Handshake levels, each
     /// way. The application level is smaller: it receives post-handshake
     /// messages into `tls.post_handshake` bytes, and a peer's bytes further
@@ -189,6 +192,7 @@ pub fn Sizing(comptime limits_given: SizingLimits) type {
         assert(limits_given.stream_ring > 0);
         assert(limits_given.peer_initial <= limits_given.streams);
         assert(limits_given.sent_packets > 0);
+        assert(limits_given.ack_eliciting_threshold > 0);
         assert(limits_given.crypto > 0);
         // IPv6's minimum path, 1280 bytes less 48 of headers. It holds the
         // padded Initial this shell writes (`Core.initial_payload_floor`).
@@ -797,6 +801,7 @@ pub fn Endpoint(comptime S: type) type {
                     .loss = self.sizing.loss(index),
                     .idle_timeout_ms = self.parameters.max_idle_timeout orelse 0,
                     .max_ack_delay_ms = self.parameters.maxAckDelay(),
+                    .ack_eliciting_threshold = S.limits.ack_eliciting_threshold,
                     .pool = .{ .context = self, .create = createSlot, .destroy = destroySlot },
                     .peer_streams = .{ .bidi = bidi, .uni = uni },
                 });
