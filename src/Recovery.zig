@@ -403,6 +403,7 @@ pub const Space = struct {
     ) Error!void {
         assert(self.sentValid());
         if (!self.hasRoom()) return error.NoSpace;
+        assert(self.sent_len == 0 or self.sent[self.sent_len - 1].packet_number < packet_number);
         self.sent[self.sent_len] = .{
             .packet_number = packet_number,
             .time_sent = now,
@@ -441,15 +442,17 @@ pub const Space = struct {
             ack.largest;
 
         var index: usize = 0;
+        var write: usize = 0;
         var acked_largest_eliciting = false;
         var largest_was_new = false;
         var largest_send_time: Duration = 0;
         var max_acked_pn: ?u64 = null;
         var max_acked_send_time: Duration = 0;
-        while (index < self.sent_len) {
+        while (index < self.sent_len) : (index += 1) {
             const packet = self.sent[index];
             if (!ackedBy(ack, packet.packet_number)) {
-                index += 1;
+                if (write != index) self.sent[write] = packet;
+                write += 1;
                 continue;
             }
             if (packet.ack_eliciting) acked_largest_eliciting = true;
@@ -462,10 +465,8 @@ pub const Space = struct {
                 largest_send_time = packet.time_sent;
             }
             events.pushAcked(packet);
-            // The tail moved down, so `index` now names the packet that
-            // replaced this one, and the next iteration must not advance it.
-            self.remove(index);
         }
+        self.sent_len = write;
 
         if (events.acked_len == 0) return;
 
@@ -506,26 +507,41 @@ pub const Space = struct {
         // A.10: "Packets sent before this time are deemed lost."
         const lost_send_time = if (now > delay) now - delay else 0;
 
+        // Sent packets are in send order, so packet numbers increase. Once a
+        // packet is past `largest`, every remaining packet is too: stop
+        // scanning and keep the tail without touching it when nothing before
+        // it was lost.
         var index: usize = 0;
+        var write: usize = 0;
         while (index < self.sent_len) {
             const packet = self.sent[index];
             if (packet.packet_number > largest) {
-                index += 1;
-                continue;
+                const remaining = self.sent_len - index;
+                if (write != index) {
+                    @memmove(
+                        self.sent[write .. write + remaining],
+                        self.sent[index .. index + remaining],
+                    );
+                }
+                write += remaining;
+                index = self.sent_len;
+                break;
             }
+            index += 1;
             // A.10: the time threshold, or three packets newer already acked.
             const lost_by_time = packet.time_sent <= lost_send_time and now >= delay;
             const lost_by_packet = largest >= packet.packet_number + packet_threshold;
             if (lost_by_time or lost_by_packet) {
                 self.noteLost(packet, events, options);
                 events.pushLost(packet);
-                self.remove(index);
                 continue;
             }
+            if (write != index - 1) self.sent[write] = packet;
+            write += 1;
             const candidate = packet.time_sent + delay;
             if (self.loss_time == 0 or candidate < self.loss_time) self.loss_time = candidate;
-            index += 1;
         }
+        self.sent_len = write;
     }
 
     /// §7.6.2: persistent congestion needs two ack-eliciting packets declared
@@ -657,18 +673,6 @@ pub const Space = struct {
     pub fn hasRoom(self: *const Space) bool {
         assert(self.sentValid());
         return self.sent_len < self.sent.len;
-    }
-
-    /// Drop the record at `index`, moving the tail down over it. The index and
-    /// the count are the two numbers that can disagree here, so the caller's
-    /// match is asserted into a precondition.
-    fn remove(self: *Space, index: usize) void {
-        assert(self.sentValid());
-        assert(index < self.sent_len);
-
-        @memmove(self.sent[index .. self.sent_len - 1], self.sent[index + 1 .. self.sent_len]);
-        self.sent_len -= 1;
-        assert(self.sentValid());
     }
 };
 
