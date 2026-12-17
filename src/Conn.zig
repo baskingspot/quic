@@ -3110,6 +3110,16 @@ fn onResetStream(
     // and the peer cannot have sent data on it.
     if (sendOnly(self, reset.stream_id)) return error.StreamState;
 
+    // §3.3: a RESET_STREAM for a locally initiated stream that is no longer
+    // open is a delayed frame for a stream this endpoint opened and closed. The
+    // slot can be bare, so reopening it through streamFor would either resurrect
+    // a closed stream or trip ReceiveStream.init on an empty ring. Ignore it.
+    // A locally initiated stream that was never opened is STREAM_STATE_ERROR.
+    if (locallyInitiated(self, reset.stream_id) and self.stream(reset.stream_id) == null) {
+        if (!everOpened(self, reset.stream_id)) return error.StreamState;
+        return;
+    }
+
     const entry = try self.streamFor(reset.stream_id);
     const already_reset = entry.recv.state == .reset_recvd;
     try entry.recv.onReset(reset.error_code, reset.final_size);
@@ -9509,6 +9519,47 @@ test "RFC 9000 §3.3, a frame for a stream this endpoint closed is ignored" {
         0,
     );
     try testing.expectEqual(@as(usize, 0), stopped.streams.len);
+
+    // §3.3: a RESET_STREAM delayed past the close is ignored too. The driver
+    // pool can leave a freed slot with no receive ring; calling streamFor on it
+    // would assert in ReceiveStream.init.
+    streams[0] = Conn.Stream.empty;
+    writer = .init(&payload);
+    try frame.write(&writer, .{ .reset_stream = .{
+        .stream_id = 1,
+        .error_code = 7,
+        .final_size = 0,
+    } });
+    const delayed_reset_sent = try client.writeFrames(.app, writer.written(), &datagram, .data(0));
+    const delayed_reset = try server.feed(
+        datagram[0..delayed_reset_sent],
+        &plaintext,
+        &frames,
+        &stream_events,
+        &report,
+        0,
+    );
+    try testing.expectEqual(@as(usize, 0), delayed_reset.frames.len);
+    try testing.expectEqual(@as(usize, 0), delayed_reset.streams.len);
+    try testing.expect(server.stream(1) == null);
+
+    // §19.4: a RESET_STREAM for a locally initiated stream this endpoint never
+    // opened is STREAM_STATE_ERROR, like a STREAM frame for stream 5 below.
+    writer = .init(&payload);
+    try frame.write(&writer, .{ .reset_stream = .{
+        .stream_id = 5,
+        .error_code = 7,
+        .final_size = 0,
+    } });
+    const reset_never_sent = try client.writeFrames(.app, writer.written(), &datagram, .data(0));
+    try testing.expectError(error.StreamState, server.feed(
+        datagram[0..reset_never_sent],
+        &plaintext,
+        &frames,
+        &stream_events,
+        &report,
+        0,
+    ));
 
     // §19.8: a STREAM frame for a send-only stream this endpoint still holds is
     // STREAM_STATE_ERROR, and so is one for a locally initiated id it never

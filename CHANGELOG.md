@@ -877,6 +877,11 @@ All notable changes to quic are recorded here. The format follows
 
 ### Fixed
 
+- A delayed or reordered RESET_STREAM for a locally initiated bidirectional
+  stream that was already closed no longer reopens the stream or panics on an
+  unarmed receive buffer. The frame is ignored when the stream was previously
+  opened, and a RESET_STREAM for a never-opened local stream stays
+  STREAM_STATE_ERROR (RFC 9000 §3.3, §19.4).
 - A failed `Endpoint.connect` stops the endpoint's socket tasks before it
   returns. A connection that had already closed on the idle timeout left the
   receive task parked in the socket until `deinit`, so a dropped handshake
