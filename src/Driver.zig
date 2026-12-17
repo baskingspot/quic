@@ -313,6 +313,8 @@ pub const Options = struct {
     /// delayed-ACK timer. Two is RFC 9000 §13.2.1's recommendation; larger
     /// values reduce ACK traffic for bulk transfers.
     ack_eliciting_threshold: u8 = 2,
+    /// Congestion-control algorithm (defaults to RFC 9438 CUBIC).
+    congestion: Congestion.Algorithm = .cubic,
     pool: ?Pool,
     peer_streams: Conn.StreamLimits,
 };
@@ -456,7 +458,7 @@ pub fn init(self: *Driver, options: Options) void {
         .conn = options.conn,
         .recovery_spaces = .{ &options.loss.spaces[0], &options.loss.spaces[1], &options.loss.spaces[2] },
         .recovery = undefined,
-        .congestion = .init(storage.max_datagram),
+        .congestion = .initWith(storage.max_datagram, options.congestion),
         .pacer = .init(storage.max_datagram),
         .received_at = 0,
         .idle_timeout = options.idle_timeout_ms *| std.time.ns_per_ms,
@@ -545,7 +547,7 @@ pub fn reset(self: *Driver, loss: Conn.Loss) void {
     self.events.clear();
     self.recovery_spaces = .{ &loss.spaces[0], &loss.spaces[1], &loss.spaces[2] };
     self.recovery = .init(loss.shared, &self.recovery_spaces);
-    self.congestion = .init(self.storage.max_datagram);
+    self.congestion = .initWith(self.storage.max_datagram, self.congestion.algorithm);
     self.pacer = .init(self.storage.max_datagram);
 }
 
@@ -1258,7 +1260,7 @@ fn pollOnePacket(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) Fai
 }
 
 fn notePacedSend(self: *Driver, now: Duration, length: u32) void {
-    self.congestion.onPacketSent(length, true);
+    self.congestion.onPacketSentAt(length, true, now);
     self.pacer.onPacketSentWithGain(
         now,
         length,
@@ -1299,7 +1301,7 @@ fn pollReplayChunk(
     const payload = self.padded(id, &writer, scratch.scratch, cap) orelse return null;
     const length = try self.conn.writeFrames(id, payload, out, .data(now));
     if (replay.bypass_congestion) {
-        self.congestion.onPacketSent(length, true);
+        self.congestion.onPacketSentAt(length, true, now);
     } else {
         self.notePacedSend(now, length);
     }
@@ -1339,7 +1341,7 @@ fn pollProbePacket(
     try frame.write(&writer, .ping);
     const payload = self.padded(id, &writer, scratch.scratch, self.payloadCap()) orelse return null;
     const length = try self.conn.writeFrames(id, payload, out, .data(now));
-    self.congestion.onPacketSent(length, true);
+    self.congestion.onPacketSentAt(length, true, now);
     probe_state.remaining -= 1;
     if (probe_state.remaining == 0) self.pending_probe = null;
     return length;
@@ -1518,7 +1520,7 @@ fn onPacket(
             }
         }
     }
-    try self.onAcked(opened.space, scratch.events.ackedPackets());
+    try self.onAcked(opened.space, now, scratch.events.ackedPackets());
     self.onLost(opened.space, now, scratch.events);
     for (scratch.events.spuriousLossTimes()) |sent_time| {
         _ = self.congestion.onSpuriousLoss(sent_time);
@@ -1577,7 +1579,7 @@ fn onPeerAddressChange(
     // RFC 9000 §9.3.3: retain cwnd/RTT on NAT port rebinding (same IP); reset
     // congestion state when the IP address changes.
     if (!same_ip) {
-        self.congestion = .init(self.storage.max_datagram);
+        self.congestion = .initWith(self.storage.max_datagram, self.congestion.algorithm);
         self.pacer = .init(self.storage.max_datagram);
     }
 
@@ -1694,13 +1696,19 @@ fn sealPathFrame(
     }
 
     const length = try self.conn.writeFrames(.app, writer.written(), out, .data(now));
-    self.congestion.onPacketSent(length, true);
+    self.congestion.onPacketSentAt(length, true, now);
     return length;
 }
 
-fn onAcked(self: *Driver, id: Conn.SpaceId, packets: []const Recovery.SentPacket) Failure!void {
+fn onAcked(
+    self: *Driver,
+    id: Conn.SpaceId,
+    now: Duration,
+    packets: []const Recovery.SentPacket,
+) Failure!void {
+    const rtt = self.smoothedRtt();
     for (packets) |pkt| {
-        self.congestion.onPacketAcked(pkt.sent_bytes, pkt.in_flight, pkt.time_sent);
+        self.congestion.onPacketAckedWithTime(pkt.sent_bytes, pkt.in_flight, pkt.time_sent, now, rtt);
     }
     if (id != .app) return;
     if (self.active_records > 0) {
@@ -2975,6 +2983,8 @@ test "Driver: loss halves cwnd into recovery and exits to congestion avoidance" 
     }
 
     const before_loss_window = pair.client_driver.congestion.window;
+    // Pin NewReno for the exact RFC 9002 §7.3.2 halving and CA residue check.
+    pair.client_driver.congestion.algorithm = .reno;
     // Drop packet 0; deliver packets 1, 2, 3 so packet threshold (3) declares packet 0 lost.
     for (1..4) |i| {
         pair.server_driver.feed(send_base + Recovery.ms(10 + i), TestPair.client_addr, pkts[i][0..lens[i]], &sc);
@@ -3012,6 +3022,44 @@ test "Driver: loss halves cwnd into recovery and exits to congestion avoidance" 
     try testing.expect(!pair.client_driver.congestion.inSlowStart());
     const expected_ca_inc = (@as(u64, TestPair.max_dg) * re_tx.len) / expected_ssthresh;
     try testing.expectEqual(expected_ssthresh + expected_ca_inc, pair.client_driver.congestion.window);
+}
+
+test "Driver: default CUBIC reduces cwnd by 0.7x into recovery" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 30_000_000_000;
+    try pair.init(5_000, 2, t0);
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+    try testing.expectEqual(Congestion.Algorithm.cubic, pair.client_driver.congestion.algorithm);
+
+    const h = try pair.client_driver.tryOpenStream(.bidi);
+    var sc = pair.scratch();
+    const send_base = t0 + Recovery.ms(30);
+    var pkts: [4][TestPair.max_dg]u8 = undefined;
+    var lens: [4]u32 = undefined;
+    for (0..4) |i| {
+        _ = try pair.client_driver.writeStream(h, "cubic-probe-payload");
+        const tx = (try pair.client_driver.pollTransmit(send_base + Recovery.ms(1 + i), &pkts[i], &sc)).?;
+        lens[i] = tx.len;
+    }
+
+    const before_loss_window = pair.client_driver.congestion.window;
+    for (1..4) |i| {
+        pair.server_driver.feed(send_base + Recovery.ms(10 + i), TestPair.client_addr, pkts[i][0..lens[i]], &sc);
+    }
+    const ack_t = send_base + Recovery.ms(50);
+    var out: [TestPair.max_dg]u8 = undefined;
+    while (try pair.server_driver.pollTransmit(ack_t, &out, &sc)) |stx| {
+        pair.client_driver.feed(ack_t, TestPair.server_addr, out[0..stx.len], &sc);
+    }
+
+    const peak = before_loss_window + lens[1] + lens[2] + lens[3];
+    const expected_ssthresh = (peak * 7) / 10;
+    try testing.expect(pair.client_driver.congestion.inRecovery());
+    try testing.expectEqual(expected_ssthresh, pair.client_driver.congestion.ssthresh);
+    try testing.expectEqual(expected_ssthresh, pair.client_driver.congestion.window);
+    try testing.expectEqual(peak, pair.client_driver.congestion.w_max);
 }
 
 // RFC 9002 §7.6.2 — persistent congestion collapses cwnd to minimumWindow and
