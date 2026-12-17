@@ -22,7 +22,7 @@
             .hash = "stdx-0.9.0-CcWegtThFwARvox8LunoU1ss7b8GUI_gb_ci1qrwTxyJ",
         },
         .tls = .{
-            .url = "git+https://github.com/baskingspot/tls#b044d03599b09a8094ceaf6b6badf08c80261acf",
+            .url = "git+https://github.com/baskingspot/tls#47882c7400da49482da4d11bcf9c290f3bd8cb75",
             .hash = "tls-0.10.0-nf2MKHGungC8FO8NgaWiId4aR-QKiUU_v3yw81bBIie1",
         },
         .crypto = .{
