@@ -7,6 +7,13 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- Optional sans-I/O QUIC keepalive `PING` timer in `Driver`, `io/Core`, and
+  `io.Endpoint`: `keep_alive_ms` (default `0`, disabled) arms a 1-RTT `PING`
+  deadline in `Driver.nextDeadline` / `Driver.advance` / `Driver.pollTransmit`
+  while established and idle, capped to half the negotiated `max_idle_timeout`.
+  Suppressed while ack-eliciting packets are in flight or a `PING` is already
+  owed (preventing `PING` storms) and cleared on incoming peer traffic, while
+  still allowing blackholed connections to close at `max_idle_timeout`.
 - RFC 9438 CUBIC congestion control in `Congestion` and `Driver`:
   `Congestion.initCubic` / `Congestion.initWith` adds CUBIC (`beta = 0.7`,
   `C = 0.4`, fast convergence, Reno-friendly `W_est` lower bound, idle-pause

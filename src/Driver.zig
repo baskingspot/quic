@@ -309,6 +309,10 @@ pub const Options = struct {
     loss: Conn.Loss,
     idle_timeout_ms: u64,
     max_ack_delay_ms: u64,
+    /// Optional keepalive PING interval in milliseconds while established and
+    /// idle (0 disables keepalive). Capped to half the negotiated idle timeout
+    /// when one is active.
+    keep_alive_ms: u64 = 0,
     /// Number of ack-eliciting 1-RTT packets that triggers an ACK before the
     /// delayed-ACK timer. Two is RFC 9000 §13.2.1's recommendation; larger
     /// values reduce ACK traffic for bulk transfers.
@@ -413,6 +417,9 @@ pacer: Pacer,
 /// §10.1: monotonic time when a packet last opened, restarting the idle timer.
 received_at: Duration,
 idle_timeout: Duration,
+keep_alive: Duration,
+keepalive_sent_at: Duration,
+keepalive_owed: bool,
 max_ack_delay: Duration,
 app_ack_deadline: ?Duration,
 app_ack_eliciting: u8,
@@ -462,6 +469,9 @@ pub fn init(self: *Driver, options: Options) void {
         .pacer = .init(storage.max_datagram),
         .received_at = 0,
         .idle_timeout = options.idle_timeout_ms *| std.time.ns_per_ms,
+        .keep_alive = options.keep_alive_ms *| std.time.ns_per_ms,
+        .keepalive_sent_at = 0,
+        .keepalive_owed = false,
         .max_ack_delay = options.max_ack_delay_ms *| std.time.ns_per_ms,
         .app_ack_deadline = null,
         .app_ack_eliciting = 0,
@@ -524,6 +534,8 @@ pub fn reset(self: *Driver, loss: Conn.Loss) void {
     self.phase = .idle;
     self.failure = error.ConnectionClosed;
     self.received_at = 0;
+    self.keepalive_sent_at = 0;
+    self.keepalive_owed = false;
     self.app_ack_deadline = null;
     self.app_ack_eliciting = 0;
     self.app_ack_immediate = false;
@@ -565,6 +577,8 @@ pub fn begin(
     self.conn.* = .init(config);
     self.phase = .handshaking;
     self.received_at = now;
+    self.keepalive_sent_at = 0;
+    self.keepalive_owed = false;
     self.local_cids = @splat(LocalCid.empty);
     self.owe_local_cids = 0;
     if (config.source_connection_id.len > 0 and config.source_connection_id.len <= max_peer_id_len) {
@@ -705,6 +719,7 @@ fn feedDatagram(
         ) catch |err| return self.fail(err);
         const pkt = opened orelse break;
         self.received_at = now;
+        self.keepalive_owed = false;
         if (!path_bytes_counted) {
             if (self.path_validation) |*pv| {
                 if (source == null or source.?.eql(pv.peer)) {
@@ -749,6 +764,9 @@ pub fn advance(self: *Driver, now: Duration, scratch: *Scratch) void {
     if (self.phase == .idle or self.phase == .closing or self.phase == .closed) return;
     if (self.idleDeadline()) |deadline| {
         if (now >= deadline) return self.fail(error.IdleTimeout);
+    }
+    if (self.keepaliveDeadline()) |ka_at| {
+        if (now >= ka_at) self.keepalive_owed = true;
     }
     if (self.path_validation) |*pv| {
         if (now >= pv.abandon_at) {
@@ -823,6 +841,9 @@ pub fn pollTransmit(
 pub fn nextDeadline(self: *const Driver) ?Duration {
     if (self.phase == .idle or self.phase == .closed) return null;
     var at = self.idleDeadline();
+    if (self.keepaliveDeadline()) |ka_at| {
+        at = if (at) |existing| @min(existing, ka_at) else ka_at;
+    }
     const due = self.recovery.deadline(self.conn.recoveryOptions());
     if (due.kind != .none and self.recoveryAffordable(due)) {
         at = if (at) |idle| @min(idle, due.at) else due.at;
@@ -913,6 +934,9 @@ fn hasCongestionControlledWork(self: *const Driver, cc_cap: u32) bool {
         (!self.conn.confirmation_sent or self.conn.confirmation == .lost)) return true;
     if (self.owe_control > 0 or self.owe_local_cids > 0) return true;
     if (self.conn.hasFlowControlOwed()) return true;
+    if (self.keepalive_owed and self.conn.app != null and self.sentHasRoom(.app) and cc_cap >= 1) {
+        return true;
+    }
     for (self.conn.stream_table.iterator()) |slot| {
         const send = slot.send orelse continue;
         const seg = send.peekSegment(1) orelse continue;
@@ -1232,9 +1256,13 @@ fn pollOnePacket(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) Fai
         }
     }
 
-    // 5. 1-RTT control, flow control, and stream data (congestion-controlled and paced).
+    // 5. 1-RTT control, flow control, stream data, and keepalive PING (congestion-controlled and paced).
     if (pacer_ready and self.conn.app != null) {
-        if (try self.pollControl(now, out, cc_cap, scratch)) |len| return len;
+        if (try self.pollControl(now, out, cc_cap, scratch)) |len| {
+            self.keepalive_owed = false;
+            self.keepalive_sent_at = now;
+            return len;
+        }
         if (self.sentHasRoom(.app)) {
             if (try self.conn.writeFlowControl(
                 scratch.control,
@@ -1244,10 +1272,23 @@ fn pollOnePacket(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) Fai
                 now,
             )) |len| {
                 self.notePacedSend(now, len);
+                self.keepalive_owed = false;
+                self.keepalive_sent_at = now;
                 return len;
             }
         }
-        if (try self.pollStreamPacket(now, out, cc_cap, scratch)) |len| return len;
+        if (try self.pollStreamPacket(now, out, cc_cap, scratch)) |len| {
+            self.keepalive_owed = false;
+            self.keepalive_sent_at = now;
+            return len;
+        }
+        if (self.keepalive_owed and self.sentHasRoom(.app) and cc_cap >= 1) {
+            const len = try self.conn.writeFrames(.app, &.{0x01}, out, .data(now));
+            self.notePacedSend(now, len);
+            self.keepalive_owed = false;
+            self.keepalive_sent_at = now;
+            return len;
+        }
     }
 
     // 6. Standalone ACKs (RFC 9002 §7 / §7.7: not congestion-controlled, not paced).
@@ -2171,15 +2212,42 @@ fn disarm(entry: *Conn.Stream) Buffers {
     return buffers;
 }
 
-pub fn idleDeadline(self: *const Driver) ?Duration {
+pub fn effectiveIdleTimeout(self: *const Driver) Duration {
     var timeout = self.idle_timeout;
     if (self.conn.peer) |peer| {
         if (peer.max_idle_timeout != 0) {
             timeout = if (timeout == 0) peer.max_idle_timeout else @min(timeout, peer.max_idle_timeout);
         }
     }
+    return timeout;
+}
+
+pub fn idleDeadline(self: *const Driver) ?Duration {
+    const timeout = self.effectiveIdleTimeout();
     if (timeout == 0) return null;
     return self.received_at +| timeout;
+}
+
+/// Effective keepalive interval, capped at half the negotiated idle timeout
+/// when one is active so keepalive probes fire before idle expiry.
+pub fn effectiveKeepAlive(self: *const Driver) ?Duration {
+    if (self.keep_alive == 0) return null;
+    const timeout = self.effectiveIdleTimeout();
+    if (timeout == 0) return self.keep_alive;
+    return @min(self.keep_alive, @max(timeout / 2, Recovery.ms(1)));
+}
+
+/// Next keepalive PING deadline, or null when keepalive is disabled, a PING is
+/// already owed, or ack-eliciting 1-RTT packets are already in flight.
+pub fn keepaliveDeadline(self: *const Driver) ?Duration {
+    if (self.phase != .established or self.conn.app == null or !self.conn.handshakeConfirmed()) {
+        return null;
+    }
+    if (self.keepalive_owed) return null;
+    if (self.recovery_spaces[2].hasAckElicitingInFlight()) return null;
+    const interval = self.effectiveKeepAlive() orelse return null;
+    const anchor = @max(self.received_at, self.keepalive_sent_at);
+    return anchor +| interval;
 }
 
 pub fn effectiveAmplificationBudget(self: *const Driver) ?u64 {
@@ -3681,4 +3749,131 @@ test "Driver: client buffers early Handshake datagrams arriving before Initial" 
     pair.client_driver.feed(Recovery.ms(3), TestPair.server_addr, pkt[0..s_len], &sc);
     try testing.expect(pair.client_driver.conn.handshake != null);
     try testing.expectEqual(@as(u8, 0), pair.client_driver.early_hs_count);
+}
+
+test "Driver: keepalive PING keeps idle link alive past max_idle_timeout without PING storms" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = Recovery.ms(1_000);
+    try pair.init(500, 1, t0);
+    pair.client_driver.keep_alive = Recovery.ms(200);
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+
+    try testing.expectEqual(Phase.established, pair.client_driver.phase);
+    try testing.expectEqual(Phase.established, pair.server_driver.phase);
+
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    var pings_sent: u32 = 0;
+    var now = t0 + Recovery.ms(30);
+    const target = t0 + Recovery.ms(1_600); // > 3x the 500 ms max_idle_timeout
+
+    while (now < target) {
+        const ka = pair.client_driver.keepaliveDeadline() orelse return error.TestUnexpectedResult;
+        const next = pair.client_driver.nextDeadline() orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(ka, next);
+        try testing.expect(ka < pair.client_driver.idleDeadline().?);
+
+        now = ka;
+        pair.client_driver.advance(now, &sc);
+        try testing.expect(pair.client_driver.keepalive_owed);
+        try testing.expect(pair.client_driver.hasImmediateTransmit(now));
+        // No PING storm: keepaliveDeadline does not re-arm while owed.
+        try testing.expectEqual(@as(?Duration, null), pair.client_driver.keepaliveDeadline());
+
+        const tx = (try pair.client_driver.pollTransmit(now, &out, &sc)).?;
+        pings_sent += 1;
+        try testing.expect(!pair.client_driver.keepalive_owed);
+        // No PING storm: keepaliveDeadline stays suppressed while PING is in flight.
+        try testing.expectEqual(@as(?Duration, null), pair.client_driver.keepaliveDeadline());
+        try testing.expectEqual(@as(?Transmit, null), try pair.client_driver.pollTransmit(now, &out, &sc));
+
+        // Server receives PING and returns an ACK (after max_ack_delay).
+        pair.server_driver.feed(now + Recovery.ms(2), TestPair.client_addr, out[0..tx.len], &sc);
+        const ack_t = now + Recovery.ms(30);
+        pair.server_driver.advance(ack_t, &sc);
+        var acked = false;
+        while (try pair.server_driver.pollTransmit(ack_t, &out, &sc)) |stx| {
+            pair.client_driver.feed(ack_t + Recovery.ms(2), TestPair.server_addr, out[0..stx.len], &sc);
+            acked = true;
+        }
+        try testing.expect(acked);
+        now = ack_t + Recovery.ms(2);
+    }
+
+    try testing.expect(pings_sent >= 5);
+    try testing.expectEqual(Phase.established, pair.client_driver.phase);
+    try testing.expectEqual(Phase.established, pair.server_driver.phase);
+
+    // Stream traffic still works after idling 3x past max_idle_timeout.
+    const h = try pair.client_driver.tryOpenStream(.bidi);
+    _ = try pair.client_driver.writeStream(h, "alive");
+    try pair.pump(now + Recovery.ms(10));
+    const sh = (try pair.server_driver.acceptStream()) orelse return error.TestUnexpectedResult;
+    var buf: [16]u8 = undefined;
+    const n = try pair.server_driver.readStream(sh, &buf);
+    try testing.expectEqualStrings("alive", buf[0..n]);
+}
+
+test "Driver: keepalive caps at half peer max_idle_timeout and dead peer still hits IdleTimeout" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = Recovery.ms(1_000);
+    try pair.init(300, 1, t0);
+    pair.client_driver.idle_timeout = Recovery.ms(1_000);
+    pair.client_driver.keep_alive = Recovery.ms(400);
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+
+    // Peer max_idle_timeout is 300 ms, so effective keepalive caps to 150 ms.
+    try testing.expectEqual(@as(?Duration, Recovery.ms(150)), pair.client_driver.effectiveKeepAlive());
+
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    const ka_at = pair.client_driver.keepaliveDeadline().?;
+    const idle_at = pair.client_driver.idleDeadline().?;
+    try testing.expect(ka_at < idle_at);
+
+    // Fire keepalive and drop the packet (blackholed peer).
+    pair.client_driver.advance(ka_at, &sc);
+    _ = (try pair.client_driver.pollTransmit(ka_at, &out, &sc)).?;
+    // With PING in flight, keepalive stays suppressed and idle_at is unchanged.
+    try testing.expectEqual(@as(?Duration, null), pair.client_driver.keepaliveDeadline());
+    try testing.expectEqual(idle_at, pair.client_driver.idleDeadline().?);
+
+    // Advancing to idle_at closes the blackholed connection cleanly.
+    pair.client_driver.advance(idle_at, &sc);
+    try testing.expectEqual(Phase.closed, pair.client_driver.phase);
+    try testing.expectEqual(error.IdleTimeout, pair.client_driver.failure);
+}
+
+test "Driver: keepalive suppressed while data in flight and cleared by incoming peer packet" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = Recovery.ms(1_000);
+    try pair.init(1_000, 1, t0);
+    pair.client_driver.keep_alive = Recovery.ms(200);
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    const h = try pair.client_driver.tryOpenStream(.bidi);
+    _ = try pair.client_driver.writeStream(h, "data");
+    const tx = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(40), &out, &sc)).?;
+    // Ack-eliciting stream packet is in flight -> keepalive does not arm.
+    try testing.expectEqual(@as(?Duration, null), pair.client_driver.keepaliveDeadline());
+
+    // Deliver the packet and pump to quiescence so keepalive arms again.
+    pair.server_driver.feed(t0 + Recovery.ms(41), TestPair.client_addr, out[0..tx.len], &sc);
+    try pair.pump(t0 + Recovery.ms(80));
+    const ka_at = pair.client_driver.keepaliveDeadline().?;
+    pair.client_driver.advance(ka_at, &sc);
+    try testing.expect(pair.client_driver.keepalive_owed);
+
+    // Before client transmits the owed PING, a server packet arrives -> clears keepalive_owed.
+    const ping_len = try pair.server_driver.conn.writeFrames(.app, &.{0x01}, &out, .data(ka_at));
+    pair.client_driver.feed(ka_at + Recovery.ms(1), TestPair.server_addr, out[0..ping_len], &sc);
+    try testing.expect(!pair.client_driver.keepalive_owed);
 }

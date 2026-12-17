@@ -126,6 +126,7 @@ pub const Options = struct {
     loss: Conn.Loss,
     idle_timeout_ms: u64,
     max_ack_delay_ms: u64,
+    keep_alive_ms: u64 = 0,
     ack_eliciting_threshold: u8 = 2,
     pool: Pool,
     /// The stream counts this endpoint advertised, per direction.
@@ -169,6 +170,7 @@ pub fn init(self: *Core, options: Options) void {
         .loss = options.loss,
         .idle_timeout_ms = options.idle_timeout_ms,
         .max_ack_delay_ms = options.max_ack_delay_ms,
+        .keep_alive_ms = options.keep_alive_ms,
         .ack_eliciting_threshold = options.ack_eliciting_threshold,
         .pool = options.pool,
         .peer_streams = options.peer_streams,
