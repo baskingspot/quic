@@ -18,6 +18,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 const testing = std.testing;
 
+const RangePool = @import("RangePool.zig");
+
 const SendStream = @This();
 
 pub const State = enum {
@@ -59,14 +61,11 @@ pub const Segment = struct {
     retransmit: bool,
 };
 
-const Range = struct {
-    start: u64,
-    end: u64,
-};
+const Range = RangePool.Range;
 
-/// How many out-of-order acknowledged runs are tracked. Beyond it, `onAck`
-/// reports `error.NoSpace` rather than forgetting an acknowledgment.
-pub const pending_capacity = 256;
+/// How many out-of-order acknowledged runs are stored inline per stream before
+/// spilling into the connection's shared `RangePool`.
+pub const pending_capacity = RangePool.inline_capacity;
 
 /// How many separate lost runs are tracked. Beyond it the runs collapse into
 /// one, from the lowest lost offset to the highest: bytes the peer may already
@@ -87,6 +86,9 @@ sent: u64,
 acked: u64,
 pending: [pending_capacity]Range,
 pending_len: usize,
+/// Optional connection-wide shared overflow pool attached by `Conn`.
+range_pool: ?*RangePool,
+overflow_head: u16,
 /// §4.1: the peer's limit for this stream, in absolute bytes.
 limit: u64,
 /// Set by `finish`, which is what makes the last byte carry FIN.
@@ -117,6 +119,8 @@ pub fn init(id: u64, buffer: []u8, limit: u64) SendStream {
         .acked = 0,
         .pending = undefined,
         .pending_len = 0,
+        .range_pool = null,
+        .overflow_head = RangePool.none,
         .limit = limit,
         .final_size = null,
         .reset_code = null,
@@ -126,6 +130,18 @@ pub fn init(id: u64, buffer: []u8, limit: u64) SendStream {
         .fin_lost = false,
         .fin_acked = false,
     };
+}
+
+/// Attach the connection's shared overflow pool so heavy out-of-order ACKs can
+/// track up to `pending_capacity + RangePool.capacity` disjoint runs.
+pub fn attachPool(self: *SendStream, pool: *RangePool) void {
+    assert(self.overflow_head == RangePool.none);
+    self.range_pool = pool;
+}
+
+/// Return any overflow nodes held by this stream back to the shared pool.
+pub fn releasePool(self: *SendStream) void {
+    RangePool.release(self.range_pool, &self.overflow_head, &self.pending_len);
 }
 
 pub fn isTerminal(self: *const SendStream) bool {
@@ -454,9 +470,14 @@ pub fn isBlocked(self: *const SendStream) bool {
 }
 
 fn insertPending(self: *SendStream, start: u64, stop: u64) Error!void {
-    if (mergeRanges(pending_capacity, &self.pending, &self.pending_len, start, stop) != null) {
-        return error.NoSpace;
-    }
+    RangePool.insert(
+        self.range_pool,
+        &self.pending,
+        &self.overflow_head,
+        &self.pending_len,
+        start,
+        stop,
+    ) catch return error.NoSpace;
 }
 
 /// Remove the run at `index`, moving the ones after it down.
@@ -469,23 +490,13 @@ fn removeRange(ranges: []Range, len: *usize, index: usize) void {
 
 /// Extend the contiguous offset through whatever pending runs now touch it.
 fn absorb(self: *SendStream) void {
-    var absorbed = true;
-    while (absorbed) {
-        absorbed = false;
-        var index: usize = 0;
-        while (index < self.pending_len) : (index += 1) {
-            if (self.pending[index].start <= self.acked) {
-                if (self.pending[index].end > self.acked) self.acked = self.pending[index].end;
-                var move = index;
-                while (move + 1 < self.pending_len) : (move += 1) {
-                    self.pending[move] = self.pending[move + 1];
-                }
-                self.pending_len -= 1;
-                absorbed = true;
-                break;
-            }
-        }
-    }
+    RangePool.absorb(
+        self.range_pool,
+        &self.pending,
+        &self.overflow_head,
+        &self.pending_len,
+        &self.acked,
+    );
 }
 
 test "RFC 9000 §3.1, the sending state machine" {
@@ -1032,6 +1043,31 @@ test "RFC 9000 §3.1, a full out-of-order ACK table coalesces abutting and bridg
     // Bridging runs 0 and 1 reduces pending_len.
     try stream.onAck(6, 2, false);
     try testing.expectEqual(@as(usize, pending_capacity - 1), stream.pending_len);
+}
+
+test "SendStream: attached RangePool handles 264 out-of-order ACKs and frees nodes on absorb" {
+    var pool: RangePool = .init();
+    const max_gaps = pending_capacity + RangePool.capacity;
+    const total = (max_gaps + 4) * 4;
+    var buffer: [total]u8 = undefined;
+    var stream: SendStream = .init(0, &buffer, total);
+    stream.attachPool(&pool);
+    try stream.write(&@as([total]u8, @splat('x')));
+    _ = stream.nextSegment(total).?;
+
+    for (0..max_gaps) |i| {
+        try stream.onAck(4 + @as(u64, i) * 4, 2, false);
+    }
+    try testing.expectEqual(max_gaps, stream.pending_len);
+    try testing.expectEqual(@as(u16, 0), pool.free_count);
+
+    try testing.expectError(error.NoSpace, stream.onAck(4 + max_gaps * 4, 2, false));
+    try testing.expectEqual(max_gaps, stream.pending_len);
+
+    // Acknowledging the contiguous prefix absorbs everything and returns all nodes.
+    try stream.onAck(0, 4 + max_gaps * 4, false);
+    try testing.expectEqual(@as(usize, 0), stream.pending_len);
+    try testing.expectEqual(@as(u16, RangePool.capacity), pool.free_count);
 }
 
 test "RFC 9000 §13.3, a full lost table coalesces abutting losses before collapsing" {

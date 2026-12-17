@@ -16,6 +16,7 @@ const assert = std.debug.assert;
 const testing = std.testing;
 
 const FlowControl = @import("FlowControl.zig");
+const RangePool = @import("RangePool.zig");
 
 const ReceiveStream = @This();
 
@@ -57,13 +58,11 @@ pub const Stored = enum {
     backpressure,
 };
 
-const Range = struct {
-    start: u64,
-    end: u64,
-};
+const Range = RangePool.Range;
 
-/// How many disjoint out-of-order runs are tracked beyond the contiguous end.
-pub const pending_capacity = 256;
+/// How many disjoint out-of-order runs are stored inline per stream before
+/// spilling into the connection's shared `RangePool`.
+pub const pending_capacity = RangePool.inline_capacity;
 
 id: u64,
 state: State,
@@ -75,6 +74,9 @@ read_offset: u64,
 contiguous_end: u64,
 pending: [pending_capacity]Range,
 pending_len: usize,
+/// Optional connection-wide shared overflow pool attached by `Conn`.
+range_pool: ?*RangePool,
+overflow_head: u16,
 /// The highest byte offset received, contiguous or not.
 highest: u64,
 /// §4.1: the limit we last advertised, as an absolute offset.
@@ -104,6 +106,8 @@ pub fn init(id: u64, buffer: []u8, limit: u64) ReceiveStream {
         .contiguous_end = 0,
         .pending = undefined,
         .pending_len = 0,
+        .range_pool = null,
+        .overflow_head = RangePool.none,
         .highest = 0,
         .limit = limit,
         .window_size = limit,
@@ -120,6 +124,18 @@ pub fn init(id: u64, buffer: []u8, limit: u64) ReceiveStream {
 
 pub fn isTerminal(self: *const ReceiveStream) bool {
     return self.state == .data_read or self.state == .reset_read;
+}
+
+/// Attach the connection's shared overflow pool so heavy burst reordering can
+/// track up to `pending_capacity + RangePool.capacity` disjoint gaps.
+pub fn attachPool(self: *ReceiveStream, pool: *RangePool) void {
+    assert(self.overflow_head == RangePool.none);
+    self.range_pool = pool;
+}
+
+/// Return any overflow nodes held by this stream back to the shared pool.
+pub fn releasePool(self: *ReceiveStream) void {
+    RangePool.release(self.range_pool, &self.overflow_head, &self.pending_len);
 }
 
 /// Bytes the application may read now.
@@ -342,54 +358,24 @@ fn noteRange(self: *ReceiveStream, start: u64, end: u64) Error!void {
         self.absorb();
         return;
     }
-
-    var merged: [pending_capacity + 1]Range = undefined;
-    var count: usize = 0;
-    var inserted = false;
-    for (self.pending[0..self.pending_len]) |range| {
-        if (!inserted and range.start >= start) {
-            merged[count] = .{ .start = start, .end = end };
-            count += 1;
-            inserted = true;
-        }
-        merged[count] = range;
-        count += 1;
-    }
-    if (!inserted) {
-        merged[count] = .{ .start = start, .end = end };
-        count += 1;
-    }
-
-    // Coalesce abutting or overlapping runs before checking capacity so a
-    // frame that extends, duplicates, or bridges existing runs succeeds even
-    // when the table is full.
-    var kept: usize = 0;
-    for (merged[0..count]) |range| {
-        if (kept > 0 and range.start <= merged[kept - 1].end) {
-            merged[kept - 1].end = @max(merged[kept - 1].end, range.end);
-        } else {
-            merged[kept] = range;
-            kept += 1;
-        }
-    }
-    if (kept > self.pending.len) return error.TooManyGaps;
-    @memcpy(self.pending[0..kept], merged[0..kept]);
-    self.pending_len = kept;
+    RangePool.insert(
+        self.range_pool,
+        &self.pending,
+        &self.overflow_head,
+        &self.pending_len,
+        start,
+        end,
+    ) catch return error.TooManyGaps;
 }
 
 fn absorb(self: *ReceiveStream) void {
-    var consumed: usize = 0;
-    while (consumed < self.pending_len and self.pending[consumed].start <= self.contiguous_end) : (consumed += 1) {
-        if (self.pending[consumed].end > self.contiguous_end) {
-            self.contiguous_end = self.pending[consumed].end;
-        }
-    }
-    if (consumed == 0) return;
-    const remaining = self.pending_len - consumed;
-    if (remaining > 0) {
-        @memmove(self.pending[0..remaining], self.pending[consumed..self.pending_len]);
-    }
-    self.pending_len = remaining;
+    RangePool.absorb(
+        self.range_pool,
+        &self.pending,
+        &self.overflow_head,
+        &self.pending_len,
+        &self.contiguous_end,
+    );
 }
 
 test "RFC 9000 §3.2, in-order data is read and the stream ends cleanly" {
@@ -771,4 +757,32 @@ test "RFC 9000 §2.2, burst reordering up to pending_capacity reassembles cleanl
     }
     try testing.expectEqual(@as(usize, 0), stream.pending_len);
     try testing.expectEqual(@as(u64, pending_capacity * 4), stream.readable());
+}
+
+test "ReceiveStream: attached RangePool handles 264 disjoint gaps and frees nodes on absorb" {
+    var pool: RangePool = .init();
+    const max_gaps = pending_capacity + RangePool.capacity;
+    var ring: [(max_gaps + 1) * 4]u8 = undefined;
+    var stream: ReceiveStream = .init(0, &ring, ring.len);
+    stream.attachPool(&pool);
+
+    for (0..max_gaps) |i| {
+        const off: u64 = @as(u64, i) * 4 + 2;
+        try testing.expect((try stream.onData(off, "bb", false)) == .accepted);
+    }
+    try testing.expectEqual(max_gaps, stream.pending_len);
+    try testing.expectEqual(@as(u16, 0), pool.free_count);
+
+    // 265th disjoint gap fails atomically with TooManyGaps.
+    try testing.expectError(error.TooManyGaps, stream.onData(max_gaps * 4 + 2, "zz", false));
+    try testing.expectEqual(max_gaps, stream.pending_len);
+
+    // Filling the even gaps absorbs all 264 runs and returns every node to the pool.
+    for (0..max_gaps) |i| {
+        const off: u64 = @as(u64, i) * 4;
+        try testing.expect((try stream.onData(off, "aa", false)) == .accepted);
+    }
+    try testing.expectEqual(@as(usize, 0), stream.pending_len);
+    try testing.expectEqual(@as(u16, RangePool.capacity), pool.free_count);
+    try testing.expectEqual(@as(u64, max_gaps * 4), stream.readable());
 }

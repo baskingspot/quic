@@ -34,6 +34,7 @@ pub const Pacer = @import("Pacer.zig");
 pub const packet = @import("packet.zig");
 pub const packet_number = @import("packet_number.zig");
 pub const protection = @import("protection.zig");
+pub const RangePool = @import("RangePool.zig");
 pub const ReceiveStream = @import("ReceiveStream.zig");
 pub const Recovery = @import("Recovery.zig");
 pub const RecoveryDriver = @import("RecoveryDriver.zig");
@@ -65,6 +66,7 @@ test {
     _ = hkdf;
     _ = Pacer;
     _ = protection;
+    _ = RangePool;
     _ = Recovery;
     _ = RecoveryDriver;
     _ = packet;

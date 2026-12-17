@@ -7,6 +7,12 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- Shared per-connection `RangePool` for out-of-order stream byte ranges:
+  `ReceiveStream` and `SendStream` drop inline `pending_capacity` from 256 down
+  to 8 (128 B per stream) and spill into a single shared 256-node `RangePool`
+  (4.5 KiB) on `Conn`, keeping up to 264 simultaneous out-of-order gaps for
+  heavy jitter bursts while reclaiming per-stream memory on idle multiplexed
+  connections.
 - Optional sans-I/O QUIC keepalive `PING` timer in `Driver`, `io/Core`, and
   `io.Endpoint`: `keep_alive_ms` (default `0`, disabled) arms a 1-RTT `PING`
   deadline in `Driver.nextDeadline` / `Driver.advance` / `Driver.pollTransmit`
