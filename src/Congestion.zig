@@ -51,6 +51,17 @@ pub const Loss = struct {
     recovery_start: ?Duration = null,
 };
 
+/// Saved window state from the most recent loss cutback so spurious losses
+/// discovered later can restore the window and slow-start state.
+const UndoState = struct {
+    window: u64 = 0,
+    ssthresh: u64 = 0,
+    residue: u64 = 0,
+    prev_recovery_start: ?Duration = null,
+    cutback_at: Duration = 0,
+    lost_packets: u32 = 0,
+};
+
 max_datagram_size: u32,
 /// Bytes in flight, as reported by `onPacketSent`, `onPacketAcked` and
 /// `onPacketsLost`.
@@ -66,6 +77,8 @@ recovery_start: ?Duration = null,
 /// §7.3.3's increase carries its remainder so the window grows by exactly one
 /// datagram per window, rather than drifting low.
 residue: u64,
+/// Retained after recovery ends because spurious-loss ACKs may arrive later.
+undo: UndoState,
 
 /// A controller for a path with this maximum datagram size.
 pub fn init(max_datagram_size: u32) Congestion {
@@ -81,6 +94,7 @@ pub fn init(max_datagram_size: u32) Congestion {
         ),
         .ssthresh = std.math.maxInt(u64),
         .residue = 0,
+        .undo = .{},
     };
 }
 
@@ -154,14 +168,46 @@ pub fn onPacketsLost(
     now: Duration,
     persistent: bool,
 ) Loss {
+    return self.onPacketsLostCounted(lost_bytes, 1, largest_lost_sent_time, now, persistent);
+}
+
+/// Like `onPacketsLost`, recording how many in-flight packets were declared
+/// lost so `onSpuriousLoss` only undoes the cutback when every packet in the
+/// episode turns out to be spurious.
+pub fn onPacketsLostCounted(
+    self: *Congestion,
+    lost_bytes: u32,
+    lost_packets: u32,
+    largest_lost_sent_time: Duration,
+    now: Duration,
+    persistent: bool,
+) Loss {
     self.bytes_in_flight -|= lost_bytes;
 
     if (self.recovery_start) |start| {
         if (largest_lost_sent_time <= start) {
+            if (self.undo.lost_packets > 0) {
+                const after_prev = self.undo.prev_recovery_start == null or
+                    largest_lost_sent_time > self.undo.prev_recovery_start.?;
+                if (after_prev) self.undo.lost_packets +|= lost_packets;
+            }
             // §7.3.2: during a recovery period the window does not change in
             // response to new losses.
             return .{ .reduced = false, .recovery_start = start };
         }
+    }
+
+    if (persistent) {
+        self.undo = .{};
+    } else {
+        self.undo = .{
+            .window = self.window,
+            .ssthresh = self.ssthresh,
+            .residue = self.residue,
+            .prev_recovery_start = self.recovery_start,
+            .cutback_at = now,
+            .lost_packets = lost_packets,
+        };
     }
 
     // §7.3.2: "set the slow start threshold to half the value of the congestion
@@ -180,6 +226,28 @@ pub fn onPacketsLost(
     }
 
     return .{ .reduced = true, .recovery_start = self.recovery_start };
+}
+
+/// Report that a previously declared-lost packet was acknowledged late
+/// (reordered, not lost). Restores the pre-cutback window once every packet
+/// lost in that cutback episode has been accounted for as spurious.
+pub fn onSpuriousLoss(self: *Congestion, sent_time: Duration) bool {
+    if (self.undo.lost_packets == 0) return false;
+    if (sent_time > self.undo.cutback_at) return false;
+    if (self.undo.prev_recovery_start) |prev| {
+        if (sent_time <= prev) return false;
+    }
+    self.undo.lost_packets -= 1;
+    if (self.undo.lost_packets > 0) return false;
+
+    const saved = self.undo;
+    self.undo = .{};
+    if (self.window > saved.window) return false;
+    self.window = saved.window;
+    self.ssthresh = saved.ssthresh;
+    self.residue = saved.residue;
+    self.recovery_start = saved.prev_recovery_start;
+    return true;
 }
 
 test "RFC 9002 §7.2, the initial window and the floor" {
@@ -374,4 +442,31 @@ test "RFC 9002 §7.3.2, Recovery's loss event halves the window exactly once" {
     try testing.expect(cc.recovery_start == null);
     try testing.expectEqual(@as(u64, 6818), cc.window);
     try testing.expectEqual(@as(u64, 1200), cc.residue);
+}
+
+test "RFC 9002 §7.3, spurious loss undoes a false cutback only when all episode losses clear" {
+    const ms = Recovery.ms;
+    var cc: Congestion = .init(1200);
+    cc.window = 20_000;
+
+    // Two packets declared lost in one episode: window halves and exits slow start.
+    const loss = cc.onPacketsLostCounted(2400, 2, ms(10), ms(30), false);
+    try testing.expect(loss.reduced);
+    try testing.expectEqual(@as(u64, 10_000), cc.window);
+    try testing.expect(!cc.inSlowStart());
+
+    // First spurious loss leaves one packet still unrecovered: no undo yet.
+    try testing.expect(!cc.onSpuriousLoss(ms(10)));
+    try testing.expectEqual(@as(u64, 10_000), cc.window);
+
+    // Second spurious loss accounts for the entire episode: window and slow start restore.
+    try testing.expect(cc.onSpuriousLoss(ms(10)));
+    try testing.expectEqual(@as(u64, 20_000), cc.window);
+    try testing.expect(cc.inSlowStart());
+    try testing.expect(!cc.inRecovery());
+
+    // Persistent congestion cutbacks are never undone.
+    _ = cc.onPacketsLostCounted(1200, 1, ms(50), ms(100), true);
+    try testing.expect(!cc.onSpuriousLoss(ms(50)));
+    try testing.expectEqual(@as(u64, 2400), cc.window);
 }
