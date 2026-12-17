@@ -48,6 +48,7 @@ const seam = @import("handshake.zig");
 const packet = @import("packet.zig");
 const packet_number = @import("packet_number.zig");
 const protection = @import("protection.zig");
+const RangePool = @import("RangePool.zig");
 const ReceiveStream = @import("ReceiveStream.zig");
 const Recovery = @import("Recovery.zig");
 /// The caller's side of the timer, which only the tests here exercise: a
@@ -1193,6 +1194,8 @@ opened_local: StreamLimits,
 /// §4.6: how many streams the peer has permitted this endpoint to open, per
 /// direction, counting closed ones. MAX_STREAMS raises it and nothing lowers it.
 peer_max_streams: StreamLimits,
+/// Shared per-connection overflow pool for out-of-order stream byte ranges.
+range_pool: RangePool,
 
 /// Whether the connection is still at the address it was first used from.
 ///
@@ -1290,6 +1293,7 @@ pub fn init(config: Config) Conn {
         },
         .stream_table = .init(config.stream_slots),
         .streams = config.streams,
+        .range_pool = .init(),
         .receive_window = .initTuned(
             config.receive_limit,
             if (config.receive_window_max == 0)
@@ -2907,10 +2911,12 @@ pub fn openStream(self: *Conn, id: u64) Error!*Stream {
     const index = self.freeStream() orelse return error.StreamLimit;
     const entry = &self.streams[index];
     entry.send = SendStream.init(id, entry.send_buffer, self.send_streams.forOpening(id));
+    entry.send.attachPool(&self.range_pool);
     entry.halves = .send_only;
 
     if (stream_id.direction(id) == .bidi) {
         entry.recv = ReceiveStream.init(id, entry.recv_buffer, entry.recv_limit_bytes);
+        entry.recv.attachPool(&self.range_pool);
         entry.max_stream_data = .idle;
         entry.halves = .both;
         _ = try self.stream_table.open(id, &entry.send, &entry.recv);
@@ -2963,6 +2969,7 @@ pub fn joinStream(self: *Conn, id: u64) Error!*Stream {
     const existing = streamOf(slot);
     assert(existing.halves == .recv_only);
     existing.send = SendStream.init(id, existing.send_buffer, self.send_streams.bidi_local);
+    existing.send.attachPool(&self.range_pool);
     existing.halves = .both;
     slot.send = &existing.send;
     return existing;
@@ -2980,6 +2987,7 @@ fn streamFor(self: *Conn, id: u64) Error!*Stream {
     const index = self.freeStream() orelse return error.StreamLimit;
     const entry = &self.streams[index];
     entry.recv = ReceiveStream.init(id, entry.recv_buffer, entry.recv_limit_bytes);
+    entry.recv.attachPool(&self.range_pool);
     entry.max_stream_data = .idle;
     entry.halves = .recv_only;
     _ = try self.stream_table.open(id, null, &entry.recv);
@@ -3004,6 +3012,10 @@ pub fn closeStream(self: *Conn, id: u64) Error!void {
     // connection-level `consumedBytes` stays monotonic after the slot is freed.
     if (entry.canRecv()) {
         self.closed_consumed += entry.recv.highest;
+        entry.recv.releasePool();
+    }
+    if (entry.canSend()) {
+        entry.send.releasePool();
     }
 
     try self.stream_table.close(id);
