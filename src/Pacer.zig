@@ -24,10 +24,19 @@ const Pacer = @This();
 /// RFC 9002 §7.7: maximum packets allowed in a single unpaced burst.
 pub const max_burst_packets: u64 = Congestion.initial_window_packets;
 
-/// RFC 9002 §7.7: pacing rate gain (N = 1.25 = 5/4) so timer granularity does
-/// not under-utilize the congestion window.
+/// RFC 9002 §7.7: pacing rate gain (N = 1.25 = 5/4) in congestion avoidance so
+/// timer granularity does not under-utilize the congestion window.
 pub const rate_gain_num: u64 = 5;
 pub const rate_gain_den: u64 = 4;
+
+/// Slow-start pacing gain (N = 2.0) to match window doubling each RTT without
+/// lagging behind ACKs while keeping bursts bounded by `max_burst`.
+pub const slow_start_gain_num: u64 = 2;
+pub const slow_start_gain_den: u64 = 1;
+
+/// Floor on `srtt` used only to prevent division by zero on sub-microsecond
+/// loopback paths without throttling sub-millisecond LAN RTTs to 1 ms.
+pub const min_rtt: Duration = 10 * std.time.ns_per_us;
 
 max_datagram_size: u32,
 started: bool,
@@ -67,89 +76,177 @@ pub fn burstCap(self: *const Pacer, cwnd: u64) u64 {
     return @min(self.max_burst, @max(cwnd, self.max_datagram_size));
 }
 
-/// Nanoseconds required to pace `bytes` at `1.25 * cwnd / max(srtt, granularity)`.
+fn effectiveRtt(srtt: Duration) Duration {
+    return @max(srtt, min_rtt);
+}
+
+fn rateBytes(cwnd: u64, slow_start: bool) u64 {
+    if (slow_start) {
+        return @max(cwnd *| slow_start_gain_num / slow_start_gain_den, 1);
+    }
+    const mul = @mulWithOverflow(cwnd, rate_gain_num);
+    if (mul[1] == 0) {
+        return @max(mul[0] / rate_gain_den, 1);
+    }
+    const wide: u128 = (@as(u128, cwnd) * rate_gain_num) / rate_gain_den;
+    return @intCast(@max(@min(wide, math.maxInt(u64)), 1));
+}
+
+/// Nanoseconds required to pace `bytes` at `1.25 * cwnd / max(srtt, min_rtt)`.
 /// Uses ceiling division so waiting until `last_send + packetInterval(...)` is
 /// guaranteed to earn at least `bytes` on refill.
 pub fn packetInterval(bytes: u64, cwnd: u64, srtt: Duration) Duration {
+    return packetIntervalWithGain(bytes, cwnd, srtt, false);
+}
+
+pub fn packetIntervalWithGain(bytes: u64, cwnd: u64, srtt: Duration, slow_start: bool) Duration {
     if (bytes == 0) return 0;
-    const rtt: u128 = @max(srtt, Recovery.granularity);
-    const rate_bytes: u128 = @max((@as(u128, cwnd) * rate_gain_num) / rate_gain_den, 1);
-    const ns: u128 = (@as(u128, bytes) * rtt + rate_bytes - 1) / rate_bytes;
+    const rtt = effectiveRtt(srtt);
+    const rate = rateBytes(cwnd, slow_start);
+    const prod = @mulWithOverflow(bytes, rtt);
+    if (prod[1] == 0) {
+        const sum = @addWithOverflow(prod[0], rate - 1);
+        if (sum[1] == 0) return sum[0] / rate;
+    }
+    const ns: u128 = (@as(u128, bytes) * @as(u128, rtt) + @as(u128, rate) - 1) / @as(u128, rate);
     return @intCast(@min(ns, math.maxInt(Duration)));
 }
 
 /// Refill burst tokens up to `now` without losing sub-byte fractional time.
 pub fn refill(self: *Pacer, now: Duration, cwnd: u64, srtt: Duration) void {
+    self.refillWithGain(now, cwnd, srtt, false);
+}
+
+pub fn refillWithGain(self: *Pacer, now: Duration, cwnd: u64, srtt: Duration, slow_start: bool) void {
     const cap = self.burstCap(cwnd);
     if (!self.started) {
         self.tokens = @min(self.tokens, cap);
         return;
     }
     if (now <= self.last_send) return;
+    if (self.tokens >= cap and self.debt == 0) {
+        self.last_send = now;
+        return;
+    }
 
-    const elapsed: u128 = now - self.last_send;
-    const rtt: u128 = @max(srtt, Recovery.granularity);
-    const rate_bytes: u128 = @max((@as(u128, cwnd) * rate_gain_num) / rate_gain_den, 1);
-    const earned: u128 = (elapsed * rate_bytes) / rtt;
-    if (earned == 0) return;
+    const elapsed = now - self.last_send;
+    const rtt = effectiveRtt(srtt);
+    if (self.debt == 0 and elapsed >= rtt) {
+        self.tokens = cap;
+        self.last_send = now;
+        return;
+    }
 
-    const consumed_ns: Duration = @intCast(@min((earned * rtt) / rate_bytes, elapsed));
+    const rate = rateBytes(cwnd, slow_start);
+    var earned: u64 = 0;
+    var consumed_ns: Duration = 0;
+    const prod = @mulWithOverflow(elapsed, rate);
+    if (prod[1] == 0) {
+        earned = prod[0] / rtt;
+        if (earned == 0) return;
+        const back = @mulWithOverflow(earned, rtt);
+        consumed_ns = if (back[1] == 0)
+            @min(back[0] / rate, elapsed)
+        else
+            @intCast(@min((@as(u128, earned) * @as(u128, rtt)) / @as(u128, rate), elapsed));
+    } else {
+        const wide_earned: u128 = (@as(u128, elapsed) * @as(u128, rate)) / @as(u128, rtt);
+        if (wide_earned == 0) return;
+        if (wide_earned >= @as(u128, self.debt) + @as(u128, cap)) {
+            self.debt = 0;
+            self.tokens = cap;
+            self.last_send = now;
+            return;
+        }
+        earned = @intCast(wide_earned);
+        consumed_ns = @intCast(@min((wide_earned * @as(u128, rtt)) / @as(u128, rate), elapsed));
+    }
+
     if (earned <= self.debt) {
-        self.debt -= @intCast(earned);
+        self.debt -= earned;
         self.last_send += consumed_ns;
         return;
     }
 
-    const net: u128 = earned - self.debt;
+    const net = earned - self.debt;
     self.debt = 0;
-    if (@as(u128, self.tokens) + net >= cap) {
+    if (self.tokens +| net >= cap) {
         self.tokens = cap;
         self.last_send = now;
     } else {
-        self.tokens += @intCast(net);
+        self.tokens += net;
         self.last_send += consumed_ns;
     }
 }
 
 /// Earliest monotonic timestamp at which the next congestion-controlled packet
-/// may leave, given current time `now`. Returns null when at least one
-/// datagram of burst credit is available immediately.
+/// may leave, given current time `now`. Returns null when ready to send now.
 pub fn nextSendAt(self: *const Pacer, now: Duration, cwnd: u64, srtt: Duration) ?Duration {
+    return self.nextSendAtWithGain(now, cwnd, srtt, false);
+}
+
+pub fn nextSendAtWithGain(
+    self: *const Pacer,
+    now: Duration,
+    cwnd: u64,
+    srtt: Duration,
+    slow_start: bool,
+) ?Duration {
     var probe = self.*;
-    probe.refill(now, cwnd, srtt);
+    probe.refillWithGain(now, cwnd, srtt, slow_start);
     const min_send = probe.minSendBytes(cwnd);
     if (probe.tokens >= min_send) return null;
-    return probe.rawDeadline(cwnd, srtt);
+    return probe.rawDeadline(cwnd, srtt, slow_start, min_send);
 }
 
 /// Pending pacing deadline without consulting a current timestamp, for
-/// `Driver.nextDeadline()`. Returns null when at least one datagram of burst
-/// credit is currently available.
+/// `Driver.nextDeadline()`. Returns null when ready to send immediately.
 pub fn deadline(self: *const Pacer, cwnd: u64, srtt: Duration) ?Duration {
-    if (self.tokens >= self.minSendBytes(cwnd)) return null;
-    return self.rawDeadline(cwnd, srtt);
+    return self.deadlineWithGain(cwnd, srtt, false);
+}
+
+pub fn deadlineWithGain(self: *const Pacer, cwnd: u64, srtt: Duration, slow_start: bool) ?Duration {
+    const min_send = self.minSendBytes(cwnd);
+    if (self.tokens >= min_send) return null;
+    return self.rawDeadline(cwnd, srtt, slow_start, min_send);
 }
 
 fn minSendBytes(self: *const Pacer, cwnd: u64) u64 {
     return @min(@as(u64, self.max_datagram_size), self.burstCap(cwnd));
 }
 
-fn rawDeadline(self: *const Pacer, cwnd: u64, srtt: Duration) ?Duration {
+fn rawDeadline(
+    self: *const Pacer,
+    cwnd: u64,
+    srtt: Duration,
+    slow_start: bool,
+    threshold: u64,
+) ?Duration {
     if (!self.started) return null;
-    const min_send = self.minSendBytes(cwnd);
-    const needed = self.debt +| (min_send -| self.tokens);
-    return self.last_send +| packetInterval(needed, cwnd, srtt);
+    const needed = self.debt +| (threshold -| self.tokens);
+    return self.last_send +| packetIntervalWithGain(needed, cwnd, srtt, slow_start);
 }
 
 /// Record a congestion-controlled packet of `bytes` sent at `now`.
 pub fn onPacketSent(self: *Pacer, now: Duration, bytes: u32, cwnd: u64, srtt: Duration) void {
+    self.onPacketSentWithGain(now, bytes, cwnd, srtt, false);
+}
+
+pub fn onPacketSentWithGain(
+    self: *Pacer,
+    now: Duration,
+    bytes: u32,
+    cwnd: u64,
+    srtt: Duration,
+    slow_start: bool,
+) void {
     if (bytes == 0) return;
     if (!self.started) {
         self.started = true;
         self.last_send = now;
         self.tokens = @min(self.tokens, self.burstCap(cwnd));
     } else {
-        self.refill(now, cwnd, srtt);
+        self.refillWithGain(now, cwnd, srtt, slow_start);
     }
 
     if (bytes <= self.tokens) {
@@ -235,4 +332,31 @@ test "RFC 9002 §7.7, overspend carries debt into next send interval" {
     const due = pacer.nextSendAt(t0, cwnd, srtt).?;
     try testing.expectEqual(t0 + packetInterval(1280 + 780, cwnd, srtt), due);
     try testing.expectEqual(@as(?Duration, null), pacer.nextSendAt(due, cwnd, srtt));
+}
+
+// RFC 9002 §7.7 — sub-millisecond RTTs pace at the measured RTT (down to
+// `min_rtt`) rather than clamping to the 1 ms loss-detection granularity, and
+// slow start uses the 2.0x pacing gain.
+test "RFC 9002 §7.7, sub-millisecond RTT and slow-start gain pace faster without overflow" {
+    const cwnd: u64 = 128_000;
+    const lan_rtt: Duration = 300 * std.time.ns_per_us;
+    const ca_interval = packetIntervalWithGain(1280, cwnd, lan_rtt, false);
+    const ss_interval = packetIntervalWithGain(1280, cwnd, lan_rtt, true);
+    // At 300 us RTT and 128 KB cwnd: CA rate = 160 KB / 300 us -> 2.4 us/pkt;
+    // slow start rate = 256 KB / 300 us -> 1.5 us/pkt.
+    try testing.expectEqual(@as(Duration, 2_400), ca_interval);
+    try testing.expectEqual(@as(Duration, 1_500), ss_interval);
+
+    // Zero RTT floors at `min_rtt` rather than dividing by zero.
+    const zero_interval = packetIntervalWithGain(1280, cwnd, 0, false);
+    try testing.expectEqual(packetIntervalWithGain(1280, cwnd, min_rtt, false), zero_interval);
+
+    // Slow-start refill earns tokens at 2.0x and reaches ready at the exact deadline.
+    var pacer: Pacer = .init(1280);
+    const t0: Duration = 10_000_000_000;
+    for (0..10) |_| pacer.onPacketSentWithGain(t0, 1280, cwnd, lan_rtt, true);
+    const due = pacer.nextSendAtWithGain(t0, cwnd, lan_rtt, true).?;
+    try testing.expectEqual(t0 + ss_interval, due);
+    try testing.expect(pacer.nextSendAtWithGain(due - 1, cwnd, lan_rtt, true) != null);
+    try testing.expectEqual(@as(?Duration, null), pacer.nextSendAtWithGain(due, cwnd, lan_rtt, true));
 }

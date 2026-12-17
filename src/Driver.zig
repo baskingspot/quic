@@ -560,7 +560,12 @@ pub fn feed(
     if (self.conn.peer_max_streams.uni > prev_uni_credit) {
         self.events.push(.{ .stream_credit = .uni });
     }
-    self.pacer.refill(now, self.congestion.window, self.smoothedRtt());
+    self.pacer.refillWithGain(
+        now,
+        self.congestion.window,
+        self.smoothedRtt(),
+        self.congestion.inSlowStart(),
+    );
     self.settle(prev_streams);
 }
 
@@ -572,7 +577,12 @@ pub fn advance(self: *Driver, now: Duration, scratch: *Scratch) void {
     if (self.idleDeadline()) |deadline| {
         if (now >= deadline) return self.fail(error.IdleTimeout);
     }
-    self.pacer.refill(now, self.congestion.window, self.smoothedRtt());
+    self.pacer.refillWithGain(
+        now,
+        self.congestion.window,
+        self.smoothedRtt(),
+        self.congestion.inSlowStart(),
+    );
     const due = self.recovery.deadline(self.conn.recoveryOptions());
     if (due.kind != .none and !self.recoveryAffordable(due)) return;
     self.pollRecovery(now, scratch) catch |err| self.fail(err);
@@ -623,13 +633,27 @@ pub fn nextDeadline(self: *const Driver) ?Duration {
             at = if (at) |existing| @min(existing, ack_at) else ack_at;
         }
     }
-    const cc_cap = self.congestionPayloadCap();
-    if (cc_cap > 0 and self.hasCongestionControlledWork(cc_cap)) {
-        if (self.pacer.deadline(self.congestion.window, self.smoothedRtt())) |pace_at| {
+    if (self.pacer.deadlineWithGain(
+        self.congestion.window,
+        self.smoothedRtt(),
+        self.congestion.inSlowStart(),
+    )) |pace_at| {
+        const cc_cap = self.congestionPayloadCap();
+        if (cc_cap > 0 and self.hasCongestionControlledWork(cc_cap)) {
             at = if (at) |existing| @min(existing, pace_at) else pace_at;
         }
     }
     return at;
+}
+
+/// Whether the pacer currently lacks burst credit for another datagram, so
+/// refreshing the clock after a batch send may immediately unlock more work.
+pub fn isPacerBlocked(self: *const Driver) bool {
+    return self.pacer.deadlineWithGain(
+        self.congestion.window,
+        self.smoothedRtt(),
+        self.congestion.inSlowStart(),
+    ) != null;
 }
 
 /// Whether `pollTransmit` currently has a packet ready to emit without waiting
@@ -647,8 +671,13 @@ pub fn hasImmediateTransmit(self: *const Driver, now: Duration) bool {
 
     const cc_cap = self.congestionPayloadCap();
     if (cc_cap == 0) return false;
-    if (!self.hasCongestionControlledWork(cc_cap)) return false;
-    return self.pacer.nextSendAt(now, self.congestion.window, self.smoothedRtt()) == null;
+    if (self.pacer.nextSendAtWithGain(
+        now,
+        self.congestion.window,
+        self.smoothedRtt(),
+        self.congestion.inSlowStart(),
+    ) != null) return false;
+    return self.hasCongestionControlledWork(cc_cap);
 }
 
 fn hasCongestionControlledWork(self: *const Driver, cc_cap: u32) bool {
@@ -939,7 +968,12 @@ fn emitPendingClose(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) 
 fn pollOnePacket(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) Failure!?u32 {
     const cc_cap = self.congestionPayloadCap();
     const pacer_ready = cc_cap > 0 and
-        self.pacer.nextSendAt(now, self.congestion.window, self.smoothedRtt()) == null;
+        self.pacer.nextSendAtWithGain(
+            now,
+            self.congestion.window,
+            self.smoothedRtt(),
+            self.congestion.inSlowStart(),
+        ) == null;
 
     // 1. Queued crypto replay (Retry, loss, or PTO in Initial/Handshake space).
     if (self.pending_replay) |*replay| {
@@ -1014,7 +1048,13 @@ fn pollOnePacket(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) Fai
 
 fn notePacedSend(self: *Driver, now: Duration, length: u32) void {
     self.congestion.onPacketSent(length, true);
-    self.pacer.onPacketSent(now, length, self.congestion.window, self.smoothedRtt());
+    self.pacer.onPacketSentWithGain(
+        now,
+        length,
+        self.congestion.window,
+        self.smoothedRtt(),
+        self.congestion.inSlowStart(),
+    );
 }
 
 fn smoothedRtt(self: *const Driver) Duration {

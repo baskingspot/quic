@@ -980,6 +980,17 @@ pub const Space = struct {
     /// frame is built from (§19.3.1).
     fn record(self: *Space, pn: u64) void {
         assert(self.range_count <= range_capacity);
+        if (self.range_count == 0) {
+            self.ranges[0] = .{ .smallest = pn, .largest = pn };
+            self.range_count = 1;
+            return;
+        }
+        // In-order arrival (the common case): extend the newest range in place
+        // without copying or scanning the range table.
+        if (pn == self.ranges[0].largest + 1) {
+            self.ranges[0].largest = pn;
+            return;
+        }
         var buf: [range_capacity + 1]Range = undefined;
         var count: usize = 0;
         var inserted = false;
@@ -3472,9 +3483,11 @@ pub fn writeStreams(self: *Conn, packing: Packing) Error!?Packet {
 
     // Every offer is checked before any segment is taken, so an error cannot
     // leave one stream's cursor ahead of a packet that never left.
-    for (packing.offers) |offer| {
+    var first_entry: *Stream = undefined;
+    for (packing.offers, 0..) |offer, i| {
         const entry = self.stream(offer.stream_id) orelse return error.NotOpen;
         if (!entry.canSend()) return error.NotOpen;
+        if (i == 0) first_entry = entry;
     }
 
     // Two numbers bound the packet as a whole: the caller's budget and what the
@@ -3498,8 +3511,9 @@ pub fn writeStreams(self: *Conn, packing: Packing) Error!?Packet {
         .credit = self.send_window.available(),
         .frames_max = @min(stream_frames_per_packet, packing.written.len),
     };
-    for (packing.offers) |offer| {
-        try self.packOffer(&packer, offer, packing.written);
+    for (packing.offers, 0..) |offer, i| {
+        const entry = if (i == 0) first_entry else (self.stream(offer.stream_id) orelse unreachable);
+        try self.packOffer(&packer, entry, offer, packing.written);
         if (packer.stopped) break;
     }
 
@@ -3561,8 +3575,7 @@ const Packer = struct {
 
 /// Pack as much of one offer as fits: its lost runs first, then new bytes
 /// (§13.3), as one STREAM frame each, up to `offer.length` bytes in all.
-fn packOffer(self: *Conn, packer: *Packer, offer: Offer, written: []Written) Error!void {
-    const entry = self.stream(offer.stream_id) orelse unreachable;
+fn packOffer(self: *Conn, packer: *Packer, entry: *Stream, offer: Offer, written: []Written) Error!void {
     var given: u32 = 0;
     while (given < offer.length) {
         // Nothing sendable is finished with too, so an idle stream cannot hold
@@ -3657,11 +3670,14 @@ pub fn onMaxData(self: *Conn, limit: u64) void {
 /// is currently owed.
 pub fn hasFlowControlOwed(self: *Conn) bool {
     if (self.state != .open) return false;
-    if (self.maxDataOwed() != null) return true;
+    if (self.max_data_latest == .lost) return true;
+    var consumed: u64 = 0;
     for (self.stream_table.iterator()) |*slot| {
-        if (slot.recv == null) continue;
+        const recv = slot.recv orelse continue;
+        consumed += recv.read_offset;
         if (maxStreamDataOwed(streamOf(slot)) != null) return true;
     }
+    if (self.receive_window.nextLimit(consumed) != null) return true;
     if (self.maxStreamsOwed(.bidi) != null) return true;
     if (self.maxStreamsOwed(.uni) != null) return true;
     return false;
@@ -3684,24 +3700,38 @@ pub fn hasFlowControlOwed(self: *Conn) bool {
 /// frame is committed.
 pub fn flowControlOwed(self: *Conn, out: []frame.Frame, now: Duration) []frame.Frame {
     self.pin();
-    var count: usize = 0;
+    if (out.len == 0) return out[0..0];
     const rtt = self.loss.shared.rtt.smoothed;
 
-    if (self.maxDataOwedTuned(now, rtt)) |limit| {
-        if (count == out.len) return out[0..count];
-        out[count] = .{ .max_data = limit };
-        count += 1;
-    }
-
-    // §4.2: one frame per stream, in stream ID order, so two calls that see the
-    // same state build the same list in the same places.
+    // Walk open streams once to both total `consumed` for MAX_DATA and collect
+    // per-stream MAX_STREAM_DATA frames, keeping MAX_DATA at index 0 if owed.
+    var consumed: u64 = 0;
+    var stream_count: usize = 0;
+    const reserve_data = out.len > 1;
+    const stream_start: usize = if (reserve_data) 1 else 0;
     for (self.stream_table.iterator()) |*slot| {
-        if (slot.recv == null) continue;
+        const recv = slot.recv orelse continue;
+        consumed += recv.read_offset;
         const entry = streamOf(slot);
         const limit = maxStreamDataOwedTuned(entry, now, rtt) orelse continue;
-        if (count == out.len) break;
-        out[count] = .{ .max_stream_data = .{ .stream_id = entry.recv.id, .maximum = limit } };
-        count += 1;
+        if (stream_start + stream_count < out.len) {
+            out[stream_start + stream_count] = .{
+                .max_stream_data = .{ .stream_id = entry.recv.id, .maximum = limit },
+            };
+            stream_count += 1;
+        }
+    }
+
+    const data_limit = self.maxDataOwedTunedFor(consumed, now, rtt);
+    var count: usize = 0;
+    if (data_limit) |limit| {
+        out[0] = .{ .max_data = limit };
+        count = 1 + if (reserve_data) stream_count else 0;
+    } else if (stream_count > 0) {
+        if (reserve_data) {
+            @memmove(out[0..stream_count], out[1 .. 1 + stream_count]);
+        }
+        count = stream_count;
     }
 
     // §4.6: freed streams are credit the peer may have again. The two
@@ -3715,18 +3745,10 @@ pub fn flowControlOwed(self: *Conn, out: []frame.Frame, now: Duration) []frame.F
     return out[0..count];
 }
 
-/// The MAX_DATA limit owed: a raise the reads made due, or the current limit
-/// again when the newest MAX_DATA was lost (§13.3).
-fn maxDataOwed(self: *Conn) ?u64 {
-    if (self.receive_window.nextLimit(self.consumedBytes())) |limit| return limit;
-    if (self.max_data_latest == .lost) return self.receive_window.limit;
-    return null;
-}
-
 /// The same with the RTT autotune applied at `now`. A lost frame is repeated
 /// with the current limit and does not move the autotune clock.
-fn maxDataOwedTuned(self: *Conn, now: Duration, rtt: Duration) ?u64 {
-    if (self.receive_window.nextLimitTuned(self.consumedBytes(), now, rtt)) |limit| return limit;
+fn maxDataOwedTunedFor(self: *const Conn, consumed: u64, now: Duration, rtt: Duration) ?u64 {
+    if (self.receive_window.nextLimitTuned(consumed, now, rtt)) |limit| return limit;
     if (self.max_data_latest == .lost) return self.receive_window.limit;
     return null;
 }
