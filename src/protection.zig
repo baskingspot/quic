@@ -28,12 +28,13 @@
 
 const std = @import("std");
 const crypto = std.crypto;
-const backend = @import("crypto");
 const Aes128 = crypto.core.aes.Aes128;
 const ChaCha20Ietf = crypto.stream.chacha.ChaCha20IETF;
 const assert = std.debug.assert;
 const mem = std.mem;
 const testing = std.testing;
+
+const backend = @import("crypto");
 
 const hkdf = @import("hkdf.zig");
 const packet_number = @import("packet_number.zig");
