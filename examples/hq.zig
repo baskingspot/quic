@@ -1377,3 +1377,137 @@ test "two connections share a socket, one closes, and a third reuses its core" {
     try testing.expectError(error.ConnectionClosed, server_one.openStream(io, .bidi));
     server_one.close(io);
 }
+
+// RFC 9000 §8.2 & §9.3 — real UDP loopback NAT source-port rebinding mid-query:
+// a client and server complete a handshake and first stream through a UDP NAT
+// relay, the relay rebinds the client's visible source port to a fresh UDP
+// socket mid-stream, and the in-flight request/response completes cleanly after
+// server PATH_CHALLENGE / client PATH_RESPONSE validation.
+const NatRelay = struct {
+    io: Io,
+    server_addr: Io.net.IpAddress,
+    client_addr: Io.net.IpAddress,
+    front: Io.net.Socket,
+    back_a: Io.net.Socket,
+    back_b: Io.net.Socket,
+    rebound: std.atomic.Value(bool) = .init(false),
+
+    fn runFront(self: *NatRelay) Io.Cancelable!void {
+        var buf: [2048]u8 = undefined;
+        while (true) {
+            const msg = self.front.receive(self.io, &buf) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => return,
+            };
+            if (!msg.from.eql(&self.client_addr)) continue;
+            const out_sock = if (self.rebound.load(.acquire)) &self.back_b else &self.back_a;
+            out_sock.send(self.io, &self.server_addr, msg.data) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => return,
+            };
+        }
+    }
+
+    fn runBack(self: *NatRelay, sock: *Io.net.Socket) Io.Cancelable!void {
+        var buf: [2048]u8 = undefined;
+        while (true) {
+            const msg = sock.receive(self.io, &buf) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => return,
+            };
+            self.front.send(self.io, &self.client_addr, msg.data) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => return,
+            };
+        }
+    }
+};
+
+test "RFC 9000 §9.3, mid-stream UDP NAT source-port rebinding succeeds over loopback" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const any: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+
+    const server_sock = try any.bind(io, .{ .mode = .dgram, .protocol = .udp });
+    const server_addr = server_sock.address;
+    try test_server.listen(testing.allocator, .{
+        .io = io,
+        .socket = server_sock,
+        .certificate = @embedFile("tls_server_crt"),
+        .key = @embedFile("tls_server_key"),
+        .alpn = &.{alpn},
+        .parameters = parameters,
+    });
+    defer test_server.deinit(io);
+
+    const client_sock = try any.bind(io, .{ .mode = .dgram, .protocol = .udp });
+    var relay: NatRelay = .{
+        .io = io,
+        .server_addr = server_addr,
+        .client_addr = client_sock.address,
+        .front = try any.bind(io, .{ .mode = .dgram, .protocol = .udp }),
+        .back_a = try any.bind(io, .{ .mode = .dgram, .protocol = .udp }),
+        .back_b = try any.bind(io, .{ .mode = .dgram, .protocol = .udp }),
+    };
+    defer {
+        relay.front.close(io);
+        relay.back_a.close(io);
+        relay.back_b.close(io);
+    }
+
+    var relay_group: Io.Group = .init;
+    try relay_group.concurrent(io, NatRelay.runFront, .{&relay});
+    try relay_group.concurrent(io, NatRelay.runBack, .{ &relay, &relay.back_a });
+    try relay_group.concurrent(io, NatRelay.runBack, .{ &relay, &relay.back_b });
+    defer relay_group.cancel(io);
+
+    var serving = try io.concurrent(serveEchoConnection, .{io});
+    defer _ = serving.cancel(io) catch {};
+
+    const connection = try test_client.connect(testing.allocator, .{
+        .io = io,
+        .socket = client_sock,
+        .peer = relay.front.address,
+        .alpn = &.{alpn},
+        .trust = .insecure,
+        .parameters = parameters,
+    });
+    defer test_client.deinit(io);
+
+    // Stream 1 on original NAT port (back_a).
+    const s1 = try connection.openStream(io, .bidi);
+    try writeAll(s1, io, "first-port");
+    try s1.shutdown(io, .send);
+    var response: [64]u8 = undefined;
+    try testing.expectEqualStrings("first-port", try readAll(s1, io, &response));
+    s1.close(io);
+
+    // Open stream 2, write first half on back_a, then rebind NAT to back_b mid-stream!
+    const s2 = try connection.openStream(io, .bidi);
+    try writeAll(s2, io, "mid-");
+    relay.rebound.store(true, .release);
+    try writeAll(s2, io, "rebind-ok");
+    try s2.shutdown(io, .send);
+    try testing.expectEqualStrings("mid-rebind-ok", try readAll(s2, io, &response));
+    s2.close(io);
+
+    connection.close(io);
+    try serving.await(io);
+}
+
+fn serveEchoConnection(io: Io) !void {
+    const connection = try test_server.accept(io);
+    defer connection.close(io);
+    while (true) {
+        const stream = connection.acceptStream(io) catch |err| switch (err) {
+            error.ConnectionClosed => return,
+            else => return err,
+        };
+        defer stream.close(io);
+        var buf: [64]u8 = undefined;
+        const payload = try readAll(stream, io, &buf);
+        try writeAll(stream, io, payload);
+        try stream.shutdown(io, .send);
+    }
+}

@@ -7,6 +7,19 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- RFC 9000 §8.2 & §9.3 passive NAT rebinding and path validation in
+  `quic.Driver` and `quic-io`: both clients and servers answer incoming
+  `PATH_CHALLENGE` frames with padded `PATH_RESPONSE` frames on the challenge
+  path (§8.2.2); confirmed servers accept authenticated 1-RTT non-probing
+  packets from a new source address with the highest packet number seen,
+  migrate the active peer address while retaining cwnd/RTT for same-IP port
+  rebinding and resetting congestion state on IP change (§9.3.3), enforce a
+  3x anti-amplification budget on the unvalidated path (§9.3.1), send padded
+  `PATH_CHALLENGE` probes with `3 * PTO` abandonment fallback to the previous
+  validated address (§8.2.4), and silently drop unauthenticated foreign
+  datagrams. `Socket` and `Core` forward foreign datagrams on established
+  server connections to `Driver` and transmit alternate-path responses to
+  `Transmit.dest`.
 - Faster initial receive-window autotune ramp and `MAX_DATA` coalescing:
   `Conn.onStreamFrame` seeds the first autotune epoch via
   `ReceiveStream.noteDataReceived` and `FlowControl.noteDataReceived` when

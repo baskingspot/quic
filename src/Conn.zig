@@ -881,6 +881,10 @@ pub const Opened = struct {
     /// and two endpoints that acknowledge each other's acknowledgments keep
     /// each other's idle timers alive forever.
     ack_eliciting: bool,
+    /// §9.1: true when the packet carried at least one non-probing frame (any
+    /// frame other than PADDING, PATH_CHALLENGE, PATH_RESPONSE, or
+    /// NEW_CONNECTION_ID).
+    non_probing: bool,
     /// The frames the machine did not act on, in wire order, borrowed from
     /// `payload`. CRYPTO frames went to the driver, STREAM, RESET_STREAM, and
     /// STOP_SENDING frames to their stream, MAX_DATA, MAX_STREAM_DATA, and
@@ -1799,6 +1803,7 @@ fn finish(
     var count: usize = 0;
     var stream_count: usize = 0;
     var ack_eliciting = false;
+    var non_probing = false;
     while (!cursor.atEnd()) {
         const start = cursor.pos;
         const parsed_frame = try frame.read(&cursor);
@@ -1808,6 +1813,10 @@ fn finish(
         switch (parsed_frame) {
             .padding, .ack, .connection_close => {},
             else => ack_eliciting = true,
+        }
+        switch (parsed_frame) {
+            .padding, .path_challenge, .path_response, .new_connection_id => {},
+            else => non_probing = true,
         }
         switch (parsed_frame) {
             // §12.4 Table 3: these frames are application-space only. The
@@ -1883,6 +1892,7 @@ fn finish(
         .streams = stream_events[0..stream_count],
         .payload = raw.payload,
         .ack_eliciting = ack_eliciting,
+        .non_probing = non_probing,
     };
 }
 

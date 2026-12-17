@@ -233,7 +233,7 @@ fn receiveTask(self: *Socket) Io.Cancelable!void {
             try self.mutex.lock(self.io);
             defer self.mutex.unlock(self.io);
             switch (self.route(&message.from, message.data)) {
-                .deliver => |connection| connection.onDatagramDeferred(message.data, &wakes),
+                .deliver => |connection| connection.onDatagramFromDeferred(&message.from, message.data, &wakes),
                 .accept => if (self.handler) |handler| handler.accept(handler.context, &message.from, message.data),
                 .drop => {},
                 .stop => return,
@@ -305,9 +305,15 @@ fn route(self: *Socket, from: *const Io.net.IpAddress, data: []const u8) Routed 
     if (self.destinationId(data)) |id| {
         if (self.routes.get(keyOf(id))) |connection| {
             if (connection.phase == .closed) return .drop;
-            // §9: a datagram from another address starts a migration this layer
-            // cannot validate, so it is dropped rather than followed.
-            if (!from.eql(&connection.peer)) return .drop;
+            // §9.3: an established server connection accepts datagrams from a
+            // new peer address so `Driver` can authenticate them and run §8.2
+            // path validation for NAT rebinding / passive migration. Clients
+            // and handshaking connections still drop foreign sources.
+            if (!from.eql(&connection.peer) and
+                (!self.allow_accept or connection.phase != .established))
+            {
+                return .drop;
+            }
             return .{ .deliver = connection };
         }
     }
