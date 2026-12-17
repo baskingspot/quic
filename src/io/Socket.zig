@@ -52,9 +52,14 @@ const CidContext = struct {
     }
 };
 
-/// Destination connection ID to connection, for every live connection on this
-/// socket. Capacity is twice the maximum, so probing stays under half full.
-pub const Routes = stdx.bounded_array_hash_map.Custom(u64, *Core, CidContext, 2 * max_connections);
+/// Destination connection ID to connection, for every active CID across all
+/// live connections on this socket (up to `max_local_cids` per connection).
+pub const Routes = stdx.bounded_array_hash_map.Custom(
+    u64,
+    *Core,
+    CidContext,
+    max_connections * quic.Driver.max_local_cids,
+);
 
 /// The endpoint's connection lifecycle callbacks, invoked with `mutex` held.
 pub const Handler = struct {
@@ -282,11 +287,26 @@ pub fn register(self: *Socket, connection: *Core, id: []const u8) void {
 /// A connection ID as the table's key: its bytes, low first, zero-padded to
 /// eight. Every ID on a socket is the same width, so the padding is only the
 /// difference between that width and a word.
-fn keyOf(id: []const u8) u64 {
+pub fn keyOf(id: []const u8) u64 {
     assert(id.len <= 8);
     var bytes: [8]u8 = @splat(0);
     @memcpy(bytes[0..id.len], id);
     return std.mem.readInt(u64, &bytes, .little);
+}
+
+/// Register an additional local connection ID issued via `NEW_CONNECTION_ID`
+/// without changing the live connection count. `mutex` must be held.
+pub fn registerAlias(self: *Socket, connection: *Core, id: []const u8) ?u64 {
+    if (id.len != self.id_len) return null;
+    const value = keyOf(id);
+    if (self.routes.get(value) != null) return null;
+    self.routes.put(value, connection) catch return null;
+    return value;
+}
+
+/// Remove a previously registered alias connection ID. `mutex` must be held.
+pub fn unregisterAlias(self: *Socket, key: u64) void {
+    _ = self.routes.swapRemove(key);
 }
 
 /// Drop a connection's entry. Idempotent, and `mutex` must be held.

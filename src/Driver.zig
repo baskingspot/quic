@@ -163,11 +163,41 @@ pub const Slot = struct {
     };
 };
 
+/// Maximum simultaneously active local connection IDs per connection
+/// (sequence 0 from the handshake plus up to 3 spare CIDs issued via
+/// `NEW_CONNECTION_ID`, bounded by the peer's `active_connection_id_limit`).
+pub const max_local_cids: usize = 4;
+
+/// One locally issued connection ID tracked for `NEW_CONNECTION_ID` issuance,
+/// loss retransmission (§13.3), and `RETIRE_CONNECTION_ID` retirement (§5.1).
+pub const LocalCid = struct {
+    sequence: u64,
+    len: u8,
+    active: bool,
+    owed: bool,
+    bytes: [max_peer_id_len]u8,
+    reset_token: [16]u8,
+
+    pub const empty: LocalCid = .{
+        .sequence = 0,
+        .len = 0,
+        .active = false,
+        .owed = false,
+        .bytes = @splat(0),
+        .reset_token = @splat(0),
+    };
+
+    pub fn slice(self: *const LocalCid) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
 /// One driver-composed control frame tracked against its packet number for loss
 /// retransmission (§13.3).
 pub const Entry = union(enum) {
     reset_stream: u64,
     stop_sending: u64,
+    new_connection_id: u64,
 };
 
 pub const Record = struct {
@@ -397,6 +427,10 @@ pending_probe: ?PendingProbe,
 pending_path_response: ?PendingPathResponse,
 path_validation: ?PathValidation,
 path_challenge_seq: u32,
+local_cids: [max_local_cids]LocalCid,
+next_local_cid_seq: u64,
+active_local_cids: u8,
+owe_local_cids: u8,
 events: EventQueue,
 
 /// Initialize in place. `recovery` borrows `self.recovery_spaces`, so `Driver`
@@ -439,6 +473,10 @@ pub fn init(self: *Driver, options: Options) void {
         .pending_path_response = null,
         .path_validation = null,
         .path_challenge_seq = 0,
+        .local_cids = @splat(LocalCid.empty),
+        .next_local_cid_seq = 0,
+        .active_local_cids = 0,
+        .owe_local_cids = 0,
         .events = EventQueue.empty,
     };
     self.recovery = .init(options.loss.shared, &self.recovery_spaces);
@@ -490,6 +528,10 @@ pub fn reset(self: *Driver, loss: Conn.Loss) void {
     self.pending_path_response = null;
     self.path_validation = null;
     self.path_challenge_seq = 0;
+    self.local_cids = @splat(LocalCid.empty);
+    self.next_local_cid_seq = 0;
+    self.active_local_cids = 0;
+    self.owe_local_cids = 0;
     self.events.clear();
     self.recovery_spaces = .{ &loss.spaces[0], &loss.spaces[1], &loss.spaces[2] };
     self.recovery = .init(loss.shared, &self.recovery_spaces);
@@ -511,6 +553,20 @@ pub fn begin(
     self.conn.* = .init(config);
     self.phase = .handshaking;
     self.received_at = now;
+    self.local_cids = @splat(LocalCid.empty);
+    self.owe_local_cids = 0;
+    if (config.source_connection_id.len > 0 and config.source_connection_id.len <= max_peer_id_len) {
+        self.local_cids[0].sequence = 0;
+        self.local_cids[0].len = @intCast(config.source_connection_id.len);
+        self.local_cids[0].active = true;
+        self.local_cids[0].owed = false;
+        @memcpy(self.local_cids[0].bytes[0..config.source_connection_id.len], config.source_connection_id);
+        self.active_local_cids = 1;
+        self.next_local_cid_seq = 1;
+    } else {
+        self.active_local_cids = 0;
+        self.next_local_cid_seq = 0;
+    }
     if (first) |data| self.feed(now, null, data, scratch);
 }
 
@@ -792,7 +848,7 @@ fn hasCongestionControlledWork(self: *const Driver, cc_cap: u32) bool {
     if (unsent_handshake) return true;
     if (self.conn.role == .server and
         (!self.conn.confirmation_sent or self.conn.confirmation == .lost)) return true;
-    if (self.owe_control > 0) return true;
+    if (self.owe_control > 0 or self.owe_local_cids > 0) return true;
     if (self.conn.hasFlowControlOwed()) return true;
     for (self.conn.stream_table.iterator()) |slot| {
         const send = slot.send orelse continue;
@@ -1235,6 +1291,18 @@ fn pollControl(
     cap: u32,
     scratch: *Scratch,
 ) Failure!?u32 {
+    if (self.owe_local_cids > 0) {
+        for (&self.local_cids) |*cid| {
+            if (!cid.active or !cid.owed) continue;
+            if (!self.appHasRoom()) return null;
+            const len = try self.sealOwed(.{ .new_connection_id = cid.sequence }, now, out, cap, scratch);
+            if (len) |n| {
+                cid.owed = false;
+                self.owe_local_cids -= 1;
+                return n;
+            }
+        }
+    }
     if (self.owe_control == 0) return null;
     for (self.storage.slots, self.conn.streams, 0..) |*slot, *entry, index| {
         if (!entry.isOpen()) continue;
@@ -1274,6 +1342,7 @@ fn needsOwed(self: *Driver, owed: Entry) Failure!bool {
             const entry = self.conn.stream(id) orelse break :blk false;
             break :blk entry.canRecv() and entry.recv.stop_sending_code != null;
         },
+        .new_connection_id => |seq| self.findLocalCid(seq) != null,
     };
 }
 
@@ -1407,8 +1476,10 @@ fn onPacket(
                 }
             }
         },
+        .retire_connection_id => |seq| self.onLocalCidRetired(seq),
         else => {},
     };
+    if (self.phase == .established) self.replenishLocalCids();
 
     // RFC 9000 §9.3: passive migration / NAT rebinding on a confirmed server.
     // Only a non-probing 1-RTT packet with the highest packet number seen so
@@ -1577,7 +1648,7 @@ fn onAcked(self: *Driver, id: Conn.SpaceId, packets: []const Recovery.SentPacket
                     if (!stream.canSend() or stream.send.state != .reset_sent) break :reset_blk;
                     stream.send.onResetAcked() catch unreachable;
                 },
-                .stop_sending => {},
+                .stop_sending, .new_connection_id => {},
             }
             self.storage.records[index] = Record.empty;
             self.active_records -= 1;
@@ -1666,7 +1737,86 @@ fn settle(self: *Driver, prev_streams: usize) void {
 pub fn noteEstablished(self: *Driver) void {
     if (self.phase != .handshaking or !self.isEstablished()) return;
     self.phase = .established;
+    self.replenishLocalCids();
     self.events.push(.established);
+}
+
+fn findLocalCid(self: *Driver, sequence: u64) ?*LocalCid {
+    for (&self.local_cids) |*cid| {
+        if (cid.active and cid.sequence == sequence) return cid;
+    }
+    return null;
+}
+
+fn findFreeLocalCid(self: *Driver) ?*LocalCid {
+    for (&self.local_cids) |*cid| {
+        if (!cid.active) return cid;
+    }
+    return null;
+}
+
+fn onLocalCidRetired(self: *Driver, sequence: u64) void {
+    const cid = self.findLocalCid(sequence) orelse return;
+    if (cid.owed) {
+        cid.owed = false;
+        self.owe_local_cids -= 1;
+    }
+    cid.* = LocalCid.empty;
+    self.active_local_cids -= 1;
+    self.replenishLocalCids();
+}
+
+/// RFC 9000 §5.1.1: maintain spare local connection IDs up to the peer's
+/// `active_connection_id_limit` (capped at `max_local_cids`) once the
+/// handshake is confirmed and peer transport parameters exist.
+fn replenishLocalCids(self: *Driver) void {
+    const scid = self.conn.source_connection_id;
+    if (scid.len == 0 or scid.len > max_peer_id_len) return;
+    if (!self.conn.handshakeConfirmed()) return;
+    if (self.conn.app == null) return;
+    const peer = self.conn.peer orelse return;
+    const target: usize = @intCast(@min(peer.active_connection_id_limit, max_local_cids));
+    while (self.active_local_cids < target) {
+        const slot = self.findFreeLocalCid() orelse break;
+        const seq = self.next_local_cid_seq;
+        slot.* = LocalCid.empty;
+        slot.sequence = seq;
+        slot.len = @intCast(scid.len);
+        slot.active = true;
+        slot.owed = true;
+        self.deriveLocalCid(seq, slot.bytes[0..scid.len], &slot.reset_token);
+        self.conn.noteIssuedConnectionId(seq);
+        self.next_local_cid_seq += 1;
+        self.active_local_cids += 1;
+        self.owe_local_cids += 1;
+    }
+}
+
+fn deriveLocalCid(self: *const Driver, sequence: u64, cid_out: []u8, token_out: *[16]u8) void {
+    const key: [16]u8 = self.conn.app_keys.receive_secret[0..16].*;
+    const seq_bytes = mem.toBytes(sequence);
+    var offset: usize = 0;
+    var chunk_index: u8 = 0;
+    while (offset < cid_out.len) : (chunk_index += 1) {
+        var mac = std.crypto.auth.siphash.SipHash64(2, 4).init(&key);
+        mac.update("cid");
+        mac.update(&[_]u8{chunk_index});
+        mac.update(self.conn.source_connection_id);
+        mac.update(&seq_bytes);
+        var digest: [8]u8 = undefined;
+        mac.final(&digest);
+        const take = @min(digest.len, cid_out.len - offset);
+        @memcpy(cid_out[offset..][0..take], digest[0..take]);
+        offset += take;
+    }
+    inline for (0..2) |half| {
+        var mac = std.crypto.auth.siphash.SipHash64(2, 4).init(&key);
+        mac.update("srt");
+        mac.update(&[_]u8{@intCast(half)});
+        mac.update(self.conn.source_connection_id);
+        mac.update(&seq_bytes);
+        mac.final(token_out[half * 8 ..][0..8]);
+    }
 }
 
 pub fn isEstablished(self: *const Driver) bool {
@@ -1720,15 +1870,23 @@ fn padded(self: *const Driver, id: Conn.SpaceId, writer: *const Writer, buf: []u
 }
 
 fn reowe(self: *Driver, owed: Entry) void {
-    const id = switch (owed) {
-        .reset_stream => |value| value,
-        .stop_sending => |value| value,
-    };
-    const stream = self.conn.stream(id) orelse return;
-    const index = self.indexOf(stream);
     switch (owed) {
-        .reset_stream => self.setOweReset(index),
-        .stop_sending => self.setOweStop(index),
+        .new_connection_id => |seq| {
+            const cid = self.findLocalCid(seq) orelse return;
+            if (!cid.owed) {
+                cid.owed = true;
+                self.owe_local_cids += 1;
+            }
+            return;
+        },
+        .reset_stream => |id| {
+            const stream = self.conn.stream(id) orelse return;
+            self.setOweReset(self.indexOf(stream));
+        },
+        .stop_sending => |id| {
+            const stream = self.conn.stream(id) orelse return;
+            self.setOweStop(self.indexOf(stream));
+        },
     }
 }
 
@@ -1736,6 +1894,16 @@ fn rewrite(self: *Driver, writer: *Writer, entry: Entry) Failure!bool {
     return switch (entry) {
         .reset_stream => |id| writeReset(writer, self.conn.stream(id) orelse return false),
         .stop_sending => |id| writeStop(writer, self.conn.stream(id) orelse return false),
+        .new_connection_id => |seq| blk: {
+            const cid = self.findLocalCid(seq) orelse break :blk false;
+            try frame.write(writer, .{ .new_connection_id = .{
+                .sequence = cid.sequence,
+                .retire_prior_to = 0,
+                .connection_id = cid.slice(),
+                .reset_token = cid.reset_token,
+            } });
+            break :blk true;
+        },
     };
 }
 
@@ -2232,7 +2400,7 @@ const TestPair = struct {
             .idle_timeout_ms = idle_ms,
             .max_ack_delay_ms = TransportParameters.default_max_ack_delay,
             .pool = null,
-            .peer_streams = .{ .bidi = 2, .uni = 0 },
+            .peer_streams = .{ .bidi = @intCast(peer_bidi), .uni = 0 },
         });
 
         var c_cfg = Conn.clientConfig(&self.orig_dcid, &self.client_cid, c_loss);
@@ -2598,6 +2766,8 @@ test "Driver: slow start growth and exact in-flight accounting" {
     try testing.expect(pair.client_driver.congestion.inSlowStart());
 
     try pair.pump(t0);
+    // Flush delayed 1-RTT ACK for the post-confirmation NEW_CONNECTION_ID.
+    try pair.pump(t0 + Recovery.ms(30));
     // All Initial/Handshake packets are acked or discarded; nothing leaked in flight.
     try testing.expectEqual(@as(u64, 0), pair.client_driver.congestion.bytes_in_flight);
     try testing.expectEqual(
@@ -2721,24 +2891,26 @@ test "Driver: loss halves cwnd into recovery and exits to congestion avoidance" 
     const t0: Duration = 30_000_000_000;
     try pair.init(5_000, 2, t0);
     try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
 
     const h = try pair.client_driver.tryOpenStream(.bidi);
     var sc = pair.scratch();
     var pkts: [4][TestPair.max_dg]u8 = undefined;
     var lens: [4]u32 = undefined;
 
+    const send_base = t0 + Recovery.ms(30);
     for (0..4) |i| {
         _ = try pair.client_driver.writeStream(h, "chunk");
-        const tx = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(1 + i), &pkts[i], &sc)).?;
+        const tx = (try pair.client_driver.pollTransmit(send_base + Recovery.ms(1 + i), &pkts[i], &sc)).?;
         lens[i] = tx.len;
     }
 
     const before_loss_window = pair.client_driver.congestion.window;
     // Drop packet 0; deliver packets 1, 2, 3 so packet threshold (3) declares packet 0 lost.
     for (1..4) |i| {
-        pair.server_driver.feed(t0 + Recovery.ms(10 + i), TestPair.client_addr, pkts[i][0..lens[i]], &sc);
+        pair.server_driver.feed(send_base + Recovery.ms(10 + i), TestPair.client_addr, pkts[i][0..lens[i]], &sc);
     }
-    const ack_t = t0 + Recovery.ms(50);
+    const ack_t = send_base + Recovery.ms(50);
     var out: [TestPair.max_dg]u8 = undefined;
     while (try pair.server_driver.pollTransmit(ack_t, &out, &sc)) |stx| {
         pair.client_driver.feed(ack_t, TestPair.server_addr, out[0..stx.len], &sc);
@@ -3138,4 +3310,225 @@ test "Driver: reordered old-port packet ignored, IP change resets cwnd, timeout 
     pair.server_driver.advance(abandon_at, &sc);
     try testing.expect(pair.server_driver.path_validation == null);
     try testing.expect(pair.server_driver.peer.eql(TestPair.client_addr));
+}
+
+// RFC 9000 §5.1.1 & §5.1.2 — after handshake confirmation, Driver issues spare
+// NEW_CONNECTION_ID frames up to min(peer.active_connection_id_limit, max_local_cids),
+// replenishes on RETIRE_CONNECTION_ID, ignores duplicate retirements, and issues
+// nothing when using a zero-length local connection ID.
+test "Driver: issues spare NEW_CONNECTION_ID up to peer limit and replenishes on RETIRE_CONNECTION_ID" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 110_000_000_000;
+    try pair.init(60_000, 2, t0);
+    // Advertise active_connection_id_limit = 4 on the server side so the client
+    // issues 3 spare CIDs (sequences 1, 2, 3) alongside handshake sequence 0.
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+
+    // Default peer active_connection_id_limit is 2: sequence 0 + 1 spare (seq 1).
+    try testing.expectEqual(@as(u8, 2), pair.client_driver.active_local_cids);
+    try testing.expectEqual(@as(u64, 2), pair.client_driver.next_local_cid_seq);
+    try testing.expectEqual(@as(u8, 0), pair.client_driver.owe_local_cids);
+    const seq1 = pair.client_driver.findLocalCid(1) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u8, 8), seq1.len);
+    try testing.expect(!mem.eql(u8, &pair.client_cid, seq1.slice()));
+    const zero_token: [16]u8 = @splat(0);
+    try testing.expect(!mem.eql(u8, &zero_token, &seq1.reset_token));
+
+    // Raise peer limit to 4 and replenish: client issues sequences 2 and 3.
+    pair.client_driver.conn.peer.?.active_connection_id_limit = 4;
+    pair.client_driver.replenishLocalCids();
+    try testing.expectEqual(@as(u8, 4), pair.client_driver.active_local_cids);
+    try testing.expectEqual(@as(u8, 2), pair.client_driver.owe_local_cids);
+
+    // Inspect transmitted NEW_CONNECTION_ID frames on the server side.
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    var received_seqs: [4]u64 = @splat(0);
+    var received_count: usize = 0;
+    while (try pair.client_driver.pollTransmit(t0 + Recovery.ms(35), &out, &sc)) |tx| {
+        const opened = try pair.server_driver.conn.feed(
+            out[0..tx.len],
+            sc.plaintext,
+            sc.frames,
+            sc.stream_events,
+            sc.events,
+            t0 + Recovery.ms(35),
+        );
+        for (opened.frames) |f| switch (f) {
+            .new_connection_id => |ncid| {
+                try testing.expectEqual(@as(u64, 0), ncid.retire_prior_to);
+                try testing.expectEqual(@as(usize, 8), ncid.connection_id.len);
+                received_seqs[received_count] = ncid.sequence;
+                received_count += 1;
+            },
+            else => {},
+        };
+    }
+    try testing.expectEqual(@as(usize, 2), received_count);
+    try testing.expectEqual(@as(u64, 2), received_seqs[0]);
+    try testing.expectEqual(@as(u64, 3), received_seqs[1]);
+
+    // Server retires sequence 0 -> client retires it and immediately queues seq 4.
+    var retire_buf: [16]u8 = undefined;
+    var rw: Writer = .init(&retire_buf);
+    try frame.write(&rw, .{ .retire_connection_id = 0 });
+    const retire_len = try pair.server_driver.conn.writeFrames(
+        .app,
+        rw.written(),
+        &out,
+        .data(t0 + Recovery.ms(40)),
+    );
+    pair.client_driver.feed(t0 + Recovery.ms(41), TestPair.server_addr, out[0..retire_len], &sc);
+    try testing.expect(pair.client_driver.findLocalCid(0) == null);
+    try testing.expect(pair.client_driver.findLocalCid(4) != null);
+    try testing.expectEqual(@as(u8, 4), pair.client_driver.active_local_cids);
+    try testing.expectEqual(@as(u8, 1), pair.client_driver.owe_local_cids);
+
+    // Duplicate RETIRE_CONNECTION_ID(0) is ignored idempotently without issuing seq 5.
+    const dup_len = try pair.server_driver.conn.writeFrames(
+        .app,
+        rw.written(),
+        &out,
+        .data(t0 + Recovery.ms(42)),
+    );
+    pair.client_driver.feed(t0 + Recovery.ms(43), TestPair.server_addr, out[0..dup_len], &sc);
+    try testing.expectEqual(@as(u64, 5), pair.client_driver.next_local_cid_seq);
+    try testing.expectEqual(@as(u8, 4), pair.client_driver.active_local_cids);
+
+    // Zero-length local CID must never issue NEW_CONNECTION_ID (RFC 9000 §5.1.1).
+    pair.client_driver.conn.source_connection_id = &.{};
+    pair.client_driver.active_local_cids = 0;
+    pair.client_driver.owe_local_cids = 0;
+    pair.client_driver.replenishLocalCids();
+    try testing.expectEqual(@as(u8, 0), pair.client_driver.active_local_cids);
+    try testing.expectEqual(@as(u8, 0), pair.client_driver.owe_local_cids);
+}
+
+// RFC 9000 §13.3 — when a packet carrying NEW_CONNECTION_ID is declared lost,
+// Driver retransmits the identical sequence, connection ID, and reset token.
+test "Driver: retransmits lost NEW_CONNECTION_ID with identical bytes and reset token" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 120_000_000_000;
+    try pair.init(60_000, 2, t0);
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+
+    // Trigger issuance of sequence 2 by retiring sequence 0 on the client.
+    pair.client_driver.onLocalCidRetired(0);
+    const issued = pair.client_driver.findLocalCid(2) orelse return error.TestUnexpectedResult;
+    const expected_cid: [8]u8 = issued.bytes[0..8].*;
+    const expected_token: [16]u8 = issued.reset_token;
+
+    var sc = pair.scratch();
+    var dropped: [TestPair.max_dg]u8 = undefined;
+    // Transmit NEW_CONNECTION_ID(2) and drop it on the wire.
+    const drop_tx = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(40), &dropped, &sc)).?;
+    try testing.expect(drop_tx.len > 0);
+    try testing.expectEqual(@as(u8, 0), pair.client_driver.owe_local_cids);
+
+    // Send 3 subsequent stream packets and deliver them to trigger packet-threshold loss.
+    const h = try pair.client_driver.tryOpenStream(.bidi);
+    var out: [TestPair.max_dg]u8 = undefined;
+    for (0..3) |i| {
+        _ = try pair.client_driver.writeStream(h, "pad");
+        const tx = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(41 + i), &out, &sc)).?;
+        pair.server_driver.feed(t0 + Recovery.ms(42 + i), TestPair.client_addr, out[0..tx.len], &sc);
+    }
+    // Deliver server ACK -> client marks NEW_CONNECTION_ID(2) lost and re-owes it.
+    while (try pair.server_driver.pollTransmit(t0 + Recovery.ms(80), &out, &sc)) |stx| {
+        pair.client_driver.feed(t0 + Recovery.ms(81), TestPair.server_addr, out[0..stx.len], &sc);
+    }
+    try testing.expectEqual(@as(u8, 1), pair.client_driver.owe_local_cids);
+
+    // Next client transmit carries the exact same NEW_CONNECTION_ID(2).
+    const retry_tx = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(82), &out, &sc)).?;
+    const opened = try pair.server_driver.conn.feed(
+        out[0..retry_tx.len],
+        sc.plaintext,
+        sc.frames,
+        sc.stream_events,
+        sc.events,
+        t0 + Recovery.ms(83),
+    );
+    var matched = false;
+    for (opened.frames) |f| switch (f) {
+        .new_connection_id => |ncid| {
+            try testing.expectEqual(@as(u64, 2), ncid.sequence);
+            try testing.expectEqual(@as(u64, 0), ncid.retire_prior_to);
+            try testing.expectEqualSlices(u8, &expected_cid, ncid.connection_id);
+            try testing.expectEqualSlices(u8, &expected_token, &ncid.reset_token);
+            matched = true;
+        },
+        else => {},
+    };
+    try testing.expect(matched);
+}
+
+// RFC 9000 §5.1 & §9.5 — on NAT source-port rebinding, a peer that validates the
+// rebound path using the client's spare CID (sequence 1) and retires sequence 0
+// succeeds cleanly and receives a fresh replacement CID (sequence 2).
+test "Driver: NAT rebinding with peer switching to spare local CID and retiring sequence 0" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 130_000_000_000;
+    try pair.init(60_000, 2, t0);
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+
+    // Grab the spare CID (seq 1) the client issued to the server.
+    const spare = pair.client_driver.findLocalCid(1) orelse return error.TestUnexpectedResult;
+    var spare_cid_copy: [8]u8 = spare.bytes[0..8].*;
+
+    // Open a stream before rebinding.
+    const h = try pair.client_driver.tryOpenStream(.bidi);
+    _ = try pair.client_driver.writeStream(h, "before");
+    try pair.pump(t0 + Recovery.ms(35));
+    const sh = (try pair.server_driver.acceptStream()) orelse return error.TestUnexpectedResult;
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("before", buf[0..try pair.server_driver.readStream(sh, &buf)]);
+
+    // Simulate NAT source-port rebinding; peer switches its DCID to client's spare CID (seq 1)
+    // when sending PATH_CHALLENGE on the rebound path, matching RFC 9000 §9.5 peers.
+    const rebound: Address = .ip4(.{ 127, 0, 0, 1 }, 52222);
+    pair.server_driver.conn.destination_connection_id = &spare_cid_copy;
+
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    _ = try pair.client_driver.writeStream(h, "rebound-data");
+    const c_tx = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(40), &out, &sc)).?;
+    pair.server_driver.feed(t0 + Recovery.ms(41), rebound, out[0..c_tx.len], &sc);
+
+    // Server sends PATH_CHALLENGE addressed to client's spare CID (seq 1).
+    const chal_tx = (try pair.server_driver.pollTransmit(t0 + Recovery.ms(42), &out, &sc)).?;
+    try testing.expect(chal_tx.dest.eql(rebound));
+    try testing.expectEqualSlices(u8, &spare_cid_copy, out[1..9]);
+
+    // Client opens packet addressed to spare CID (seq 1) and echoes padded PATH_RESPONSE.
+    pair.client_driver.feed(t0 + Recovery.ms(43), TestPair.server_addr, out[0..chal_tx.len], &sc);
+    const resp_tx = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(43), &out, &sc)).?;
+    try testing.expect(resp_tx.len >= Conn.min_initial_datagram);
+    pair.server_driver.feed(t0 + Recovery.ms(44), rebound, out[0..resp_tx.len], &sc);
+    try testing.expect(pair.server_driver.path_validation == null);
+
+    // Peer retires sequence 0 -> client retires seq 0 and emits fresh seq 2.
+    var rbuf: [16]u8 = undefined;
+    var rw: Writer = .init(&rbuf);
+    try frame.write(&rw, .{ .retire_connection_id = 0 });
+    const rlen = try pair.server_driver.conn.writeFrames(.app, rw.written(), &out, .data(t0 + Recovery.ms(45)));
+    pair.client_driver.feed(t0 + Recovery.ms(46), TestPair.server_addr, out[0..rlen], &sc);
+    try testing.expect(pair.client_driver.findLocalCid(0) == null);
+    try testing.expect(pair.client_driver.findLocalCid(2) != null);
+    try testing.expectEqual(@as(u8, 1), pair.client_driver.owe_local_cids);
+
+    // Server replies on the rebound path using spare CID (seq 1) and client receives it.
+    try testing.expectEqualStrings("rebound-data", buf[0..try pair.server_driver.readStream(sh, &buf)]);
+    _ = try pair.server_driver.writeStream(sh, "ack-on-spare-cid");
+    while (try pair.server_driver.pollTransmit(t0 + Recovery.ms(47), &out, &sc)) |stx| {
+        try testing.expectEqualSlices(u8, &spare_cid_copy, out[1..9]);
+        pair.client_driver.feed(t0 + Recovery.ms(48), TestPair.server_addr, out[0..stx.len], &sc);
+    }
+    try testing.expectEqualStrings("ack-on-spare-cid", buf[0..try pair.client_driver.readStream(h, &buf)]);
 }

@@ -1123,6 +1123,10 @@ bytes_sent: u64,
 /// §6.2.1 of RFC 9002: a client that has not seen its peer validate its address
 /// keeps its PTO backoff across acknowledgments. The machine flips this when it
 /// processes a Handshake packet (§8.1); the caller flips it for a token.
+/// RFC 9000 §5.1.1: count of local connection ID sequence numbers issued so
+/// far (`0..issued_cids - 1`). Starts at 1 for non-empty `source_connection_id`
+/// (sequence 0 from the handshake), 0 for zero-length CIDs.
+issued_cids: u64,
 /// §8.1: whether this server has validated the client's address (always true
 /// for a client). Gates the 3× anti-amplification budget.
 peer_address_validated: bool,
@@ -1250,6 +1254,7 @@ pub fn init(config: Config) Conn {
         .grease_outbound = config.grease_outbound,
         .destination_connection_id = config.destination_connection_id,
         .source_connection_id = config.source_connection_id,
+        .issued_cids = if (config.source_connection_id.len > 0) 1 else 0,
         .loss = config.loss,
         .token = config.token,
         .retry_storage = config.retry_storage,
@@ -3270,11 +3275,16 @@ fn onStreamsBlocked(_: *Conn, space: SpaceId, value: frame.MaxStreams) Error!voi
     if (value.maximum > max_streams) return error.StreamCountTooLarge;
 }
 
+/// Record that this endpoint has issued a local connection ID with `sequence`
+/// via `NEW_CONNECTION_ID` (§5.1.1), allowing the peer to retire it later.
+pub fn noteIssuedConnectionId(self: *Conn, sequence: u64) void {
+    assert(self.source_connection_id.len > 0);
+    if (sequence >= self.issued_cids) self.issued_cids = sequence + 1;
+}
+
 /// §19.16: a RETIRE_CONNECTION_ID must name a sequence number this endpoint
-/// sent the peer. This build never sends NEW_CONNECTION_ID, so it has issued
-/// exactly one: sequence 0, the connection ID the handshake named. Retiring
-/// sequence 0 is valid and goes to the caller; anything above it was never
-/// issued and is PROTOCOL_VIOLATION.
+/// sent the peer. Any sequence >= `issued_cids` was never issued and is
+/// PROTOCOL_VIOLATION.
 ///
 /// An endpoint that provided a zero-length connection ID to its peer cannot
 /// have that ID retired at all, which the same section makes a connection
@@ -3283,7 +3293,7 @@ fn onRetireConnectionId(self: *Conn, space: SpaceId, sequence: u64) Error!void {
     // §12.4: RETIRE_CONNECTION_ID belongs to the application space.
     if (space != .app) return error.WrongFrameSpace;
     if (self.source_connection_id.len == 0) return error.ProtocolViolation;
-    if (sequence != 0) return error.ProtocolViolation;
+    if (sequence >= self.issued_cids) return error.ProtocolViolation;
 }
 
 /// §19.7: a client receives NEW_TOKEN to use on a later connection, so it is
@@ -12066,6 +12076,29 @@ test "RFC 9000 §19.16, RETIRE_CONNECTION_ID for a sequence never issued is PROT
     try testing.expectError(
         error.WrongFrameSpace,
         f.feedFrame(&f.client, &f.server, .handshake, .{ .retire_connection_id = 0 }),
+    );
+}
+
+test "RFC 9000 §5.1.1 & §19.16, noteIssuedConnectionId extends valid RETIRE_CONNECTION_ID bounds" {
+    var f: FrameFixture = .{};
+    f.init();
+
+    // Before issuing sequence 1, retiring 1 is PROTOCOL_VIOLATION.
+    try testing.expectError(
+        error.ProtocolViolation,
+        f.feedFrame(&f.client, &f.server, .app, .{ .retire_connection_id = 1 }),
+    );
+    // Issuing sequence 1 permits retiring 1 while sequence 2 remains rejected.
+    f.server.noteIssuedConnectionId(1);
+    const opened = try f.feedFrame(&f.client, &f.server, .app, .{ .retire_connection_id = 1 });
+    try testing.expectEqual(@as(usize, 1), opened.frames.len);
+    switch (opened.frames[0]) {
+        .retire_connection_id => |sequence| try testing.expectEqual(@as(u64, 1), sequence),
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectError(
+        error.ProtocolViolation,
+        f.feedFrame(&f.client, &f.server, .app, .{ .retire_connection_id = 2 }),
     );
 }
 
