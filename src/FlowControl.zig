@@ -94,15 +94,35 @@ pub fn tunedWindow(self: *const FlowControl, now: u64, rtt: u64) u64 {
     return tuned(self.window, self.max_window, self.last_update, now, rtt);
 }
 
+/// Record the start of the first autotuning epoch when data first arrives, so
+/// the first organic MAX_DATA update can double immediately when the initial
+/// window is consumed quickly.
+pub fn noteDataReceived(self: *FlowControl, now: u64) void {
+    if (self.last_update == null) self.last_update = now;
+}
+
 /// `nextLimit` with the window autotune applied at send time. The caller must
 /// commit the result with `commitLimit` once the frame is sealed.
 pub fn nextLimitTuned(self: *const FlowControl, consumed: u64, now: u64, rtt: u64) ?u64 {
+    return self.nextLimitTunedWithFloor(consumed, now, rtt, 0);
+}
+
+/// Like `nextLimitTuned`, also honoring a lower bound `min_window` (such as
+/// 1.5x a stream window growing in the same flight) so MAX_DATA can coalesce
+/// with the MAX_STREAM_DATA that triggered the growth.
+pub fn nextLimitTunedWithFloor(
+    self: *const FlowControl,
+    consumed: u64,
+    now: u64,
+    rtt: u64,
+    min_window: u64,
+) ?u64 {
     assert(consumed <= self.used);
     assert(self.limit >= consumed);
-    // The threshold belongs to the window the peer is using now. Autotuning
-    // changes the target only after that window has actually been consumed.
-    if (!updateDue(self.limit, consumed, self.window)) return null;
-    const next_window = self.tunedWindow(now, rtt);
+    const effective = @min(@max(self.window, min_window), self.max_window);
+    if (!updateDue(self.limit, consumed, effective)) return null;
+    const tuned_win = tuned(self.window, self.max_window, self.last_update, now, rtt);
+    const next_window = @max(tuned_win, effective);
     const target = consumed + next_window;
     if (target <= self.limit) return null;
     return target;
@@ -273,6 +293,24 @@ test "RFC 9000 §4.2, a stream window raise keeps the connection window above 1.
     try testing.expectEqual(@as(u64, 1500), flow.window);
     flow.ensureWindowLowerBound(10_000);
     try testing.expectEqual(@as(u64, 8000), flow.window);
+}
+
+test "RFC 9000 §4.2, noteDataReceived and nextLimitTunedWithFloor double on first raise and coalesce 1.5x floor" {
+    var flow: FlowControl = .initTuned(1000, 8000);
+    flow.noteDataReceived(1_000);
+    try flow.onStreamProgress(1000);
+
+    // With epoch started on first data, consuming a quarter window within 2 RTTs
+    // doubles immediately on the first organic raise.
+    const doubled = flow.nextLimitTuned(250, 1_050, 100) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 2_250), doubled);
+
+    // Even before a quarter of the old window is consumed, a larger stream floor
+    // (min_window = 3000) makes MAX_DATA due immediately so it coalesces with
+    // the growing MAX_STREAM_DATA.
+    const coalesced = flow.nextLimitTunedWithFloor(100, 1_050, 100, 3_000) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 3_100), coalesced);
 }
 
 test "RFC 9000 §4.1, a sender stops at the connection limit and ignores a smaller one" {
