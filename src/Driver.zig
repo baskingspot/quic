@@ -169,6 +169,10 @@ pub const Record = struct {
 pub const Buffers = struct {
     send: []u8,
     recv: []u8,
+    /// The initial receive-window limit advertised for the stream. Zero uses
+    /// `recv.len`, which disables autotuning beyond the initial window. A
+    /// smaller value lets the receive window grow up to `recv.len`.
+    recv_limit: u64,
 };
 
 /// Optional buffer pool callbacks for on-demand stream buffer allocation.
@@ -403,7 +407,7 @@ pub fn reset(self: *Driver, loss: Conn.Loss) void {
     for (self.storage.streams) |*entry| {
         if (entry.send_buffer.len > 0) {
             if (self.pool) |pool| {
-                pool.destroy(pool.context, .{ .send = entry.send_buffer, .recv = entry.recv_buffer });
+                pool.destroy(pool.context, .{ .send = entry.send_buffer, .recv = entry.recv_buffer, .recv_limit = 0 });
             }
         }
         entry.* = Conn.Stream.empty;
@@ -1440,14 +1444,16 @@ fn place(entry: *Conn.Stream, buffers: Buffers) void {
     assert(entry.send_buffer.len == 0);
     assert(buffers.send.len > 0);
     assert(buffers.recv.len > 0);
+    const initial = if (buffers.recv_limit == 0) buffers.recv.len else buffers.recv_limit;
+    assert(initial <= buffers.recv.len);
     entry.send_buffer = buffers.send;
     entry.recv_buffer = buffers.recv;
-    entry.recv_limit_bytes = buffers.recv.len;
+    entry.recv_limit_bytes = initial;
 }
 
 fn disarm(entry: *Conn.Stream) Buffers {
     assert(!entry.isOpen());
-    const buffers: Buffers = .{ .send = entry.send_buffer, .recv = entry.recv_buffer };
+    const buffers: Buffers = .{ .send = entry.send_buffer, .recv = entry.recv_buffer, .recv_limit = 0 };
     entry.* = Conn.Stream.empty;
     return buffers;
 }
@@ -2044,4 +2050,17 @@ test "Driver: bounded pending-open queue drains on credit and fails on close" {
     pair.server_driver.close(0);
     try pair.pump(t0 + Recovery.ms(2));
     try testing.expectError(error.ConnectionClosed, pair.client_driver.tryOpenStream(.bidi));
+}
+
+test "Driver.Buffers.recv_limit separates the initial window from the ring ceiling" {
+    var entry: Conn.Stream = Conn.Stream.empty;
+    var send: [8]u8 = undefined;
+    var recv: [64]u8 = undefined;
+    place(&entry, .{ .send = &send, .recv = &recv, .recv_limit = 16 });
+    try testing.expectEqual(@as(u64, 16), entry.recv_limit_bytes);
+    try testing.expectEqual(@as(usize, 64), entry.recv_buffer.len);
+
+    var full_entry: Conn.Stream = Conn.Stream.empty;
+    place(&full_entry, .{ .send = &send, .recv = &recv, .recv_limit = 0 });
+    try testing.expectEqual(@as(u64, 64), full_entry.recv_limit_bytes);
 }

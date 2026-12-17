@@ -15,6 +15,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 const testing = std.testing;
 
+const FlowControl = @import("FlowControl.zig");
+
 const ReceiveStream = @This();
 
 pub const State = enum {
@@ -77,6 +79,16 @@ pending_len: usize,
 highest: u64,
 /// §4.1: the limit we last advertised, as an absolute offset.
 limit: u64,
+/// §4.2: the size of the receive window this endpoint keeps ahead of
+/// `read_offset`. It starts at the advertised limit's window and grows up to
+/// `max_window` when the application consumes it quickly enough.
+window_size: u64,
+/// The largest window the caller's ring can hold. Autotuning never grows past
+/// this; a ring larger than the initial limit is the caller's choice.
+max_window: u64,
+/// Monotonic time of the last organic MAX_STREAM_DATA raise, for the RTT
+/// heuristic. Zero means no raise has been sent yet.
+last_update: ?u64,
 /// The final size, once a FIN or a RESET_STREAM tells us (§4.5).
 final_size: ?u64 = null,
 reset_code: ?u64 = null,
@@ -94,6 +106,12 @@ pub fn init(id: u64, buffer: []u8, limit: u64) ReceiveStream {
         .pending_len = 0,
         .highest = 0,
         .limit = limit,
+        .window_size = limit,
+        // The ring bounds growth when it can hold the window. A ring smaller
+        // than the initial limit cannot grow and keeps the stream's existing
+        // backpressure behavior.
+        .max_window = @max(limit, buffer.len),
+        .last_update = null,
         .final_size = null,
         .reset_code = null,
         .stop_sending_code = null,
@@ -109,19 +127,20 @@ pub fn readable(self: *const ReceiveStream) u64 {
     return self.contiguous_end - self.read_offset;
 }
 
-/// §4.1: the limit this receiver is willing to enforce. Advertising less than
-/// what the ring holds wastes it; advertising more cannot be buffered.
+/// §4.2: the limit this receiver is willing to enforce. Advertising less than
+/// what the ring can hold is how a small initial window leaves room for
+/// autotuning; advertising more cannot be buffered.
 pub fn window(self: *const ReceiveStream) u64 {
-    return self.read_offset + self.buffer.len;
+    return self.read_offset + self.window_size;
 }
 
 /// §4.2: the limit to put in a MAX_STREAM_DATA frame, or null when the peer
 /// already has enough credit.
 ///
-/// The raise is held back until the credit left is under half the ring. Sending
-/// on every read call would spend a frame per call, and waiting for the peer to
-/// hit the limit would stall it: half a ring is the point where the peer still
-/// has room to send while the frame is in flight.
+/// The raise is held back until a quarter of the window has been consumed.
+/// Sending on every read call would spend a frame per call, and waiting for the
+/// peer to hit the limit would stall it: a quarter window is the point where
+/// the peer still has room to send while the frame is in flight.
 pub fn nextMaxStreamData(self: *const ReceiveStream) ?u64 {
     if (self.state != .recv) return null;
 
@@ -129,12 +148,49 @@ pub fn nextMaxStreamData(self: *const ReceiveStream) ?u64 {
     // read position can never be past it.
     assert(self.limit >= self.read_offset);
 
+    if (!updateDue(self.limit, self.read_offset, self.window_size)) return null;
     const target = self.window();
     if (target <= self.limit) return null;
-
-    const credit = self.limit - self.read_offset;
-    if (credit >= self.buffer.len / 2) return null;
     return target;
+}
+
+/// `nextMaxStreamData` with the window autotune applied at send time. The
+/// caller must commit the result with `commitMaxStreamData` once the frame is
+/// sealed.
+pub fn nextMaxStreamDataTuned(self: *const ReceiveStream, now: u64, rtt: u64) ?u64 {
+    if (self.state != .recv) return null;
+    assert(self.limit >= self.read_offset);
+    if (!updateDue(self.limit, self.read_offset, self.window_size)) return null;
+    const next_window = self.tunedWindow(now, rtt);
+    const target = self.read_offset + next_window;
+    if (target <= self.limit) return null;
+    return target;
+}
+
+/// The window target for an organic raise at `now`.
+pub fn tunedWindow(self: *const ReceiveStream, now: u64, rtt: u64) u64 {
+    return FlowControl.tuned(
+        self.window_size,
+        self.max_window,
+        self.last_update,
+        now,
+        rtt,
+    );
+}
+
+/// §4.2: a MAX_STREAM_DATA carrying `limit` was sealed at `now`.
+pub fn commitMaxStreamData(self: *ReceiveStream, limit: u64, now: u64) void {
+    if (limit <= self.limit) return;
+    assert(limit >= self.read_offset);
+    self.limit = limit;
+    self.window_size = @min(limit - self.read_offset, self.max_window);
+    self.last_update = now;
+}
+
+fn updateDue(limit: u64, read_offset: u64, window_size: u64) bool {
+    const available = limit - read_offset;
+    const threshold = window_size - window_size / 4;
+    return available <= threshold;
 }
 
 /// Take a STREAM frame's payload.
@@ -167,10 +223,15 @@ pub fn onData(self: *ReceiveStream, offset: u64, data: []const u8, fin: bool) Er
         if (self.final_size.? > self.limit) return error.FlowControl;
     }
 
-    // A frame inside the advertised window always fits a ring that is as large
-    // as the window. A caller that advertised more than it can hold gets
-    // backpressure, not an error, and the stream stays exactly as it was.
-    if (data.len > 0 and end > self.window()) return .backpressure;
+    // A frame inside the advertised window always fits the ring, which is at
+    // least as large as the maximum window. A caller that advertised more than
+    // it can hold gets backpressure, not an error, and the stream stays exactly
+    // as it was.
+    if (data.len > 0 and end > self.read_offset and
+        end - self.read_offset > self.buffer.len)
+    {
+        return .backpressure;
+    }
 
     if (data.len > 0) {
         self.store(offset, data);
@@ -435,6 +496,48 @@ test "RFC 9000 §4.2, the receiver owes a MAX_STREAM_DATA after the application 
     // Ten bytes freed, so the new limit is ten bytes further on.
     try testing.expectEqual(@as(?u64, 10 + 16), stream.nextMaxStreamData());
     try testing.expectEqual(@as(u64, 26), stream.window());
+}
+
+test "RFC 9000 §4.2, the stream receive window autotunes within the ring" {
+    var ring: [256]u8 = undefined;
+    var stream: ReceiveStream = .init(0, &ring, 64);
+    _ = try stream.onData(0, &@as([64]u8, @splat(0x61)), false);
+    var out: [64]u8 = undefined;
+    _ = try stream.readInto(out[0..16]);
+
+    // The first organic raise only records the clock and keeps the window.
+    const first = stream.nextMaxStreamDataTuned(1_000, 100) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 80), first);
+    stream.commitMaxStreamData(first, 1_000);
+    try testing.expectEqual(@as(u64, 64), stream.window_size);
+    _ = try stream.onData(64, &@as([16]u8, @splat(0x62)), false);
+    _ = try stream.readInto(out[0..16]);
+
+    // Another raise within two RTTs doubles the window.
+    const second = stream.nextMaxStreamDataTuned(1_050, 100) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 160), second);
+    stream.commitMaxStreamData(second, 1_050);
+    try testing.expectEqual(@as(u64, 128), stream.window_size);
+    _ = try stream.onData(80, &@as([80]u8, @splat(0x63)), false);
+    _ = try stream.readInto(out[0..32]);
+
+    // The next quick raise doubles again, then stops at the ring capacity.
+    const third = stream.nextMaxStreamDataTuned(1_100, 100) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 320), third);
+    stream.commitMaxStreamData(third, 1_100);
+    try testing.expectEqual(@as(u64, 256), stream.window_size);
+    _ = try stream.onData(160, &@as([160]u8, @splat(0x64)), false);
+    _ = try stream.readInto(out[0..64]);
+
+    // A slow raise leaves the window at the ring maximum.
+    const capped = stream.nextMaxStreamDataTuned(2_000, 100) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 384), capped);
+    stream.commitMaxStreamData(capped, 2_000);
+    try testing.expectEqual(@as(u64, 256), stream.window_size);
 }
 
 test "RFC 9000 §3.5, STOP_SENDING is answered once and only while receiving" {

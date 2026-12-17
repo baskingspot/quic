@@ -580,6 +580,10 @@ pub const Config = struct {
     streams: []Stream = &.{},
     /// §4.1: the connection-wide limit this endpoint advertises.
     receive_limit: u64 = 0,
+    /// Upper bound for receive-window autotuning, as a connection limit. Zero
+    /// keeps `receive_limit` fixed. The caller owns the receive capacity behind
+    /// the stream rings; this bounds the connection-wide credit.
+    receive_window_max: u64 = 0,
     /// §4.6: the initial MAX_STREAMS counts this endpoint advertised in its
     /// transport parameters, per direction. They are the peer's credit to open
     /// streams, so the machine has to know them to raise them later, and together
@@ -777,7 +781,8 @@ pub const Stream = struct {
     recv_buffer: []u8,
     /// §4.1: the per-stream limit this endpoint advertises. A count of bytes,
     /// not the name it shares with `Config.receive_limit`, which is the
-    /// connection's.
+    /// connection's. `recv_buffer.len` is the largest window autotuning may
+    /// grow to; a larger ring with a smaller initial limit enables tuning.
     recv_limit_bytes: u64,
     send: SendStream,
     recv: ReceiveStream,
@@ -1254,7 +1259,13 @@ pub fn init(config: Config) Conn {
         },
         .stream_table = .init(config.stream_slots),
         .streams = config.streams,
-        .receive_window = .init(config.receive_limit),
+        .receive_window = .initTuned(
+            config.receive_limit,
+            if (config.receive_window_max == 0)
+                config.receive_limit
+            else
+                config.receive_window_max,
+        ),
         .send_window = .init(0),
         .streams_allowed = .{
             .bidi = config.max_streams_bidi,
@@ -3625,12 +3636,15 @@ pub fn hasFlowControlOwed(self: *Conn) bool {
 /// No limit moves here: a frame that never leaves is a window the peer does not
 /// have, so `writeFlowControl` records the raises once the packet is sealed.
 /// Until then the same frames come back, which is what makes a caller that ran
-/// out of packet room simply try again.
-pub fn flowControlOwed(self: *Conn, out: []frame.Frame) []frame.Frame {
+/// out of packet room simply try again. The autotune target is chosen from
+/// `now` and the smoothed RTT, and becomes the window only when the sealed
+/// frame is committed.
+pub fn flowControlOwed(self: *Conn, out: []frame.Frame, now: Duration) []frame.Frame {
     self.pin();
     var count: usize = 0;
+    const rtt = self.loss.shared.rtt.smoothed;
 
-    if (self.maxDataOwed()) |limit| {
+    if (self.maxDataOwedTuned(now, rtt)) |limit| {
         if (count == out.len) return out[0..count];
         out[count] = .{ .max_data = limit };
         count += 1;
@@ -3641,7 +3655,7 @@ pub fn flowControlOwed(self: *Conn, out: []frame.Frame) []frame.Frame {
     for (self.stream_table.iterator()) |*slot| {
         if (slot.recv == null) continue;
         const entry = streamOf(slot);
-        const limit = maxStreamDataOwed(entry) orelse continue;
+        const limit = maxStreamDataOwedTuned(entry, now, rtt) orelse continue;
         if (count == out.len) break;
         out[count] = .{ .max_stream_data = .{ .stream_id = entry.recv.id, .maximum = limit } };
         count += 1;
@@ -3666,12 +3680,27 @@ fn maxDataOwed(self: *Conn) ?u64 {
     return null;
 }
 
+/// The same with the RTT autotune applied at `now`. A lost frame is repeated
+/// with the current limit and does not move the autotune clock.
+fn maxDataOwedTuned(self: *Conn, now: Duration, rtt: Duration) ?u64 {
+    if (self.receive_window.nextLimitTuned(self.consumedBytes(), now, rtt)) |limit| return limit;
+    if (self.max_data_latest == .lost) return self.receive_window.limit;
+    return null;
+}
+
 /// The same for one stream's MAX_STREAM_DATA. A lost one is said again only
 /// while the peer can still use it: §13.3 stops at Size Known, and so does
 /// `nextMaxStreamData`.
 fn maxStreamDataOwed(entry: *const Stream) ?u64 {
     assert(entry.canRecv());
     if (entry.recv.nextMaxStreamData()) |limit| return limit;
+    if (entry.max_stream_data == .lost and entry.recv.state == .recv) return entry.recv.limit;
+    return null;
+}
+
+fn maxStreamDataOwedTuned(entry: *const Stream, now: Duration, rtt: Duration) ?u64 {
+    assert(entry.canRecv());
+    if (entry.recv.nextMaxStreamDataTuned(now, rtt)) |limit| return limit;
     if (entry.max_stream_data == .lost and entry.recv.state == .recv) return entry.recv.limit;
     return null;
 }
@@ -3710,7 +3739,7 @@ pub fn writeFlowControl(
 ) Error!?u32 {
     if (self.state != .open) return error.Closed;
     const space = try self.spaceFor(.app);
-    const owed = self.flowControlOwed(control);
+    const owed = self.flowControlOwed(control, now);
     if (owed.len == 0) return null;
 
     var writer: Writer = .init(frames);
@@ -3727,23 +3756,30 @@ pub fn writeFlowControl(
     const number = space.next_packet_number;
     const length = try self.writeFrames(.app, writer.written(), out, .data(now));
     if (piggybacked_ack) space.acked_through = space.largest_received;
-    self.onFlowControlSent(number, owed);
+    self.onFlowControlSent(number, owed, now);
     return length;
 }
 
 /// §4.2: `frames` went out in 1-RTT packet `number`, so their limits apply and
 /// the packet is the newest copy of each (§13.3). A limit only ever rises here,
 /// the same rule a receiver applies to a MAX frame it reads.
-fn onFlowControlSent(self: *Conn, number: u64, frames: []const frame.Frame) void {
+fn onFlowControlSent(self: *Conn, number: u64, frames: []const frame.Frame, now: Duration) void {
+    const consumed = self.consumedBytes();
     for (frames) |value| {
         switch (value) {
             .max_data => |limit| {
-                self.receive_window.raise(limit);
+                self.receive_window.commitLimit(limit, consumed, now);
                 self.max_data_latest.onSent(number);
             },
             .max_stream_data => |data| {
                 const entry = self.stream(data.stream_id) orelse continue;
-                if (data.maximum > entry.recv.limit) entry.recv.limit = data.maximum;
+                const before = entry.recv.window_size;
+                entry.recv.commitMaxStreamData(data.maximum, now);
+                if (entry.recv.window_size > before) {
+                    self.receive_window.ensureWindowLowerBound(
+                        entry.recv.window_size + entry.recv.window_size / 2,
+                    );
+                }
                 entry.max_stream_data.onSent(number);
             },
             // The same rule as MAX_DATA: a limit only ever rises, so a repeated
@@ -5316,7 +5352,7 @@ test "RFC 9000 §4.6, a finished stream returns its credit as MAX_STREAMS" {
     var owed: [4]frame.Frame = undefined;
 
     // Nothing has closed, so nothing is owed.
-    try testing.expectEqual(@as(usize, 0), server.flowControlOwed(&owed).len);
+    try testing.expectEqual(@as(usize, 0), server.flowControlOwed(&owed, 0).len);
 
     // The peer opens stream 0 and finishes it.
     var writer: Writer = .init(&payload);
@@ -5344,22 +5380,22 @@ test "RFC 9000 §4.6, a finished stream returns its credit as MAX_STREAMS" {
     try testing.expect(server.stream(0) == null);
 
     // §4.6: the credit comes back as a raise the caller can send, and only once.
-    const due = server.flowControlOwed(&owed);
+    const due = server.flowControlOwed(&owed, 0);
     try testing.expectEqual(@as(usize, 1), due.len);
     try testing.expectEqual(frame.Direction.bidi, due[0].max_streams.direction);
     try testing.expectEqual(@as(u64, 2), due[0].max_streams.maximum);
     // Deciding is not raising: until the frame leaves, it is still owed.
-    try testing.expectEqual(@as(usize, 1), server.flowControlOwed(&owed).len);
+    try testing.expectEqual(@as(usize, 1), server.flowControlOwed(&owed, 0).len);
     try testing.expectEqual(@as(u64, 1), server.streams_advertised.bidi);
 
     var control_bytes: [64]u8 = undefined;
     _ = (try server.writeFlowControl(&owed, &control_bytes, &datagram, @intCast(datagram.len), 0)) orelse
         return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u64, 2), server.streams_advertised.bidi);
-    try testing.expectEqual(@as(usize, 0), server.flowControlOwed(&owed).len);
+    try testing.expectEqual(@as(usize, 0), server.flowControlOwed(&owed, 0).len);
 
     // A frame that names a lower count cannot walk the credit back.
-    server.onFlowControlSent(1, &.{.{ .max_streams = .{ .direction = .bidi, .maximum = 1 } }});
+    server.onFlowControlSent(1, &.{.{ .max_streams = .{ .direction = .bidi, .maximum = 1 } }}, 0);
     try testing.expectEqual(@as(u64, 2), server.streams_advertised.bidi);
 }
 
@@ -5410,7 +5446,7 @@ test "RFC 9000 §4.6, closing a stream this endpoint opened grants no credit" {
     try testing.expect(client.stream(2) == null);
     // §4.6: the slot is free again, but the peer never spent credit on this
     // stream, so no MAX_STREAMS is owed and none may be invented.
-    try testing.expectEqual(@as(usize, 0), client.flowControlOwed(&owed).len);
+    try testing.expectEqual(@as(usize, 0), client.flowControlOwed(&owed, 0).len);
     try testing.expectEqual(@as(u64, 1), client.streams_allowed.bidi);
     try testing.expectEqual(@as(u64, 0), client.streams_allowed.uni);
 }
@@ -9536,7 +9572,7 @@ test "RFC 9000 §4.2, reading a ring is what makes a window raise due" {
     // §4.2: arriving bytes open nothing. The window is tied to what the
     // application consumed, so a peer cannot make the receiver advertise credit
     // it has not read.
-    try testing.expectEqual(@as(usize, 0), server.flowControlOwed(&owed).len);
+    try testing.expectEqual(@as(usize, 0), server.flowControlOwed(&owed, 0).len);
 
     const entry = server.stream(4) orelse
         return error.TestUnexpectedResult;
@@ -9546,7 +9582,7 @@ test "RFC 9000 §4.2, reading a ring is what makes a window raise due" {
 
     // 60 of the 64 advertised bytes are read, so 4 of credit are left: under
     // half a window. Both windows slide to 60 consumed plus their size.
-    const due = server.flowControlOwed(&owed);
+    const due = server.flowControlOwed(&owed, 0);
     try testing.expectEqual(@as(usize, 2), due.len);
     try testing.expectEqual(@as(u64, 124), due[0].max_data);
     try testing.expectEqual(@as(u64, 4), due[1].max_stream_data.stream_id);
@@ -9554,7 +9590,7 @@ test "RFC 9000 §4.2, reading a ring is what makes a window raise due" {
 
     // Deciding is not raising: until the caller says the frames left, the same
     // ones are still due.
-    try testing.expectEqual(@as(usize, 2), server.flowControlOwed(&owed).len);
+    try testing.expectEqual(@as(usize, 2), server.flowControlOwed(&owed, 0).len);
     try testing.expectEqual(@as(u64, 64), server.receive_window.limit);
     try testing.expectEqual(@as(u64, 64), entry.recv.limit);
 
@@ -9562,11 +9598,164 @@ test "RFC 9000 §4.2, reading a ring is what makes a window raise due" {
         return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u64, 124), server.receive_window.limit);
     try testing.expectEqual(@as(u64, 124), entry.recv.limit);
-    try testing.expectEqual(@as(usize, 0), server.flowControlOwed(&owed).len);
+    try testing.expectEqual(@as(usize, 0), server.flowControlOwed(&owed, 0).len);
 
     // §4.2: a late or damaged frame cannot lower a limit.
-    server.onFlowControlSent(1, &.{.{ .max_data = 8 }});
+    server.onFlowControlSent(1, &.{.{ .max_data = 8 }}, 0);
     try testing.expectEqual(@as(u64, 124), server.receive_window.limit);
+}
+
+test "RFC 9000 §4.2, connection and stream windows autotune up to their limits" {
+    const dcid = [_]u8{0xf1};
+    var server_ring: [256]u8 = undefined;
+    var server_slots: [1]StreamTable.Slot = undefined;
+    var server_streams: [1]Conn.Stream = .{Conn.Stream.init("", &server_ring, 64)};
+    var server_loss: LossTables = .{};
+    var client_loss: LossTables = .{};
+
+    var server: Conn = .init(.{
+        .role = .server,
+        .loss = server_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &.{0xf2},
+        .source_connection_id = &dcid,
+        .stream_slots = &server_slots,
+        .streams = &server_streams,
+        .receive_limit = 64,
+        .receive_window_max = 512,
+        .max_streams_bidi = 1,
+    });
+    var client: Conn = .init(.{
+        .role = .client,
+        .loss = client_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &.{0xf2},
+    });
+    installApp(&client, &server, @splat(0xf3), @splat(0xf4));
+    server.loss.shared.rtt.smoothed = 100;
+
+    var acked: [16]Recovery.SentPacket = undefined;
+    var lost: [16]Recovery.SentPacket = undefined;
+    var report: Recovery.Events = .init(&acked, &lost);
+    var plaintext: [1400]u8 = undefined;
+    var parsed: [8]frame.Frame = undefined;
+    var stream_events: [4]StreamEvent = undefined;
+    var datagram: [512]u8 = undefined;
+    var frame_bytes: [256]u8 = undefined;
+    var read: [256]u8 = undefined;
+    var owed: [4]frame.Frame = undefined;
+    var control_bytes: [64]u8 = undefined;
+
+    const Feed = struct {
+        fn stream(
+            sender: *Conn,
+            receiver: *Conn,
+            offset: u64,
+            data: []const u8,
+            now: Duration,
+            bytes: []u8,
+            out: []u8,
+            plain: []u8,
+            frames: []frame.Frame,
+            events: []StreamEvent,
+            events_report: *Recovery.Events,
+        ) !void {
+            var writer: Writer = .init(bytes);
+            try frame.write(&writer, .{ .stream = .{
+                .id = 0,
+                .offset = offset,
+                .data = data,
+                .fin = false,
+                .length_present = true,
+            } });
+            const len = try sender.writeFrames(.app, writer.written(), out, .data(now));
+            _ = try receiver.feed(out[0..len], plain, frames, events, events_report, now);
+        }
+    };
+
+    _ = try Feed.stream(
+        &client,
+        &server,
+        0,
+        &@as([16]u8, @splat(0x31)),
+        0,
+        &frame_bytes,
+        &datagram,
+        &plaintext,
+        &parsed,
+        &stream_events,
+        &report,
+    );
+    const entry = server.stream(0) orelse return error.TestUnexpectedResult;
+    _ = try entry.recv.readInto(read[0..16]);
+
+    // The first raise records the clock and keeps both windows at 64.
+    const first = server.flowControlOwed(&owed, 0);
+    try testing.expectEqual(@as(usize, 2), first.len);
+    try testing.expectEqual(@as(u64, 80), first[0].max_data);
+    try testing.expectEqual(@as(u64, 80), first[1].max_stream_data.maximum);
+    _ = (try server.writeFlowControl(&owed, &control_bytes, &datagram, @intCast(datagram.len), 0)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 64), server.receive_window.window);
+    try testing.expectEqual(@as(u64, 64), entry.recv.window_size);
+
+    _ = try Feed.stream(
+        &client,
+        &server,
+        16,
+        &@as([16]u8, @splat(0x32)),
+        50,
+        &frame_bytes,
+        &datagram,
+        &plaintext,
+        &parsed,
+        &stream_events,
+        &report,
+    );
+    _ = try entry.recv.readInto(read[0..16]);
+
+    // A raise within two RTTs doubles both windows and their new limits.
+    const second = server.flowControlOwed(&owed, 50);
+    try testing.expectEqual(@as(usize, 2), second.len);
+    try testing.expectEqual(@as(u64, 160), second[0].max_data);
+    try testing.expectEqual(@as(u64, 160), second[1].max_stream_data.maximum);
+    _ = (try server.writeFlowControl(&owed, &control_bytes, &datagram, @intCast(datagram.len), 50)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 192), server.receive_window.window);
+    try testing.expectEqual(@as(u64, 128), entry.recv.window_size);
+    try testing.expectEqual(@as(u64, 160), server.receive_window.limit);
+    try testing.expectEqual(@as(u64, 160), entry.recv.limit);
+
+    _ = try Feed.stream(
+        &client,
+        &server,
+        32,
+        &@as([32]u8, @splat(0x33)),
+        100,
+        &frame_bytes,
+        &datagram,
+        &plaintext,
+        &parsed,
+        &stream_events,
+        &report,
+    );
+    _ = try entry.recv.readInto(read[0..32]);
+
+    // A third quick raise reaches the ring's 256-byte cap. The connection
+    // window was already raised to 1.5x the stream window, so its raise is
+    // larger than the stream's.
+    const third = server.flowControlOwed(&owed, 100);
+    try testing.expectEqual(@as(usize, 2), third.len);
+    try testing.expectEqual(@as(u64, 448), third[0].max_data);
+    try testing.expectEqual(@as(u64, 320), third[1].max_stream_data.maximum);
+    _ = (try server.writeFlowControl(&owed, &control_bytes, &datagram, @intCast(datagram.len), 100)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 384), server.receive_window.window);
+    try testing.expectEqual(@as(u64, 256), entry.recv.window_size);
+    try testing.expectEqual(@as(u64, 448), server.receive_window.limit);
+    try testing.expectEqual(@as(u64, 320), entry.recv.limit);
+    try testing.expectEqual(@as(usize, 0), server.flowControlOwed(&owed, 100).len);
 }
 
 test "RFC 9000 §4.6, a full stream table is peer-visible and not a dropped packet" {
@@ -10288,7 +10477,7 @@ test "a connection pins the address it is used from" {
     // The first call records it, and a second call from the same address is
     // fine.
     var none: [0]frame.Frame = .{};
-    _ = conn.flowControlOwed(&none);
+    _ = conn.flowControlOwed(&none, 0);
     try testing.expectEqual(@as(*const Conn, &conn), conn.home.?);
     try testing.expect(atHome(conn.home, &conn));
 
@@ -11316,7 +11505,7 @@ test "RFC 9000 §13.3, an ACK is never retransmitted" {
     }});
     try testing.expect(!f.server.ackOwed(.app));
     var owed: [4]frame.Frame = undefined;
-    try testing.expectEqual(@as(usize, 0), f.server.flowControlOwed(&owed).len);
+    try testing.expectEqual(@as(usize, 0), f.server.flowControlOwed(&owed, 0).len);
     try testing.expectEqual(@as(?u32, null), try f.server.writeConfirmation(&f.datagram, @intCast(f.datagram.len), 0));
 }
 
@@ -11342,14 +11531,14 @@ test "RFC 9000 §13.3, a lost MAX_DATA and MAX_STREAM_DATA go again with the cur
     _ = (try f.server.writeFlowControl(&owed, &control_bytes, &f.datagram, @intCast(f.datagram.len), 0)) orelse
         return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u64, 104), f.server.receive_window.limit);
-    try testing.expectEqual(@as(usize, 0), f.server.flowControlOwed(&owed).len);
+    try testing.expectEqual(@as(usize, 0), f.server.flowControlOwed(&owed, 0).len);
 
     // §13.3: "An updated value is sent in a MAX_DATA frame if the packet
     // containing the most recently sent MAX_DATA frame is declared lost". The
     // limit already rose, so the value is the current one, not a new raise.
     try loseOldest(&f.server, &f.client, &f.report);
     try testing.expectEqual(first, f.report.lostPackets()[0].packet_number);
-    const due = f.server.flowControlOwed(&owed);
+    const due = f.server.flowControlOwed(&owed, 0);
     try testing.expectEqual(@as(usize, 2), due.len);
     try testing.expectEqual(@as(u64, 104), due[0].max_data);
     try testing.expectEqual(@as(u64, 0), due[1].max_stream_data.stream_id);
@@ -11363,7 +11552,7 @@ test "RFC 9000 §13.3, a lost MAX_DATA and MAX_STREAM_DATA go again with the cur
         0,
     )) orelse
         return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(usize, 0), f.server.flowControlOwed(&owed).len);
+    try testing.expectEqual(@as(usize, 0), f.server.flowControlOwed(&owed, 0).len);
     _ = try f.client.feed(f.datagram[0..second], &plaintext, &frames, &stream_events, &f.report, 0);
     try testing.expectEqual(@as(u64, 104), f.client.send_window.limit);
 
@@ -11375,7 +11564,7 @@ test "RFC 9000 §13.3, a lost MAX_DATA and MAX_STREAM_DATA go again with the cur
         .in_flight = true,
         .sent_bytes = 0,
     }});
-    try testing.expectEqual(@as(usize, 0), f.server.flowControlOwed(&owed).len);
+    try testing.expectEqual(@as(usize, 0), f.server.flowControlOwed(&owed, 0).len);
 }
 
 test "RFC 9000 §13.3, a lost MAX_STREAMS goes again with the count advertised" {
@@ -11404,7 +11593,7 @@ test "RFC 9000 §13.3, a lost MAX_STREAMS goes again with the count advertised" 
     try testing.expectEqual(@as(u64, 2), f.server.streams_advertised.bidi);
 
     try loseOldest(&f.server, &f.client, &f.report);
-    const due = f.server.flowControlOwed(&owed);
+    const due = f.server.flowControlOwed(&owed, 0);
     try testing.expectEqual(@as(usize, 1), due.len);
     try testing.expectEqual(frame.MaxStreams{ .direction = .bidi, .maximum = 2 }, due[0].max_streams);
 }
@@ -11416,19 +11605,19 @@ test "RFC 9000 §4.6 and §13.3, credit the caller grants is owed as MAX_STREAMS
     var control_bytes: [64]u8 = undefined;
 
     // Nothing closed, so only the caller's grant is owed, in its direction.
-    try testing.expectEqual(@as(usize, 0), f.server.flowControlOwed(&owed).len);
+    try testing.expectEqual(@as(usize, 0), f.server.flowControlOwed(&owed, 0).len);
     try f.server.allowStreams(.uni, 2);
-    const due = f.server.flowControlOwed(&owed);
+    const due = f.server.flowControlOwed(&owed, 0);
     try testing.expectEqual(@as(usize, 1), due.len);
     try testing.expectEqual(frame.MaxStreams{ .direction = .uni, .maximum = 2 }, due[0].max_streams);
 
     _ = (try f.server.writeFlowControl(&owed, &control_bytes, &f.datagram, @intCast(f.datagram.len), 0)) orelse
         return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u64, 2), f.server.streams_advertised.uni);
-    try testing.expectEqual(@as(usize, 0), f.server.flowControlOwed(&owed).len);
+    try testing.expectEqual(@as(usize, 0), f.server.flowControlOwed(&owed, 0).len);
 
     try loseOldest(&f.server, &f.client, &f.report);
-    const again = f.server.flowControlOwed(&owed);
+    const again = f.server.flowControlOwed(&owed, 0);
     try testing.expectEqual(@as(usize, 1), again.len);
     try testing.expectEqual(frame.MaxStreams{ .direction = .uni, .maximum = 2 }, again[0].max_streams);
 
@@ -11928,7 +12117,7 @@ test "RFC 9000 §13.2, writeFlowControl bounds piggybacked ACK by output buffer 
     // an extra 5-byte ACK. Passing a generous `max_payload` must still succeed
     // without overflowing `out` and leave the ACK owed.
     var control: [4]frame.Frame = undefined;
-    const owed = f.client.flowControlOwed(&control);
+    const owed = f.client.flowControlOwed(&control, 0);
     var measure: Writer = .init(&f.frame_bytes);
     for (owed) |value| try frame.write(&measure, value);
     const overhead = 1 + f.client.destination_connection_id.len + f.client.packet_number_len + protection.tag_length;
