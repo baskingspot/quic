@@ -9,9 +9,9 @@
 //! The receive and the condition waits are the only places a task releases it.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Io = std.Io;
+const builtin = @import("builtin");
 
 const quic = @import("quic");
 const Conn = quic.Conn;
