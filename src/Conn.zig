@@ -1973,15 +1973,27 @@ fn onPacketLost(self: *Conn, number: u64) void {
 
 /// The STREAM record of 1-RTT packet `number`, or null when it carried none.
 fn sentRecord(self: *Conn, number: u64) ?*SentStreams {
-    for (self.loss.sent_streams) |*record| {
+    const records = self.loss.sent_streams;
+    if (records.len == 0) return null;
+    const preferred: usize = @intCast(number % records.len);
+    if (records[preferred].len != 0 and records[preferred].packet_number == number) {
+        return &records[preferred];
+    }
+    for (records, 0..) |*record, index| {
+        if (index == preferred) continue;
         if (record.len != 0 and record.packet_number == number) return record;
     }
     return null;
 }
 
 /// A free STREAM record, or null when every one holds a packet in flight.
-fn freeRecord(self: *Conn) ?*SentStreams {
-    for (self.loss.sent_streams) |*record| {
+fn freeRecord(self: *Conn, number: u64) ?*SentStreams {
+    const records = self.loss.sent_streams;
+    if (records.len == 0) return null;
+    const preferred: usize = @intCast(number % records.len);
+    if (records[preferred].len == 0) return &records[preferred];
+    for (records, 0..) |*record, index| {
+        if (index == preferred) continue;
         if (record.len == 0) return record;
     }
     return null;
@@ -3468,9 +3480,8 @@ pub fn writeStreams(self: *Conn, packing: Packing) Error!?Packet {
     // sent): a packet whose STREAM ranges cannot be recorded is one whose loss
     // could never be repaired.
     if (!space.recovery.hasRoom()) return error.NoSpace;
-    const record = self.freeRecord() orelse return error.NoSpace;
-
     const number = space.next_packet_number;
+    const record = self.freeRecord(number) orelse return error.NoSpace;
     var packer: Packer = .{
         .writer = .init(packing.frames),
         .room = room,
