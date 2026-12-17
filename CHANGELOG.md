@@ -7,6 +7,14 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- Faster initial receive-window autotune ramp and `MAX_DATA` coalescing:
+  `Conn.onStreamFrame` seeds the first autotune epoch via
+  `ReceiveStream.noteDataReceived` and `FlowControl.noteDataReceived` when
+  bytes first arrive so rapid consumption of the initial window doubles on the
+  first `MAX_STREAM_DATA` update instead of spending an extra RTT at the
+  initial ceiling; and `Conn.flowControlOwed` passes growing streams' 1.5x
+  lower bound through `FlowControl.nextLimitTunedWithFloor` so `MAX_DATA`
+  coalesces into the same packet as `MAX_STREAM_DATA`.
 - Coalesced handshake/1-RTT key availability and closed-stream connection flow
   control accounting: `quic-tls` composes Client Finished and derives client
   1-RTT application secrets immediately upon verifying Server Finished during

@@ -1832,6 +1832,7 @@ fn finish(
                 frame_stream,
                 stream_events,
                 &stream_count,
+                now,
             ),
             .reset_stream => |reset| try self.onResetStream(
                 raw.id,
@@ -3058,6 +3059,7 @@ fn onStreamFrame(
     frame_stream: frame.Stream,
     stream_events: []StreamEvent,
     stream_count: *usize,
+    now: Duration,
 ) Error!void {
     // §12.4: Initial and Handshake packets carry no STREAM frames.
     if (space != .app) return error.WrongFrameSpace;
@@ -3096,7 +3098,10 @@ fn onStreamFrame(
     // subtraction is the one place the two meet: assert it here rather than
     // trusting a reordering inside `ReceiveStream` never to lower it.
     assert(entry.recv.highest >= before);
+    if (before == 0 and entry.recv.highest > 0) entry.recv.noteDataReceived(now);
+    const conn_before = self.receive_window.used;
     try self.receive_window.onStreamProgress(entry.recv.highest - before);
+    if (conn_before == 0 and self.receive_window.used > 0) self.receive_window.noteDataReceived(now);
 
     const news: StreamEvent = .{
         .stream_id = frame_stream.id,
@@ -3718,6 +3723,7 @@ pub fn flowControlOwed(self: *Conn, out: []frame.Frame, now: Duration) []frame.F
     // per-stream MAX_STREAM_DATA frames, keeping MAX_DATA at index 0 if owed.
     var consumed: u64 = self.closed_consumed;
     var stream_count: usize = 0;
+    var min_conn_window: u64 = 0;
     const reserve_data = out.len > 1;
     const stream_start: usize = if (reserve_data) 1 else 0;
     for (self.stream_table.iterator()) |*slot| {
@@ -3725,6 +3731,10 @@ pub fn flowControlOwed(self: *Conn, out: []frame.Frame, now: Duration) []frame.F
         consumed += recv.read_offset;
         const entry = streamOf(slot);
         const limit = maxStreamDataOwedTuned(entry, now, rtt) orelse continue;
+        const next_win = @min(limit - entry.recv.read_offset, entry.recv.max_window);
+        if (next_win > entry.recv.window_size) {
+            min_conn_window = @max(min_conn_window, next_win + next_win / 2);
+        }
         if (stream_start + stream_count < out.len) {
             out[stream_start + stream_count] = .{
                 .max_stream_data = .{ .stream_id = entry.recv.id, .maximum = limit },
@@ -3733,7 +3743,7 @@ pub fn flowControlOwed(self: *Conn, out: []frame.Frame, now: Duration) []frame.F
         }
     }
 
-    const data_limit = self.maxDataOwedTunedFor(consumed, now, rtt);
+    const data_limit = self.maxDataOwedTunedFor(consumed, now, rtt, min_conn_window);
     var count: usize = 0;
     if (data_limit) |limit| {
         out[0] = .{ .max_data = limit };
@@ -3758,8 +3768,16 @@ pub fn flowControlOwed(self: *Conn, out: []frame.Frame, now: Duration) []frame.F
 
 /// The same with the RTT autotune applied at `now`. A lost frame is repeated
 /// with the current limit and does not move the autotune clock.
-fn maxDataOwedTunedFor(self: *const Conn, consumed: u64, now: Duration, rtt: Duration) ?u64 {
-    if (self.receive_window.nextLimitTuned(consumed, now, rtt)) |limit| return limit;
+fn maxDataOwedTunedFor(
+    self: *const Conn,
+    consumed: u64,
+    now: Duration,
+    rtt: Duration,
+    min_window: u64,
+) ?u64 {
+    if (self.receive_window.nextLimitTunedWithFloor(consumed, now, rtt, min_window)) |limit| {
+        return limit;
+    }
     if (self.max_data_latest == .lost) return self.receive_window.limit;
     return null;
 }
@@ -9807,49 +9825,26 @@ test "RFC 9000 §4.2, connection and stream windows autotune up to their limits"
     const entry = server.stream(0) orelse return error.TestUnexpectedResult;
     _ = try entry.recv.readInto(read[0..16]);
 
-    // The first raise records the clock and keeps both windows at 64.
+    // First received data started the autotune epoch at t=0, so consuming a
+    // quarter window immediately doubles the stream window (64 -> 128) and
+    // coalesces the 1.5x connection window (192) into the same MAX_DATA flight.
     const first = server.flowControlOwed(&owed, 0);
     try testing.expectEqual(@as(usize, 2), first.len);
-    try testing.expectEqual(@as(u64, 80), first[0].max_data);
-    try testing.expectEqual(@as(u64, 80), first[1].max_stream_data.maximum);
+    try testing.expectEqual(@as(u64, 208), first[0].max_data);
+    try testing.expectEqual(@as(u64, 144), first[1].max_stream_data.maximum);
     _ = (try server.writeFlowControl(&owed, &control_bytes, &datagram, @intCast(datagram.len), 0)) orelse
         return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(u64, 64), server.receive_window.window);
-    try testing.expectEqual(@as(u64, 64), entry.recv.window_size);
+    try testing.expectEqual(@as(u64, 192), server.receive_window.window);
+    try testing.expectEqual(@as(u64, 128), entry.recv.window_size);
+    try testing.expectEqual(@as(u64, 208), server.receive_window.limit);
+    try testing.expectEqual(@as(u64, 144), entry.recv.limit);
 
     _ = try Feed.stream(
         &client,
         &server,
         16,
-        &@as([16]u8, @splat(0x32)),
+        &@as([32]u8, @splat(0x32)),
         50,
-        &frame_bytes,
-        &datagram,
-        &plaintext,
-        &parsed,
-        &stream_events,
-        &report,
-    );
-    _ = try entry.recv.readInto(read[0..16]);
-
-    // A raise within two RTTs doubles both windows and their new limits.
-    const second = server.flowControlOwed(&owed, 50);
-    try testing.expectEqual(@as(usize, 2), second.len);
-    try testing.expectEqual(@as(u64, 160), second[0].max_data);
-    try testing.expectEqual(@as(u64, 160), second[1].max_stream_data.maximum);
-    _ = (try server.writeFlowControl(&owed, &control_bytes, &datagram, @intCast(datagram.len), 50)) orelse
-        return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(u64, 192), server.receive_window.window);
-    try testing.expectEqual(@as(u64, 128), entry.recv.window_size);
-    try testing.expectEqual(@as(u64, 160), server.receive_window.limit);
-    try testing.expectEqual(@as(u64, 160), entry.recv.limit);
-
-    _ = try Feed.stream(
-        &client,
-        &server,
-        32,
-        &@as([32]u8, @splat(0x33)),
-        100,
         &frame_bytes,
         &datagram,
         &plaintext,
@@ -9859,20 +9854,43 @@ test "RFC 9000 §4.2, connection and stream windows autotune up to their limits"
     );
     _ = try entry.recv.readInto(read[0..32]);
 
-    // A third quick raise reaches the ring's 256-byte cap. The connection
-    // window was already raised to 1.5x the stream window, so its raise is
-    // larger than the stream's.
-    const third = server.flowControlOwed(&owed, 100);
-    try testing.expectEqual(@as(usize, 2), third.len);
-    try testing.expectEqual(@as(u64, 448), third[0].max_data);
-    try testing.expectEqual(@as(u64, 320), third[1].max_stream_data.maximum);
-    _ = (try server.writeFlowControl(&owed, &control_bytes, &datagram, @intCast(datagram.len), 100)) orelse
+    // A second quick raise within two RTTs reaches the stream's 256-byte ring
+    // cap and coalesces the 384-byte (1.5x) connection window in the same call.
+    const second = server.flowControlOwed(&owed, 50);
+    try testing.expectEqual(@as(usize, 2), second.len);
+    try testing.expectEqual(@as(u64, 432), second[0].max_data);
+    try testing.expectEqual(@as(u64, 304), second[1].max_stream_data.maximum);
+    _ = (try server.writeFlowControl(&owed, &control_bytes, &datagram, @intCast(datagram.len), 50)) orelse
         return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u64, 384), server.receive_window.window);
     try testing.expectEqual(@as(u64, 256), entry.recv.window_size);
-    try testing.expectEqual(@as(u64, 448), server.receive_window.limit);
-    try testing.expectEqual(@as(u64, 320), entry.recv.limit);
-    try testing.expectEqual(@as(usize, 0), server.flowControlOwed(&owed, 100).len);
+    try testing.expectEqual(@as(u64, 432), server.receive_window.limit);
+    try testing.expectEqual(@as(u64, 304), entry.recv.limit);
+    try testing.expectEqual(@as(usize, 0), server.flowControlOwed(&owed, 50).len);
+
+    // After a slow interval (>= 2 RTTs), windows remain capped and do not grow.
+    _ = try Feed.stream(
+        &client,
+        &server,
+        48,
+        &@as([64]u8, @splat(0x33)),
+        500,
+        &frame_bytes,
+        &datagram,
+        &plaintext,
+        &parsed,
+        &stream_events,
+        &report,
+    );
+    _ = try entry.recv.readInto(read[0..64]);
+    const third = server.flowControlOwed(&owed, 500);
+    try testing.expectEqual(@as(usize, 1), third.len);
+    try testing.expectEqual(@as(u64, 368), third[0].max_stream_data.maximum);
+    _ = (try server.writeFlowControl(&owed, &control_bytes, &datagram, @intCast(datagram.len), 500)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 384), server.receive_window.window);
+    try testing.expectEqual(@as(u64, 256), entry.recv.window_size);
+    try testing.expectEqual(@as(usize, 0), server.flowControlOwed(&owed, 500).len);
 }
 
 test "RFC 9000 §4.2, closing streams preserves connection-level consumedBytes for MAX_DATA" {

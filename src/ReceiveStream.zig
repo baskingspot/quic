@@ -167,6 +167,13 @@ pub fn nextMaxStreamDataTuned(self: *const ReceiveStream, now: u64, rtt: u64) ?u
     return target;
 }
 
+/// Record the start of the first autotuning epoch when bytes first arrive on
+/// this stream so the first MAX_STREAM_DATA can double immediately instead of
+/// spending an extra RTT at the initial window.
+pub fn noteDataReceived(self: *ReceiveStream, now: u64) void {
+    if (self.last_update == null) self.last_update = now;
+}
+
 /// The window target for an organic raise at `now`.
 pub fn tunedWindow(self: *const ReceiveStream, now: u64, rtt: u64) u64 {
     return FlowControl.tuned(
