@@ -15,6 +15,14 @@ All notable changes to quic are recorded here. The format follows
   `SendStream.onAck` / `SendStream.onLost` coalesce abutting, duplicate, and
   bridging ranges before checking capacity while keeping `ReceiveStream`
   unchanged on `error.TooManyGaps`.
+- RFC 9002 §7 NewReno congestion control wired into `quic.Driver`: `Driver`
+  owns a `Congestion` controller sized to `max_datagram`, exposes
+  `congestionPayloadCap()`, gates congestion-controlled transmits and
+  `hasImmediateTransmit()` on the congestion window while exempting standalone
+  ACKs, `CONNECTION_CLOSE`, and PTO probes (§6.2.4, §7.1), accounts for
+  acknowledged, lost, and persistent-congestion events across all three packet
+  number spaces (§7.3, §7.6), and subtracts in-flight bytes when Initial or
+  Handshake spaces are discarded or rekeyed on Retry (§6.4).
 - Receive-window autotuning: `Conn.Config.receive_window_max` bounds the
   connection window, `Driver.Buffers.recv_limit` sets a stream's initial window
   while `recv.len` is its autotune ceiling, `FlowControl` and `ReceiveStream`
