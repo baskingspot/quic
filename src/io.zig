@@ -517,6 +517,8 @@ pub fn Endpoint(comptime S: type) type {
             /// a handshake that goes nowhere, and without one `accept` waits
             /// until it is canceled.
             parameters: TransportParameters = TransportParameters.empty,
+            /// Optional keepalive PING interval in milliseconds while idle (0 disables).
+            keep_alive_ms: u64 = 0,
         };
 
         // ast-grep-ignore: public-struct-field-default -- options bag: passed to `Endpoint.connect`
@@ -545,6 +547,8 @@ pub fn Endpoint(comptime S: type) type {
             key_share_groups: ?[]const NamedGroup = null,
             /// As in `Listen`.
             parameters: TransportParameters = TransportParameters.empty,
+            /// Optional keepalive PING interval in milliseconds while idle (0 disables).
+            keep_alive_ms: u64 = 0,
         };
 
         /// Start listening on `config.socket`, with the certificate and key
@@ -625,7 +629,15 @@ pub fn Endpoint(comptime S: type) type {
         /// the endpoint's alone: give each endpoint its own.
         pub fn listen(self: *Self, allocator: Allocator, config: Listen) ListenError!void {
             const nowhere: IpAddress = .{ .ip4 = .{ .bytes = .{ 0, 0, 0, 0 }, .port = 0 } };
-            self.prepare(allocator, config.io, config.socket, nowhere, config.parameters, true);
+            self.prepare(
+                allocator,
+                config.io,
+                config.socket,
+                nowhere,
+                config.parameters,
+                config.keep_alive_ms,
+                true,
+            );
             if (S.limits.connections > Socket.max_connections) return error.TooManyConnections;
             self.alpn = config.alpn;
             self.hybrid_groups = config.hybrid_groups;
@@ -678,7 +690,15 @@ pub fn Endpoint(comptime S: type) type {
         /// `connect` too. `allocator` is as in `listen`.
         pub fn connect(self: *Self, allocator: Allocator, config: Connect) ConnectError!Connection {
             const io = config.io;
-            self.prepare(allocator, io, config.socket, config.peer, config.parameters, false);
+            self.prepare(
+                allocator,
+                io,
+                config.socket,
+                config.peer,
+                config.parameters,
+                config.keep_alive_ms,
+                false,
+            );
             if (S.limits.connections > Socket.max_connections) return error.TooManyConnections;
             try self.allocateFlight(.client);
             try self.allocateStreams();
@@ -754,6 +774,7 @@ pub fn Endpoint(comptime S: type) type {
             socket: Io.net.Socket,
             peer: IpAddress,
             parameters: TransportParameters,
+            keep_alive_ms: u64,
             allow_accept: bool,
         ) void {
             self.sizing.prepare();
@@ -801,6 +822,7 @@ pub fn Endpoint(comptime S: type) type {
                     .loss = self.sizing.loss(index),
                     .idle_timeout_ms = self.parameters.max_idle_timeout orelse 0,
                     .max_ack_delay_ms = self.parameters.maxAckDelay(),
+                    .keep_alive_ms = keep_alive_ms,
                     .ack_eliciting_threshold = S.limits.ack_eliciting_threshold,
                     .pool = .{ .context = self, .create = createSlot, .destroy = destroySlot },
                     .peer_streams = .{ .bidi = bidi, .uni = uni },
