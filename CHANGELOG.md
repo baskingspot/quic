@@ -7,6 +7,14 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- RFC 9002 §7.7 send pacing (`quic.Pacer`) wired into `quic.Driver`: smooths
+  congestion-controlled packet transmission into bounded bursts (at most
+  `max_burst_packets = 10` datagrams, capped at the initial-window ceiling)
+  spaced at `1.25 * cwnd / max(smoothed_rtt, granularity)`. `Driver` owns
+  `pacer: Pacer`, refills tokens on `advance()` and `feed()`, exposes pending
+  pacing deadlines through `nextDeadline()` only when congestion-controlled
+  work is owed, gates `hasImmediateTransmit()` so event loops do not busy-spin,
+  and exempts standalone ACKs, `CONNECTION_CLOSE`, and PTO probes (§6.2.4, §7.7).
 - Larger bounded out-of-order range tables and coalesce-before-reject merging
   for bulk bursts under loss: `ReceiveStream.pending_capacity`,
   `SendStream.pending_capacity`, `SendStream.lost_capacity`, and

@@ -33,6 +33,7 @@ const connection_setup = @import("connection_setup.zig");
 const error_code = @import("error_code.zig");
 const frame = @import("frame.zig");
 const handshake = @import("handshake.zig");
+const Pacer = @import("Pacer.zig");
 const packet = @import("packet.zig");
 const protection = @import("protection.zig");
 const ReceiveStream = @import("ReceiveStream.zig");
@@ -338,6 +339,8 @@ recovery_spaces: [3]*Recovery.Space,
 recovery: RecoveryDriver,
 /// RFC 9002 §7 NewReno congestion controller for this connection.
 congestion: Congestion,
+/// RFC 9002 §7.7 send pacer smoothing congestion-controlled bursts.
+pacer: Pacer,
 /// §10.1: monotonic time when a packet last opened, restarting the idle timer.
 received_at: Duration,
 idle_timeout: Duration,
@@ -376,6 +379,7 @@ pub fn init(self: *Driver, options: Options) void {
         .recovery_spaces = .{ &options.loss.spaces[0], &options.loss.spaces[1], &options.loss.spaces[2] },
         .recovery = undefined,
         .congestion = .init(storage.max_datagram),
+        .pacer = .init(storage.max_datagram),
         .received_at = 0,
         .idle_timeout = options.idle_timeout_ms *| std.time.ns_per_ms,
         .max_ack_delay = options.max_ack_delay_ms *| std.time.ns_per_ms,
@@ -445,6 +449,7 @@ pub fn reset(self: *Driver, loss: Conn.Loss) void {
     self.recovery_spaces = .{ &loss.spaces[0], &loss.spaces[1], &loss.spaces[2] };
     self.recovery = .init(loss.shared, &self.recovery_spaces);
     self.congestion = .init(self.storage.max_datagram);
+    self.pacer = .init(self.storage.max_datagram);
 }
 
 /// Start a connection at monotonic time `now`. For a server, `first` is the
@@ -548,16 +553,19 @@ pub fn feed(
     if (self.conn.peer_max_streams.uni > prev_uni_credit) {
         self.events.push(.{ .stream_credit = .uni });
     }
+    self.pacer.refill(now, self.congestion.window, self.smoothedRtt());
     self.settle(prev_streams);
 }
 
-/// Advance idle, loss, and probe timers to `now`. Does not transmit; call
-/// `pollTransmit` afterward to drain any queued retransmissions or probes.
+/// Advance idle, loss, probe, and pacing timers to `now`. Does not transmit;
+/// call `pollTransmit` afterward to drain any queued retransmissions, probes,
+/// or paced packets.
 pub fn advance(self: *Driver, now: Duration, scratch: *Scratch) void {
     if (self.phase == .idle or self.phase == .closing or self.phase == .closed) return;
     if (self.idleDeadline()) |deadline| {
         if (now >= deadline) return self.fail(error.IdleTimeout);
     }
+    self.pacer.refill(now, self.congestion.window, self.smoothedRtt());
     const due = self.recovery.deadline(self.conn.recoveryOptions());
     if (due.kind != .none and !self.recoveryAffordable(due)) return;
     self.pollRecovery(now, scratch) catch |err| self.fail(err);
@@ -594,7 +602,8 @@ pub fn pollTransmit(
 }
 
 /// Next monotonic deadline (in the same units as `now`), or null when no timer
-/// is pending.
+/// is pending. Includes idle, recovery (loss/PTO), delayed-ACK, and send-pacing
+/// deadlines when congestion-controlled data is waiting to leave.
 pub fn nextDeadline(self: *const Driver) ?Duration {
     if (self.phase == .idle or self.phase == .closed) return null;
     var at = self.idleDeadline();
@@ -607,15 +616,21 @@ pub fn nextDeadline(self: *const Driver) ?Duration {
             at = if (at) |existing| @min(existing, ack_at) else ack_at;
         }
     }
+    const cc_cap = self.congestionPayloadCap();
+    if (cc_cap > 0 and self.hasCongestionControlledWork(cc_cap)) {
+        if (self.pacer.deadline(self.congestion.window, self.smoothedRtt())) |pace_at| {
+            at = if (at) |existing| @min(existing, pace_at) else pace_at;
+        }
+    }
     return at;
 }
 
 /// Whether `pollTransmit` currently has a packet ready to emit without waiting
-/// for a timer or another application write.
+/// for a timer (including pacing) or another application write.
 pub fn hasImmediateTransmit(self: *const Driver, now: Duration) bool {
     if (self.phase == .closing) return true;
     if (self.phase == .idle or self.phase == .closed) return false;
-    // RFC 9002 §6.2.4 / §7: PTO probes and standalone ACKs bypass cwnd.
+    // RFC 9002 §6.2.4 / §7 / §7.7: PTO probes and standalone ACKs bypass cwnd and pacing.
     if (self.pending_probe != null) return true;
     if (self.pending_replay) |replay| {
         if (replay.bypass_congestion) return true;
@@ -625,7 +640,11 @@ pub fn hasImmediateTransmit(self: *const Driver, now: Duration) bool {
 
     const cc_cap = self.congestionPayloadCap();
     if (cc_cap == 0) return false;
+    if (!self.hasCongestionControlledWork(cc_cap)) return false;
+    return self.pacer.nextSendAt(now, self.congestion.window, self.smoothedRtt()) == null;
+}
 
+fn hasCongestionControlledWork(self: *const Driver, cc_cap: u32) bool {
     if (self.pending_replay) |replay| {
         return replay.space != .initial or cc_cap >= initial_payload_floor;
     }
@@ -635,12 +654,12 @@ pub fn hasImmediateTransmit(self: *const Driver, now: Duration) bool {
         }
         return true;
     }
-    if (self.conn.initial != null or self.conn.handshake != null) {
-        if (self.conn.initial != null and self.conn.handshake == null) {
-            return cc_cap >= initial_payload_floor;
-        }
-        return true;
-    }
+    const unsent_initial = self.conn.initial != null and
+        self.conn.crypto_sent[0].sent < self.conn.crypto_sent[0].len;
+    const unsent_handshake = self.conn.handshake != null and
+        self.conn.crypto_sent[1].sent < self.conn.crypto_sent[1].len;
+    if (unsent_initial and cc_cap >= initial_payload_floor) return true;
+    if (unsent_handshake) return true;
     if (self.conn.role == .server and
         (!self.conn.confirmation_sent or self.conn.confirmation == .lost)) return true;
     if (self.owe_control > 0) return true;
@@ -911,20 +930,24 @@ fn emitPendingClose(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) 
 }
 
 fn pollOnePacket(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) Failure!?u32 {
+    const cc_cap = self.congestionPayloadCap();
+    const pacer_ready = cc_cap > 0 and
+        self.pacer.nextSendAt(now, self.congestion.window, self.smoothedRtt()) == null;
+
     // 1. Queued crypto replay (Retry, loss, or PTO in Initial/Handshake space).
     if (self.pending_replay) |*replay| {
-        if (try self.pollReplayChunk(replay, now, out, scratch)) |len| return len;
+        if (replay.bypass_congestion or pacer_ready) {
+            if (try self.pollReplayChunk(replay, now, out, scratch)) |len| return len;
+        }
     }
 
-    // 2. Queued PTO probes (RFC 9002 §6.2.4 / §7.1: exempt from cwnd).
+    // 2. Queued PTO probes (RFC 9002 §6.2.4 / §7.1 / §7.7: exempt from cwnd and pacing).
     if (self.pending_probe) |*probe_state| {
         if (try self.pollProbePacket(probe_state, now, out, scratch)) |len| return len;
     }
 
-    const cc_cap = self.congestionPayloadCap();
-
-    // 3. Handshake CRYPTO bytes (congestion-controlled).
-    if (cc_cap > 0 and (!self.conn.handshake_done or self.conn.initial != null or self.conn.handshake != null)) {
+    // 3. Handshake CRYPTO bytes (congestion-controlled and paced).
+    if (pacer_ready and (!self.conn.handshake_done or self.conn.initial != null or self.conn.handshake != null)) {
         const prev_init = self.spaceInFlightBytes(.initial);
         const prev_hs = self.spaceInFlightBytes(.handshake);
         const sent = try self.conn.writeHandshake(scratch.scratch, out, cc_cap, now);
@@ -936,27 +959,27 @@ fn pollOnePacket(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) Fai
             self.congestion.bytes_in_flight -|= prev_hs;
         }
         if (sent) |len| {
-            self.congestion.onPacketSent(len, true);
+            self.notePacedSend(now, len);
             self.noteEstablished();
             return len;
         }
     }
     self.noteEstablished();
 
-    // 4. Server HANDSHAKE_DONE confirmation (congestion-controlled).
-    if (cc_cap > 0 and self.conn.role == .server and
+    // 4. Server HANDSHAKE_DONE confirmation (congestion-controlled and paced).
+    if (pacer_ready and self.conn.role == .server and
         (!self.conn.confirmation_sent or self.conn.confirmation == .lost))
     {
         if (self.sentHasRoom(.app)) {
             if (try self.conn.writeConfirmation(out, cc_cap, now)) |len| {
-                self.congestion.onPacketSent(len, true);
+                self.notePacedSend(now, len);
                 return len;
             }
         }
     }
 
-    // 5. 1-RTT control, flow control, and stream data (congestion-controlled).
-    if (cc_cap > 0 and self.conn.app != null) {
+    // 5. 1-RTT control, flow control, and stream data (congestion-controlled and paced).
+    if (pacer_ready and self.conn.app != null) {
         if (try self.pollControl(now, out, cc_cap, scratch)) |len| return len;
         if (self.sentHasRoom(.app)) {
             if (try self.conn.writeFlowControl(
@@ -966,20 +989,29 @@ fn pollOnePacket(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) Fai
                 cc_cap,
                 now,
             )) |len| {
-                self.congestion.onPacketSent(len, true);
+                self.notePacedSend(now, len);
                 return len;
             }
         }
         if (try self.pollStreamPacket(now, out, cc_cap, scratch)) |len| return len;
     }
 
-    // 6. Standalone ACKs (RFC 9002 §7: not congestion-controlled, not in flight).
+    // 6. Standalone ACKs (RFC 9002 §7 / §7.7: not congestion-controlled, not paced).
     var owed: [3]Conn.SpaceId = undefined;
     for (self.conn.acksOwed(&owed)) |id| {
         if (id == .app and !self.appAckDue(now)) continue;
         if (try self.conn.writeAck(id, out, self.payloadCap(), now)) |len| return len;
     }
     return null;
+}
+
+fn notePacedSend(self: *Driver, now: Duration, length: u32) void {
+    self.congestion.onPacketSent(length, true);
+    self.pacer.onPacketSent(now, length, self.congestion.window, self.smoothedRtt());
+}
+
+fn smoothedRtt(self: *const Driver) Duration {
+    return self.recovery.shared.rtt.smoothed;
 }
 
 fn pollReplayChunk(
@@ -1008,7 +1040,11 @@ fn pollReplayChunk(
     } });
     const payload = self.padded(id, &writer, scratch.scratch, cap) orelse return null;
     const length = try self.conn.writeFrames(id, payload, out, .data(now));
-    self.congestion.onPacketSent(length, true);
+    if (replay.bypass_congestion) {
+        self.congestion.onPacketSent(length, true);
+    } else {
+        self.notePacedSend(now, length);
+    }
     replay.offset += chunk;
     replay.bypass_congestion = false;
     if (replay.offset >= bytes.len) self.pending_replay = null;
@@ -1107,7 +1143,7 @@ fn sealOwed(
     if (writer.written().len > cap) return null;
     const number = self.conn.app.?.next_packet_number;
     const length = try self.conn.writeFrames(.app, writer.written(), out, .data(now));
-    self.congestion.onPacketSent(length, true);
+    self.notePacedSend(now, length);
     self.claimRecord(number, owed);
     return length;
 }
@@ -1137,7 +1173,7 @@ fn pollStreamPacket(
         .max_payload = cap,
         .now = now,
     })) orelse return null;
-    self.congestion.onPacketSent(pkt.length, true);
+    self.notePacedSend(now, pkt.length);
     return pkt.length;
 }
 
@@ -2497,4 +2533,157 @@ test "Driver: Retry clears prior Initial bytes from bytes_in_flight" {
         totalRecoveryInFlight(&pair.client_driver),
         pair.client_driver.congestion.bytes_in_flight,
     );
+}
+
+// RFC 9002 §7.7 — at a large cwnd (1 MiB), Driver caps the unpaced burst to
+// `pacer.max_burst`, exposes the pacing deadline via `nextDeadline()`, reports
+// `hasImmediateTransmit == false` (no busy-spin), and resumes cleanly on
+// `advance(deadline)`.
+test "Driver: pacing caps large-cwnd bursts, arms nextDeadline, and avoids busy-spin" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 60_000_000_000;
+    try pair.init(60_000, 4, t0);
+    try pair.pump(t0);
+
+    // Open a wide 1 MiB cwnd and flow-control windows, and seed a 10 ms RTT so
+    // the pacing interval is well-separated from recovery/idle timers.
+    pair.client_driver.congestion.window = 1024 * 1024;
+    pair.client_shared.rtt.smoothed = Recovery.ms(10);
+    pair.client_shared.rtt.min_rtt = Recovery.ms(10);
+    pair.client_shared.rtt.first = true;
+    pair.client_driver.conn.send_window.limit = 1024 * 1024;
+
+    // Use 4 streams × 4096 B = 16,384 B (> 12,800 B max_burst) so one unpaced
+    // pass would otherwise blast all ~14 packets at once.
+    pair.client_driver.conn.streams_allowed.bidi = 0;
+    var streams: [4]Held = undefined;
+    var chunk: [4096]u8 = @splat(0x44);
+    try pair.server_driver.conn.allowStreams(.bidi, 2);
+    try pair.pump(t0 + Recovery.ms(1));
+    for (0..4) |i| {
+        streams[i] = try pair.client_driver.tryOpenStream(.bidi);
+        const entry = try pair.client_driver.heldStream(streams[i]);
+        entry.send.limit = 4096;
+        _ = try pair.client_driver.writeStream(streams[i], &chunk);
+    }
+
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    const t_send = t0 + Recovery.ms(20);
+    // Refill pacer cleanly at t_send so initial burst starts full (12,800 B).
+    pair.client_driver.advance(t_send, &sc);
+
+    var burst_bytes: u64 = 0;
+    var burst_packets: usize = 0;
+    while (try pair.client_driver.pollTransmit(t_send, &out, &sc)) |tx| {
+        burst_bytes += tx.len;
+        burst_packets += 1;
+        // Never emit a giant burst exceeding max_burst + one datagram rounding.
+        try testing.expect(burst_bytes <= pair.client_driver.pacer.max_burst + TestPair.max_dg);
+    }
+
+    // Burst stopped before draining all 16 KiB because pacing engaged while
+    // cwnd still has ~1 MiB of room!
+    try testing.expect(burst_packets >= 9 and burst_packets <= 11);
+    try testing.expect(pair.client_driver.congestionPayloadCap() > 0);
+    try testing.expect(!pair.client_driver.hasImmediateTransmit(t_send));
+
+    // `nextDeadline()` must expose the pacing deadline (< recovery/idle).
+    const pace_at = pair.client_driver.nextDeadline() orelse return error.TestUnexpectedResult;
+    try testing.expect(pace_at > t_send);
+    try testing.expect(pace_at < t_send + Recovery.ms(5));
+
+    // Polling before the deadline emits nothing and stays non-immediate.
+    try testing.expectEqual(
+        @as(?Transmit, null),
+        try pair.client_driver.pollTransmit(pace_at - 1, &out, &sc),
+    );
+    try testing.expect(!pair.client_driver.hasImmediateTransmit(pace_at - 1));
+
+    // At `pace_at`, `advance` refills tokens, `hasImmediateTransmit` turns true,
+    // and the next paced packet leaves immediately.
+    pair.client_driver.advance(pace_at, &sc);
+    try testing.expect(pair.client_driver.hasImmediateTransmit(pace_at));
+    const next_tx = (try pair.client_driver.pollTransmit(pace_at, &out, &sc)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(next_tx.len > 0);
+}
+
+// RFC 9002 §7.7 & §6.2.4 — standalone ACKs, PTO probes, and pull-mode
+// CONNECTION_CLOSE bypass the pacer even when tokens are exhausted.
+test "Driver: standalone ACK, PTO probe, and CONNECTION_CLOSE bypass pacing" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 70_000_000_000;
+    try pair.init(60_000, 2, t0);
+    try pair.pump(t0);
+
+    const h = try pair.client_driver.tryOpenStream(.bidi);
+    var data: [2048]u8 = @splat(0x77);
+    _ = try pair.client_driver.writeStream(h, &data);
+
+    // Force pacer tokens to 0 with a pending 10 ms pacing delay.
+    pair.client_shared.rtt.smoothed = Recovery.ms(100);
+    pair.client_driver.pacer.started = true;
+    pair.client_driver.pacer.tokens = 0;
+    pair.client_driver.pacer.debt = 0;
+    pair.client_driver.pacer.last_send = t0;
+
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    // Stream data is paced and blocked right now.
+    try testing.expect(!pair.client_driver.hasImmediateTransmit(t0));
+    try testing.expectEqual(@as(?Transmit, null), try pair.client_driver.pollTransmit(t0, &out, &sc));
+
+    // 1. Standalone ACK bypasses pacing immediately.
+    var ping: [64]u8 = undefined;
+    const p1 = try pair.server_driver.conn.writeFrames(.app, &.{0x01}, &ping, .data(t0));
+    pair.client_driver.feed(t0, TestPair.server_addr, ping[0..p1], &sc);
+    const p2 = try pair.server_driver.conn.writeFrames(.app, &.{0x01}, &ping, .data(t0));
+    pair.client_driver.feed(t0, TestPair.server_addr, ping[0..p2], &sc);
+    try testing.expect(pair.client_driver.hasImmediateTransmit(t0));
+    const ack_tx = (try pair.client_driver.pollTransmit(t0, &out, &sc)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(ack_tx.len > 0);
+    // Stream data is still paced afterward.
+    try testing.expect(!pair.client_driver.hasImmediateTransmit(t0));
+
+    // 2. PTO probe bypasses pacing immediately.
+    pair.client_driver.pending_probe = .{ .space = .app, .remaining = 1 };
+    try testing.expect(pair.client_driver.hasImmediateTransmit(t0));
+    const probe_tx = (try pair.client_driver.pollTransmit(t0, &out, &sc)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(probe_tx.len > 0);
+    try testing.expect(!pair.client_driver.hasImmediateTransmit(t0));
+
+    // 3. Pull-mode CONNECTION_CLOSE bypasses pacing immediately.
+    pair.client_driver.close(0);
+    try testing.expect(pair.client_driver.hasImmediateTransmit(t0));
+    const close_tx = (try pair.client_driver.pollTransmit(t0, &out, &sc)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(close_tx.len > 0);
+    try testing.expectEqual(Phase.closed, pair.client_driver.phase);
+}
+
+// RFC 9002 §7.7 — when no congestion-controlled work remains, exhausting the
+// pacer's tokens does not arm a spurious pacing deadline.
+test "Driver: idle connection does not arm spurious pacing deadline" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 80_000_000_000;
+    try pair.init(60_000, 2, t0);
+    try pair.pump(t0);
+    // Flush the handshake's delayed 1-RTT ACK so only the idle timer remains.
+    try pair.pump(t0 + Recovery.ms(30));
+
+    // Exhaust pacer tokens with nothing left to send.
+    pair.client_shared.rtt.smoothed = Recovery.ms(10);
+    pair.client_driver.pacer.started = true;
+    pair.client_driver.pacer.tokens = 0;
+    pair.client_driver.pacer.last_send = t0 + Recovery.ms(30);
+
+    // Only the idle timeout should be armed — NOT a sub-millisecond pacing timer.
+    const due = pair.client_driver.nextDeadline() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(pair.client_driver.idleDeadline().?, due);
 }
