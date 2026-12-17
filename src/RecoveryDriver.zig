@@ -53,11 +53,21 @@ pub fn init(shared: *Recovery, spaces: []const *Recovery.Space) RecoveryDriver {
     return .{ .shared = shared, .spaces = spaces };
 }
 
-/// The next deadline, or null when nothing is armed.
+/// The next deadline, or unarmed when nothing is armed.
 ///
-/// A.8 checks the loss timers first: a time-threshold loss that is due beats a
-/// probe timeout that would fire sooner, because the loss is information and
-/// the probe is a guess.
+/// Follows RFC 9002 Appendix A.8 (`GetLossTimeAndSpace` and
+/// `GetPtoTimeAndSpace`):
+/// 1. Any space with a loss timer wins over PTO.
+/// 2. Otherwise, the earliest PTO among spaces that currently have
+///    ack-eliciting packets in flight wins; Application Data (index 2 when
+///    three spaces are present) is skipped until `handshake_confirmed` and
+///    includes `max_ack_delay` once confirmed (§6.2.1).
+/// 3. Only when no space has ack-eliciting packets in flight and
+///    `!peer_address_validated` (an unconfirmed client, §6.2.2.1) is an
+///    anti-deadlock PTO armed — on Handshake if `has_handshake_keys` and not
+///    discarded, else Initial if not discarded, anchored at the latest
+///    ack-eliciting send time across spaces so an unused space never fires at
+///    timestamp zero.
 pub fn deadline(self: *const RecoveryDriver, options: Options) Deadline {
     var best: Deadline = Deadline.unarmed;
 
@@ -69,14 +79,35 @@ pub fn deadline(self: *const RecoveryDriver, options: Options) Deadline {
     }
     if (best.kind == .loss) return best;
 
+    var any_in_flight = false;
+    var latest_send: Duration = 0;
     for (self.spaces, 0..) |space, index| {
-        const timer = space.nextTimer(options);
-        if (timer.kind != .probe) continue;
-        if (best.kind == .none or timer.at < best.at) {
-            best = .{ .kind = .probe, .at = timer.at, .space = index };
+        latest_send = @max(latest_send, space.last_ack_eliciting);
+        if (space.discarded) continue;
+        if (!space.hasAckElicitingInFlight()) continue;
+        any_in_flight = true;
+        const is_app = self.spaces.len >= 3 and index == 2;
+        if (is_app and !options.handshake_confirmed) continue;
+        const extra = if (is_app) options.max_ack_delay else 0;
+        const at = space.last_ack_eliciting +| space.ptoDuration(extra);
+        if (best.kind == .none or at < best.at) {
+            best = .{ .kind = .probe, .at = at, .space = index };
         }
     }
-    return best;
+    if (any_in_flight) return best;
+
+    if (options.peer_address_validated) return .unarmed;
+
+    // RFC 9002 A.8 anti-deadlock PTO when no ack-eliciting packets are in flight.
+    if (self.spaces.len >= 2 and options.has_handshake_keys and !self.spaces[1].discarded) {
+        const at = latest_send +| self.spaces[1].ptoDuration(0);
+        return .{ .kind = .probe, .at = at, .space = 1 };
+    }
+    if (self.spaces.len >= 1 and !self.spaces[0].discarded) {
+        const at = latest_send +| self.spaces[0].ptoDuration(0);
+        return .{ .kind = .probe, .at = at, .space = 0 };
+    }
+    return .unarmed;
 }
 
 /// Fire the deadline if `now` has reached it.
@@ -280,4 +311,77 @@ test "RFC 9002 §6.4, discarding a space removes its timer and keeps the RTT" {
     var events_lost: [64]Recovery.SentPacket = undefined;
     var events: Recovery.Events = .init(&events_acked, &events_lost);
     try testing.expect((try h.driver.poll(ms(1000), .{}, .client, &events)) == null);
+}
+
+// RFC 9002 Appendix A.8 — empty/uninstalled spaces never steal PTO from spaces
+// with ack-eliciting packets in flight, Application Data skips PTO until
+// handshake confirmation, and client anti-deadlock anchors on latest_send and
+// respects `has_handshake_keys`.
+test "RFC 9002 A.8, three-space PTO arbitration skips empty spaces and unconfirmed app space" {
+    var shared: Recovery = .init();
+    var sent_i: [8]Recovery.SentPacket = undefined;
+    var sent_h: [8]Recovery.SentPacket = undefined;
+    var sent_a: [8]Recovery.SentPacket = undefined;
+    var sp_i = shared.space(&sent_i);
+    var sp_h = shared.space(&sent_h);
+    var sp_a = shared.space(&sent_a);
+    const spaces = [_]*Recovery.Space{ &sp_i, &sp_h, &sp_a };
+    const drv: RecoveryDriver = .init(&shared, &spaces);
+    const ms = Recovery.ms;
+
+    shared.rtt.onSample(0, ms(10), 0, .{});
+    const t0 = ms(10_000);
+    try sp_h.onPacketSent(0, t0, true, true, 1200);
+
+    // Server (peer_address_validated = true): empty Initial and empty App (both
+    // with last_ack_eliciting = 0) must not beat Handshake at t0.
+    const srv_due = drv.deadline(.{
+        .peer_address_validated = true,
+        .handshake_confirmed = false,
+        .has_handshake_keys = true,
+    });
+    try testing.expectEqual(Recovery.TimerKind.probe, srv_due.kind);
+    try testing.expectEqual(@as(usize, 1), srv_due.space);
+    try testing.expectEqual(t0 + shared.rtt.ptoBase(), srv_due.at);
+
+    // Even when App has packets in flight, App PTO is skipped until confirmed.
+    try sp_a.onPacketSent(0, t0 - ms(5), true, true, 1200);
+    const unconfirmed = drv.deadline(.{
+        .peer_address_validated = true,
+        .handshake_confirmed = false,
+    });
+    try testing.expectEqual(@as(usize, 1), unconfirmed.space);
+
+    // Once confirmed, App PTO includes max_ack_delay (§6.2.1).
+    sp_h.discard();
+    const confirmed = drv.deadline(.{
+        .peer_address_validated = true,
+        .handshake_confirmed = true,
+        .max_ack_delay = ms(25),
+    });
+    try testing.expectEqual(@as(usize, 2), confirmed.space);
+    try testing.expectEqual((t0 - ms(5)) + shared.rtt.ptoBase() + ms(25), confirmed.at);
+
+    // Client anti-deadlock with nothing in flight: anchors on latest_send (not 0),
+    // picks Initial when Handshake keys are absent, Handshake when installed.
+    sp_a.discard();
+    var sp_h2 = shared.space(&sent_h);
+    const spaces2 = [_]*Recovery.Space{ &sp_i, &sp_h2, &sp_a };
+    const drv2: RecoveryDriver = .init(&shared, &spaces2);
+    sp_i.last_ack_eliciting = t0;
+    const no_hs = drv2.deadline(.{
+        .peer_address_validated = false,
+        .has_handshake_keys = false,
+    });
+    try testing.expectEqual(Recovery.TimerKind.probe, no_hs.kind);
+    try testing.expectEqual(@as(usize, 0), no_hs.space);
+    try testing.expectEqual(t0 + shared.rtt.ptoBase(), no_hs.at);
+
+    const with_hs = drv2.deadline(.{
+        .peer_address_validated = false,
+        .has_handshake_keys = true,
+    });
+    try testing.expectEqual(Recovery.TimerKind.probe, with_hs.kind);
+    try testing.expectEqual(@as(usize, 1), with_hs.space);
+    try testing.expectEqual(t0 + shared.rtt.ptoBase(), with_hs.at);
 }
