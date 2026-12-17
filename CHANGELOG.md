@@ -7,6 +7,18 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- Handshake PTO arbitration and RTT sampling under datagram reordering
+  (RFC 9002 §5.1, §6.2.1, §6.2.2.1, Appendix A.8):
+  `Conn.peerCompletedAddressValidation()` supplies RFC 9002's address-validation
+  verdict to recovery options separately from RFC 9000 §8.1's server
+  anti-amplification flag, `RecoveryDriver` restricts normal PTO to spaces with
+  ack-eliciting packets in flight, skips Application Data until
+  `handshake_confirmed`, adds `max_ack_delay` to confirmed Application Data
+  PTOs, and anchors client anti-deadlock PTO on the latest send time across
+  spaces using `Recovery.Options.has_handshake_keys`; `Recovery.Space` falls
+  back to the newest newly acknowledged tracked packet's send time when
+  `ack.largest` advances onto an untracked packet; and `Driver` clears stale
+  probes on absent spaces.
 - RFC 9002 §7.7 send pacing (`quic.Pacer`) wired into `quic.Driver`: smooths
   congestion-controlled packet transmission into bounded bursts (at most
   `max_burst_packets = 10` datagrams, capped at the initial-window ceiling)

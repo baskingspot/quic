@@ -78,6 +78,9 @@ pub const Options = struct {
     /// §6.2.1: a client that is not yet certain the server validated its
     /// address does not reset the PTO backoff on an acknowledgment.
     peer_address_validated: bool = true,
+    /// RFC 9002 Appendix A.8: whether Handshake keys are currently installed
+    /// (for choosing Handshake vs Initial on client anti-deadlock PTO).
+    has_handshake_keys: bool = true,
 };
 
 pub const Error = error{
@@ -431,7 +434,8 @@ pub const Space = struct {
 
         events.clear();
 
-        self.largest_acked = if (self.largest_acked) |largest|
+        const prev_largest = self.largest_acked;
+        self.largest_acked = if (prev_largest) |largest|
             @max(largest, ack.largest)
         else
             ack.largest;
@@ -440,6 +444,8 @@ pub const Space = struct {
         var acked_largest_eliciting = false;
         var largest_was_new = false;
         var largest_send_time: Duration = 0;
+        var max_acked_pn: ?u64 = null;
+        var max_acked_send_time: Duration = 0;
         while (index < self.sent_len) {
             const packet = self.sent[index];
             if (!ackedBy(ack, packet.packet_number)) {
@@ -447,6 +453,10 @@ pub const Space = struct {
                 continue;
             }
             if (packet.ack_eliciting) acked_largest_eliciting = true;
+            if (max_acked_pn == null or packet.packet_number > max_acked_pn.?) {
+                max_acked_pn = packet.packet_number;
+                max_acked_send_time = packet.time_sent;
+            }
             if (packet.packet_number == ack.largest) {
                 largest_was_new = true;
                 largest_send_time = packet.time_sent;
@@ -458,6 +468,19 @@ pub const Space = struct {
         }
 
         if (events.acked_len == 0) return;
+
+        // §5.1: if `ack.largest` advanced past the previous `largest_acked`
+        // while naming an untracked packet (such as a standalone ACK sent after
+        // data) and at least one ack-eliciting packet was newly acknowledged,
+        // anchor the RTT sample on the newest newly-acknowledged tracked packet
+        // so the estimator does not stall at `initial_rtt`.
+        if (!largest_was_new and acked_largest_eliciting) {
+            const ack_advanced = prev_largest == null or ack.largest > prev_largest.?;
+            if (ack_advanced and max_acked_pn != null) {
+                largest_was_new = true;
+                largest_send_time = max_acked_send_time;
+            }
+        }
 
         // §5.1: a sample only from a newly acknowledged largest packet, and only
         // when at least one newly acknowledged packet was ack-eliciting.
@@ -570,9 +593,19 @@ pub const Space = struct {
         // §6.2.1: the period doubles with each timeout. The count is the
         // connection's, so a timeout in one space lengthens the next in every
         // other one.
-        const backoff: u64 = @as(u64, 1) << @intCast(self.shared.pto_count);
-        const duration = self.shared.rtt.ptoBase() * backoff;
-        return .{ .kind = .probe, .at = self.last_ack_eliciting + duration };
+        return .{ .kind = .probe, .at = self.last_ack_eliciting +| self.ptoDuration(0) };
+    }
+
+    /// §6.2.1: the PTO backoff duration for this space, adding `extra_delay`
+    /// (`max_ack_delay` for the Application Data space once confirmed).
+    pub fn ptoDuration(self: *const Space, extra_delay: Duration) Duration {
+        const backoff: u64 = @as(u64, 1) << self.shared.pto_count;
+        return (self.shared.rtt.ptoBase() +| extra_delay) *| backoff;
+    }
+
+    /// Whether this space currently has an ack-eliciting packet in flight.
+    pub fn hasAckElicitingInFlight(self: *const Space) bool {
+        return self.ackElicitingInFlight();
     }
 
     /// Handle the timer firing (§6.2, A.9). Either the time threshold declared
@@ -1232,4 +1265,28 @@ test "RFC 9002 §7.6.2, a run that is too quick is not persistent congestion" {
     try sp.onAckReceived(&ack, ms(4), .{}, &events);
     try expectNumbers(events.lostPackets(), &.{ 0, 1, 2 });
     try testing.expect(!events.persistent_congestion);
+}
+
+// RFC 9002 §5.1 — when a standalone (untracked) ACK was sent after a tracked
+// ack-eliciting packet and the peer acknowledges both in one ACK frame, the
+// newly acknowledged ack-eliciting packet still seeds the RTT estimate.
+test "RFC 9002 §5.1, RTT sample succeeds when largest acknowledged is an untracked packet" {
+    var h: Harness = .{};
+    var sp = h.space();
+    try sp.onPacketSent(1, ms(100), true, true, 1200);
+    // Packet 2 was a standalone ACK (untracked); peer ACKs 1..2 with largest=2.
+    const ack: frame.Ack = .{
+        .largest = 2,
+        .delay = 0,
+        .first_range = 1,
+        .range_count = 0,
+        .bytes = &.{},
+        .ecn = null,
+    };
+    var events_acked: [8]SentPacket = undefined;
+    var events_lost: [8]SentPacket = undefined;
+    var events: Events = .init(&events_acked, &events_lost);
+    try sp.onAckReceived(&ack, ms(104), .{}, &events);
+    try testing.expect(h.conn.rtt.first);
+    try testing.expectEqual(ms(4), h.conn.rtt.smoothed);
 }

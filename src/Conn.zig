@@ -1108,7 +1108,13 @@ bytes_sent: u64,
 /// §6.2.1 of RFC 9002: a client that has not seen its peer validate its address
 /// keeps its PTO backoff across acknowledgments. The machine flips this when it
 /// processes a Handshake packet (§8.1); the caller flips it for a token.
+/// §8.1: whether this server has validated the client's address (always true
+/// for a client). Gates the 3× anti-amplification budget.
 peer_address_validated: bool,
+/// RFC 9002 §6.2.2.1 / A.8: whether the peer has completed address validation
+/// (always true for a server; becomes true for a client on receiving a
+/// Handshake or 1-RTT ACK, or HANDSHAKE_DONE).
+peer_completed_address_validation: bool,
 /// Initial keys are derivable from the connection ID alone, so this space
 /// exists from `init`, and goes when §17.2.2.1 says it is no longer needed.
 initial: ?Space,
@@ -1236,6 +1242,7 @@ pub fn init(config: Config) Conn {
         .max_data_latest = .idle,
         .max_streams_latest = .{ .bidi = .idle, .uni = .idle },
         .peer_address_validated = config.peer_address_validated,
+        .peer_completed_address_validation = config.role == .server,
         .retry_source_connection_id = "",
         .send_streams = PeerStreamLimits.empty,
         .max_ack_delay = 0,
@@ -1882,6 +1889,12 @@ fn onAck(
     // nothing has been sent in this space at all.
     if (ack.largest >= space.next_packet_number) return error.ProtocolViolation;
 
+    // RFC 9002 §6.2.2.1 / A.8: a client learns the server validated its address
+    // upon receiving a Handshake or 1-RTT ACK (or HANDSHAKE_DONE).
+    if (self.role == .client and (id == .handshake or id == .app)) {
+        self.peer_completed_address_validation = true;
+    }
+
     var scaled = ack;
     scaled.delay = self.ackDelay(ack.delay);
     try space.recovery.onAckReceived(&scaled, now, self.recoveryOptions(), events);
@@ -2011,13 +2024,22 @@ pub fn handshakeConfirmed(self: *const Conn) bool {
     return false;
 }
 
+/// RFC 9002 Appendix A.8 `PeerCompletedAddressValidation()`: servers assume
+/// clients validate the server's address implicitly; clients learn it from a
+/// Handshake or 1-RTT ACK or HANDSHAKE_DONE.
+pub fn peerCompletedAddressValidation(self: *const Conn) bool {
+    if (self.role == .server) return true;
+    return self.peer_completed_address_validation or self.handshake_done;
+}
+
 pub fn recoveryOptions(self: *const Conn) Recovery.Options {
     return .{
         .max_ack_delay = self.max_ack_delay,
         // §5.3: `max_ack_delay` bounds a reported delay only once the handshake
         // is confirmed, and §4.1.2 of RFC 9001 is where both roles learn that.
         .handshake_confirmed = self.handshakeConfirmed(),
-        .peer_address_validated = self.peer_address_validated,
+        .peer_address_validated = self.peerCompletedAddressValidation(),
+        .has_handshake_keys = self.handshake != null,
     };
 }
 

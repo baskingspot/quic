@@ -1067,10 +1067,16 @@ fn pollProbePacket(
         else
             null;
     }
-    if (probe_state.remaining == 0 or !self.sentHasRoom(id)) {
-        if (probe_state.remaining == 0) self.pending_probe = null;
+    const has_space = switch (id) {
+        .initial => self.conn.initial != null,
+        .handshake => self.conn.handshake != null,
+        .app => self.conn.app != null,
+    };
+    if (probe_state.remaining == 0 or !has_space) {
+        self.pending_probe = null;
         return null;
     }
+    if (!self.sentHasRoom(id)) return null;
     var writer: Writer = .init(scratch.scratch);
     try frame.write(&writer, .ping);
     const payload = self.padded(id, &writer, scratch.scratch, self.payloadCap()) orelse return null;
