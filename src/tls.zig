@@ -1055,6 +1055,18 @@ pub const Tls = struct {
             },
         }
         try self.capturePeer();
+        // RFC 9001 §4.1.1 / RFC 9000 §12.2: a server may coalesce a 1-RTT
+        // packet behind its Handshake Finished in the same datagram. Derive
+        // the client's 1-RTT application secrets as soon as Server Finished
+        // verifies so `Conn.installSpaces` can open that coalesced 1-RTT
+        // packet instead of dropping it and triggering a spurious loss.
+        if (self.engine == .client) {
+            const client = &self.engine.client;
+            if (client.state() == .server_finished_verified and !self.finished_composed) {
+                _ = try client.sendClientFinished(self.out);
+                self.finished_composed = true;
+            }
+        }
     }
 
     /// A peer alert turns into the connection's close code and nothing else.
@@ -1538,6 +1550,56 @@ test "RFC 9001 §4, a Storage of the smallest limits that hold the fixture compl
     try testing.expectEqualSlices(u8, &server_parameters, client.fixed.engine.peerTransportParameters().?);
     try testing.expect(try client_driver.secrets(.app) != null);
     try testing.expect(try server_driver.secrets(.app) != null);
+}
+
+test "RFC 9001 §4.1.1, client derives 1-RTT secrets on Server Finished before next() is called" {
+    const limits: Limits = .{ .chain = fixture.certificate_der, .alpn = 8, .parameters = 64 };
+    var server: Storage(limits) = undefined;
+    server.init();
+    defer server.deinit();
+    var client: Storage(limits) = undefined;
+    client.init();
+    defer client.deinit();
+
+    const credentials = try server.credentials(fixture.certificate, fixture.key);
+    const server_driver = try server.start(.{ .server = .{
+        .credentials = credentials,
+        .alpn = &.{"h3"},
+    } }, @splat(0x33));
+    const insecure: Trust = .insecure;
+    const client_driver = try client.start(.{ .client = .{
+        .policy = insecure.policy(),
+        .server_name = "localhost",
+        .alpn = &.{"h3"},
+    } }, @splat(0x44));
+
+    const tp = [_]u8{ 0x0f, 0x01, 0x01 };
+    try client_driver.setTransportParameters(&tp);
+    try server_driver.setTransportParameters(&tp);
+
+    // ClientHello -> server.
+    while (try client_driver.next()) |msg| {
+        try server_driver.feed(msg.level, msg.bytes);
+    }
+    // Server flight (ServerHello + EncryptedExtensions + Certificate + CV + Finished) -> client.
+    while (try server_driver.next()) |msg| {
+        try client_driver.feed(msg.level, msg.bytes);
+    }
+
+    // Before the client calls `next()` to drain Client Finished, its 1-RTT
+    // application secrets must already be available so a 1-RTT packet
+    // coalesced behind the server's Handshake Finished in the same datagram
+    // can be opened instead of dropped.
+    try testing.expect(try client_driver.secrets(.app) != null);
+
+    // Client Finished is still emitted on `next()` and completes the server.
+    var emitted_finished = false;
+    while (try client_driver.next()) |msg| {
+        if (msg.level == .handshake) emitted_finished = true;
+        try server_driver.feed(msg.level, msg.bytes);
+    }
+    try testing.expect(emitted_finished);
+    try testing.expect(server_driver.confirmed());
 }
 
 test "RFC 8446 §4, a handshake past its Storage limits fails with NoSpace, never a truncation" {
