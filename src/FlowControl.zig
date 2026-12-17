@@ -20,17 +20,35 @@ limit: u64,
 /// §4.1 says the limit is compared against.
 used: u64,
 /// §4.2: the window this receiver keeps open ahead of what the application has
-/// consumed. It starts at the configured limit and stays there: a raise moves
-/// the advertised limit, not the size of the window.
+/// consumed. A raise moves the advertised limit; this is the size of the
+/// credit the next raise keeps open.
 window: u64,
+/// The upper bound autotuning may grow `window` to.
+max_window: u64,
+/// Monotonic time of the last organic MAX_DATA raise, for the RTT heuristic.
+last_update: ?u64,
 
 /// A receiver's controller, starting from the limit it sends in its transport
-/// parameters.
+/// parameters. `limit` is also the maximum window, so no autotuning runs.
 pub fn init(limit: u64) FlowControl {
+    return initTuned(limit, limit);
+}
+
+/// A controller whose connection window may grow from `limit` to
+/// `max_window`. The caller owns the receive capacity behind `max_window`.
+pub fn initTuned(limit: u64, max_window: u64) FlowControl {
     // §16: a MAX_DATA value is a variable-length integer, so a window that does
     // not fit one could never be advertised.
     assert(limit <= (1 << 62) - 1);
-    return .{ .limit = limit, .used = 0, .window = limit };
+    assert(max_window >= limit);
+    assert(max_window <= (1 << 62) - 1);
+    return .{
+        .limit = limit,
+        .used = 0,
+        .window = limit,
+        .max_window = max_window,
+        .last_update = null,
+    };
 }
 
 pub const Error = error{
@@ -54,17 +72,68 @@ pub fn onStreamProgress(self: *FlowControl, delta: u64) Error!void {
 /// rings, which is the only thing that may open a window: advertising credit
 /// the ring cannot back is how a receiver talks itself into `error.NoSpace`.
 /// The target keeps `window` bytes ahead of consumption, and a raise is worth a
-/// frame only once the credit left is under half a window. That half window is
-/// the hysteresis: without it, every read call that consumed a byte would owe a
-/// frame.
+/// frame once a quarter of the window has been consumed. Sending that early
+/// keeps credit ahead of a slow-start sender; waiting for half can leave the
+/// peer flow-control blocked for an RTT. The quarter window is the hysteresis:
+/// without it, every read call that consumed a byte would owe a frame.
 pub fn nextLimit(self: *const FlowControl, consumed: u64) ?u64 {
     // The application cannot have read what never arrived.
     assert(consumed <= self.used);
+    assert(self.limit >= consumed);
 
     const target = consumed + self.window;
     if (target <= self.limit) return null;
-    if (self.limit - consumed >= self.window / 2) return null;
+    if (!updateDue(self.limit, consumed, self.window)) return null;
     return target;
+}
+
+/// The window target for an organic raise at `now`, doubling when the previous
+/// raise happened within two smoothed RTTs. Growth is bounded by `max_window`
+/// and never shrinks.
+pub fn tunedWindow(self: *const FlowControl, now: u64, rtt: u64) u64 {
+    return tuned(self.window, self.max_window, self.last_update, now, rtt);
+}
+
+/// `nextLimit` with the window autotune applied at send time. The caller must
+/// commit the result with `commitLimit` once the frame is sealed.
+pub fn nextLimitTuned(self: *const FlowControl, consumed: u64, now: u64, rtt: u64) ?u64 {
+    assert(consumed <= self.used);
+    assert(self.limit >= consumed);
+    // The threshold belongs to the window the peer is using now. Autotuning
+    // changes the target only after that window has actually been consumed.
+    if (!updateDue(self.limit, consumed, self.window)) return null;
+    const next_window = self.tunedWindow(now, rtt);
+    const target = consumed + next_window;
+    if (target <= self.limit) return null;
+    return target;
+}
+
+/// §4.2: a MAX_DATA carrying `limit` was sealed at `now`. A retransmission of
+/// the same limit is not a new raise and does not advance the autotune clock.
+pub fn commitLimit(self: *FlowControl, limit: u64, consumed: u64, now: u64) void {
+    if (limit <= self.limit) return;
+    assert(limit >= consumed);
+    self.limit = limit;
+    self.window = @min(limit - consumed, self.max_window);
+    self.last_update = now;
+}
+
+fn updateDue(limit: u64, consumed: u64, window: u64) bool {
+    const available = limit - consumed;
+    const threshold = window - window / 4;
+    return available <= threshold;
+}
+
+/// Shared by the connection and stream controllers: double the window when
+/// an update lands within two smoothed RTTs of the previous one, capped by
+/// `max_window`. A zero RTT means no sample yet and no growth.
+pub fn tuned(window: u64, max_window: u64, last: ?u64, now: u64, rtt: u64) u64 {
+    const previous = last orelse return window;
+    if (rtt == 0) return window;
+    const elapsed = now -| previous;
+    if (elapsed / rtt >= 2) return window;
+    if (window >= max_window) return max_window;
+    return @min(window * 2, max_window);
 }
 
 /// §4.2: apply a limit the peer advertised. A smaller limit is ignored.
@@ -111,7 +180,7 @@ test "RFC 9000 §4.1, a receiver permits exactly the advertised total" {
     try testing.expectEqual(@as(u64, 1000), flow.used);
 }
 
-test "RFC 9000 §4.2, a receiver raises the limit once half the window is consumed" {
+test "RFC 9000 §4.2, a receiver raises the limit once a quarter of the window is consumed" {
     const window: u64 = 40_000;
     var flow: FlowControl = .init(window);
     try flow.onStreamProgress(window);
@@ -119,34 +188,79 @@ test "RFC 9000 §4.2, a receiver raises the limit once half the window is consum
     // Nothing has been read, so nothing is due.
     try testing.expectEqual(@as(?u64, null), flow.nextLimit(0));
 
-    // §4.2: exactly half a window consumed still leaves half the window of
-    // credit ahead, which is enough for the peer to keep going.
-    try testing.expectEqual(@as(?u64, null), flow.nextLimit(window / 2));
-
-    // One byte past half is where the credit left drops under half a window, so
-    // the raise is due, and it keeps a full window ahead of what was read.
-    const consumed = window / 2 + 1;
+    // One byte short of a quarter consumed still has enough credit; at the
+    // quarter mark the raise is due.
+    try testing.expectEqual(@as(?u64, null), flow.nextLimit(window / 4 - 1));
+    const consumed = window / 4;
     try testing.expectEqual(@as(?u64, consumed + window), flow.nextLimit(consumed));
-    flow.raise(consumed + window);
+    flow.commitLimit(consumed + window, consumed, 10);
 
-    // The window slid, so the next raise is another half window of reading
-    // later, not the next read call. The peer keeps sending, or the application
-    // could not read what `next` names.
-    try flow.onStreamProgress(20_000);
-    try testing.expectEqual(@as(?u64, null), flow.nextLimit(consumed + 1));
-    const next = consumed + window / 2 + 1;
-    try testing.expectEqual(@as(?u64, next + window), flow.nextLimit(next));
+    // The window slid, so the next raise is another quarter window of reading
+    // later, not the next read call.
+    try flow.onStreamProgress(window / 4);
+    const next_due = consumed + window / 4;
+    try testing.expectEqual(@as(?u64, null), flow.nextLimit(next_due - 1));
+    try testing.expectEqual(@as(?u64, next_due + window), flow.nextLimit(next_due));
 
     // A smaller limit is not a decrease (§4.2).
     flow.raise(10);
     try testing.expectEqual(consumed + window, flow.limit);
 }
 
+test "RFC 9000 §4.2, the receive window doubles when updates arrive within two RTTs" {
+    var flow: FlowControl = .initTuned(1000, 8000);
+    try flow.onStreamProgress(1000);
+
+    // The first organic raise only records the clock.
+    const first_consumed = 250;
+    const first = flow.nextLimitTuned(first_consumed, 1_000, 100) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 1_250), first);
+    flow.commitLimit(first, first_consumed, 1_000);
+    try testing.expectEqual(@as(u64, 1_000), flow.window);
+    try flow.onStreamProgress(250);
+
+    // Another raise within two RTTs doubles the window and the new limit.
+    const second_consumed = 500;
+    const second = flow.nextLimitTuned(second_consumed, 1_100, 100) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 2_500), second);
+    flow.commitLimit(second, second_consumed, 1_100);
+    try testing.expectEqual(@as(u64, 2_000), flow.window);
+    try testing.expectEqual(@as(u64, 2_500), flow.limit);
+    try flow.onStreamProgress(1_250);
+
+    // A slow update does not grow the window.
+    const third_consumed = 1_000;
+    const third = flow.nextLimitTuned(third_consumed, 1_500, 100) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 3_000), third);
+    flow.commitLimit(third, third_consumed, 1_500);
+    try testing.expectEqual(@as(u64, 2_000), flow.window);
+    try flow.onStreamProgress(500);
+
+    // A quick update doubles again.
+    const fourth_consumed = 1_500;
+    const fourth = flow.nextLimitTuned(fourth_consumed, 1_600, 100) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 5_500), fourth);
+    flow.commitLimit(fourth, fourth_consumed, 1_600);
+    try testing.expectEqual(@as(u64, 4_000), flow.window);
+    try flow.onStreamProgress(2_500);
+
+    // Growth stays clamped to max_window.
+    const capped_consumed = 2_500;
+    const capped = flow.nextLimitTuned(capped_consumed, 1_700, 100) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 10_500), capped);
+    flow.commitLimit(capped, capped_consumed, 1_700);
+    try testing.expectEqual(@as(u64, 8_000), flow.window);
+}
+
 test "RFC 9000 §4.1, a sender stops at the connection limit and ignores a smaller one" {
     var sender: Sender = .init(2000);
     try sender.onSent(1200);
     try testing.expectEqual(@as(u64, 800), sender.available());
-
     try testing.expectError(error.FlowControl, sender.onSent(900));
     try testing.expectEqual(@as(u64, 1200), sender.sent);
 

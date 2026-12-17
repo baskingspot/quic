@@ -876,7 +876,7 @@ pub fn Endpoint(comptime S: type) type {
             const grows = self.pool.free_list.first == null;
             const slot = try self.pool.create(self.allocator);
             if (grows) self.pool_capacity += 1;
-            return .{ .send = &slot.send, .recv = &slot.recv };
+            return .{ .send = &slot.send, .recv = &slot.recv, .recv_limit = 0 };
         }
 
         /// `Core.Pool.destroy`: back on the free list, from the buffers alone.
@@ -1555,15 +1555,15 @@ test "SizingLimits.datagram defaults to 1280 for pre-PMTU-discovery interop" {
 test "SizingLimits.connections reserves four connections" {
     const one = Sizing(.{});
     const four = Sizing(.{ .connections = 4 });
-    try testing.expectEqual(65312, @sizeOf(Endpoint(one)));
-    try testing.expectEqual(35896, one.listenBytes(411));
-    try testing.expectEqual(31168, one.connect_bytes);
-    try testing.expectEqual(43264, one.allocation_bytes);
+    try testing.expectEqual(65344, @sizeOf(Endpoint(one)));
+    try testing.expectEqual(36024, one.listenBytes(411));
+    try testing.expectEqual(31296, one.connect_bytes);
+    try testing.expectEqual(43392, one.allocation_bytes);
 
-    try testing.expectEqual(209440, @sizeOf(Endpoint(four)));
-    try testing.expectEqual(150256, four.listenBytes(411));
-    try testing.expectEqual(132592, four.connect_bytes);
-    try testing.expectEqual(168680, four.allocation_bytes);
+    try testing.expectEqual(209536, @sizeOf(Endpoint(four)));
+    try testing.expectEqual(150768, four.listenBytes(411));
+    try testing.expectEqual(133104, four.connect_bytes);
+    try testing.expectEqual(169192, four.allocation_bytes);
 }
 
 test "SizingLimits.connections above Socket.max_connections is refused at listen" {

@@ -7,6 +7,13 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- Receive-window autotuning: `Conn.Config.receive_window_max` bounds the
+  connection window, `Driver.Buffers.recv_limit` sets a stream's initial window
+  while `recv.len` is its autotune ceiling, `FlowControl` and `ReceiveStream`
+  send MAX frames after a quarter of the window is consumed and double the
+  window when an organic raise lands within two smoothed RTTs, and
+  `Conn.flowControlOwed` takes the current time so `writeFlowControl` commits
+  the raised window only after sealing the frame.
 - `quic.Driver`: runtime-neutral single-connection QUIC driver over `Conn` and
   `RecoveryDriver`, with no `std.Io`, socket, mutex, clock, or allocator
   dependency. Callers feed datagrams with optional source addresses (`feed`),
