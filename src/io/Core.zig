@@ -457,32 +457,36 @@ pub fn flushDirect(self: *Core) void {
         return;
     }
 
+    var cur_now = now;
     var flat: [flush_batch_len * flush_batch_datagram]u8 = undefined;
     var packets: [flush_batch_len]FlushPacket = undefined;
     var used: usize = 0;
     var count: usize = 0;
     while (true) {
-        const tx = (self.driver.pollTransmit(now, flat[used..][0..out.len], &sc) catch unreachable) orelse break;
-        packets[count] = .{ .off = used, .len = tx.len };
-        used += tx.len;
-        count += 1;
-        if (count == flush_batch_len or self.driver.phase == .closed) {
-            self.sendBatch(flat[0..used], packets[0..count]) catch {
-                self.socket.wakeSender();
-                return;
-            };
-            used = 0;
-            count = 0;
+        while (count < flush_batch_len) {
+            const tx = (self.driver.pollTransmit(
+                cur_now,
+                flat[used..][0..out.len],
+                &sc,
+            ) catch unreachable) orelse break;
+            packets[count] = .{ .off = used, .len = tx.len };
+            used += tx.len;
+            count += 1;
             if (self.driver.phase == .closed) break;
         }
-    }
-    if (count > 0) {
+        if (count == 0) break;
+        const full_batch = count == flush_batch_len;
         self.sendBatch(flat[0..used], packets[0..count]) catch {
             self.socket.wakeSender();
             return;
         };
+        used = 0;
+        count = 0;
+        if (self.driver.phase == .closed) break;
+        if (!full_batch and !self.driver.isPacerBlocked()) break;
+        cur_now = self.clock();
     }
-    self.syncAfterDriver(now, null);
+    self.syncAfterDriver(cur_now, null);
     if (self.phase != .closed and self.socket.send_sleeping) {
         if (self.socket.takeDeadlineWake(self.nextTimeout())) {
             self.socket.wake.signal(self.socket.io);
@@ -544,24 +548,33 @@ fn flushAt(self: *Core, now: Conn.Duration) Io.Cancelable!void {
     // Poll up to a batch of datagrams and hand them to the Io in one
     // net_send operation. On Linux, runs of equal-size datagrams become one
     // UDP_SEGMENT message; the fallback is one sendmmsg batch.
+    var cur_now = now;
     var flat: [flush_batch_len * flush_batch_datagram]u8 = undefined;
     var packets: [flush_batch_len]FlushPacket = undefined;
     var used: usize = 0;
     var count: usize = 0;
     while (true) {
-        const tx = (self.driver.pollTransmit(now, flat[used..][0..out.len], &sc) catch unreachable) orelse break;
-        packets[count] = .{ .off = used, .len = tx.len };
-        used += tx.len;
-        count += 1;
-        if (count == flush_batch_len or self.driver.phase == .closed) {
-            try self.sendBatch(flat[0..used], packets[0..count]);
-            used = 0;
-            count = 0;
+        while (count < flush_batch_len) {
+            const tx = (self.driver.pollTransmit(
+                cur_now,
+                flat[used..][0..out.len],
+                &sc,
+            ) catch unreachable) orelse break;
+            packets[count] = .{ .off = used, .len = tx.len };
+            used += tx.len;
+            count += 1;
             if (self.driver.phase == .closed) break;
         }
+        if (count == 0) break;
+        const full_batch = count == flush_batch_len;
+        try self.sendBatch(flat[0..used], packets[0..count]);
+        used = 0;
+        count = 0;
+        if (self.driver.phase == .closed) break;
+        if (!full_batch and !self.driver.isPacerBlocked()) break;
+        cur_now = self.clock();
     }
-    if (count > 0) try self.sendBatch(flat[0..used], packets[0..count]);
-    self.syncAfterDriver(now, null);
+    self.syncAfterDriver(cur_now, null);
 }
 
 fn sendBatch(

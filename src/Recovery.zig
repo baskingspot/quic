@@ -337,7 +337,9 @@ pub fn space(self: *Recovery, sent: []SentPacket) Space {
     return .{
         .shared = self,
         .sent = sent,
+        .sent_head = 0,
         .sent_len = 0,
+        .ack_eliciting_in_flight = 0,
         .largest_acked = null,
         .loss_time = 0,
         .last_ack_eliciting = 0,
@@ -353,7 +355,13 @@ pub fn space(self: *Recovery, sent: []SentPacket) Space {
 pub const Space = struct {
     shared: *Recovery,
     sent: []SentPacket,
+    /// Offset of the oldest in-flight packet inside `sent`. Advancing on
+    /// contiguous prefix acknowledgments avoids shifting the tail on every ACK;
+    /// `onPacketSent` compacts once when `sent_head + sent_len == sent.len`.
+    sent_head: usize,
     sent_len: usize,
+    /// Number of packets in `inFlight()` with `ack_eliciting and in_flight`.
+    ack_eliciting_in_flight: usize,
     largest_acked: ?u64,
     /// §6.1.2: the earliest time an unacknowledged packet becomes lost, once a
     /// later packet is acknowledged. Zero means none.
@@ -378,7 +386,7 @@ pub const Space = struct {
     /// The packet numbers this space is still accounting for.
     pub fn inFlight(self: *const Space) []const SentPacket {
         assert(self.sentValid());
-        return self.sent[0..self.sent_len];
+        return self.sent[self.sent_head .. self.sent_head + self.sent_len];
     }
 
     /// The sent table's own invariant: the count never runs past the caller's
@@ -386,7 +394,8 @@ pub const Space = struct {
     /// goes one too far, or a decrement that never happened, fails where it
     /// happened instead of at the next read.
     pub fn sentValid(self: *const Space) bool {
-        return self.sent_len <= self.sent.len;
+        return self.sent_len <= self.sent.len and
+            self.sent_head + self.sent_len <= self.sent.len;
     }
 
     /// Note a packet that was sent. `in_flight` is false for a packet that
@@ -403,8 +412,17 @@ pub const Space = struct {
     ) Error!void {
         assert(self.sentValid());
         if (!self.hasRoom()) return error.NoSpace;
-        assert(self.sent_len == 0 or self.sent[self.sent_len - 1].packet_number < packet_number);
-        self.sent[self.sent_len] = .{
+        if (self.sent_head + self.sent_len == self.sent.len) {
+            assert(self.sent_head > 0);
+            @memmove(
+                self.sent[0..self.sent_len],
+                self.sent[self.sent_head .. self.sent_head + self.sent_len],
+            );
+            self.sent_head = 0;
+        }
+        const tail = self.sent_head + self.sent_len;
+        assert(self.sent_len == 0 or self.sent[tail - 1].packet_number < packet_number);
+        self.sent[tail] = .{
             .packet_number = packet_number,
             .time_sent = now,
             .ack_eliciting = ack_eliciting,
@@ -412,8 +430,11 @@ pub const Space = struct {
             .sent_bytes = sent_bytes,
         };
         self.sent_len += 1;
+        if (ack_eliciting and in_flight) {
+            self.ack_eliciting_in_flight += 1;
+            self.last_ack_eliciting = now;
+        }
         assert(self.sentValid());
-        if (ack_eliciting and in_flight) self.last_ack_eliciting = now;
     }
 
     /// Handle an acknowledgment: the RTT sample, the newly acknowledged
@@ -441,21 +462,32 @@ pub const Space = struct {
         else
             ack.largest;
 
-        var index: usize = 0;
-        var write: usize = 0;
+        const end = self.sent_head + self.sent_len;
+        const single_range = ack.range_count == 0;
+        const first_smallest = ack.largest - ack.first_range;
+
+        var index = self.sent_head;
         var acked_largest_eliciting = false;
         var largest_was_new = false;
         var largest_send_time: Duration = 0;
         var max_acked_pn: ?u64 = null;
         var max_acked_send_time: Duration = 0;
-        while (index < self.sent_len) : (index += 1) {
+
+        // Fast prefix strip: in-order ACKs remove a contiguous prefix from
+        // `sent_head` without shifting any remaining in-flight packets.
+        while (index < end) {
             const packet = self.sent[index];
-            if (!ackedBy(ack, packet.packet_number)) {
-                if (write != index) self.sent[write] = packet;
-                write += 1;
-                continue;
+            if (packet.packet_number > ack.largest) break;
+            const is_acked = if (single_range)
+                packet.packet_number >= first_smallest
+            else
+                ackedBy(ack, packet.packet_number);
+            if (!is_acked) break;
+            index += 1;
+            if (packet.ack_eliciting) {
+                acked_largest_eliciting = true;
+                if (packet.in_flight) self.ack_eliciting_in_flight -= 1;
             }
-            if (packet.ack_eliciting) acked_largest_eliciting = true;
             if (max_acked_pn == null or packet.packet_number > max_acked_pn.?) {
                 max_acked_pn = packet.packet_number;
                 max_acked_send_time = packet.time_sent;
@@ -466,7 +498,55 @@ pub const Space = struct {
             }
             events.pushAcked(packet);
         }
-        self.sent_len = write;
+        self.sent_head = index;
+
+        // If any packet below `ack.largest` was left unacked (gap/reordering),
+        // compact only the span up to `ack.largest`, then shift the tail once.
+        if (index < end and self.sent[index].packet_number <= ack.largest) {
+            var write = index;
+            while (index < end) {
+                const packet = self.sent[index];
+                if (packet.packet_number > ack.largest) {
+                    const remaining = end - index;
+                    if (write != index) {
+                        @memmove(
+                            self.sent[write .. write + remaining],
+                            self.sent[index .. index + remaining],
+                        );
+                    }
+                    write += remaining;
+                    index = end;
+                    break;
+                }
+                index += 1;
+                const is_acked = if (single_range)
+                    packet.packet_number >= first_smallest
+                else
+                    ackedBy(ack, packet.packet_number);
+                if (!is_acked) {
+                    if (write != index - 1) self.sent[write] = packet;
+                    write += 1;
+                    continue;
+                }
+                if (packet.ack_eliciting) {
+                    acked_largest_eliciting = true;
+                    if (packet.in_flight) self.ack_eliciting_in_flight -= 1;
+                }
+                if (max_acked_pn == null or packet.packet_number > max_acked_pn.?) {
+                    max_acked_pn = packet.packet_number;
+                    max_acked_send_time = packet.time_sent;
+                }
+                if (packet.packet_number == ack.largest) {
+                    largest_was_new = true;
+                    largest_send_time = packet.time_sent;
+                }
+                events.pushAcked(packet);
+            }
+            self.sent_len = write - self.sent_head;
+        } else {
+            self.sent_len = end - self.sent_head;
+        }
+        if (self.sent_len == 0) self.sent_head = 0;
 
         if (events.acked_len == 0) return;
 
@@ -511,12 +591,26 @@ pub const Space = struct {
         // packet is past `largest`, every remaining packet is too: stop
         // scanning and keep the tail without touching it when nothing before
         // it was lost.
-        var index: usize = 0;
-        var write: usize = 0;
-        while (index < self.sent_len) {
+        const end = self.sent_head + self.sent_len;
+        var index = self.sent_head;
+        while (index < end) {
+            const packet = self.sent[index];
+            if (packet.packet_number > largest) break;
+            const lost_by_time = packet.time_sent <= lost_send_time and now >= delay;
+            const lost_by_packet = largest >= packet.packet_number + packet_threshold;
+            if (!lost_by_time and !lost_by_packet) break;
+            index += 1;
+            if (packet.ack_eliciting and packet.in_flight) self.ack_eliciting_in_flight -= 1;
+            self.noteLost(packet, events, options);
+            events.pushLost(packet);
+        }
+        self.sent_head = index;
+
+        var write = index;
+        while (index < end) {
             const packet = self.sent[index];
             if (packet.packet_number > largest) {
-                const remaining = self.sent_len - index;
+                const remaining = end - index;
                 if (write != index) {
                     @memmove(
                         self.sent[write .. write + remaining],
@@ -524,7 +618,7 @@ pub const Space = struct {
                     );
                 }
                 write += remaining;
-                index = self.sent_len;
+                index = end;
                 break;
             }
             index += 1;
@@ -532,6 +626,7 @@ pub const Space = struct {
             const lost_by_time = packet.time_sent <= lost_send_time and now >= delay;
             const lost_by_packet = largest >= packet.packet_number + packet_threshold;
             if (lost_by_time or lost_by_packet) {
+                if (packet.ack_eliciting and packet.in_flight) self.ack_eliciting_in_flight -= 1;
                 self.noteLost(packet, events, options);
                 events.pushLost(packet);
                 continue;
@@ -541,7 +636,8 @@ pub const Space = struct {
             const candidate = packet.time_sent + delay;
             if (self.loss_time == 0 or candidate < self.loss_time) self.loss_time = candidate;
         }
-        self.sent_len = write;
+        self.sent_len = write - self.sent_head;
+        if (self.sent_len == 0) self.sent_head = 0;
     }
 
     /// §7.6.2: persistent congestion needs two ack-eliciting packets declared
@@ -582,7 +678,9 @@ pub const Space = struct {
     /// loss timer, and its claim on the next PTO go with them. The connection's
     /// RTT estimate does not: it belongs to the path (A.2).
     pub fn discard(self: *Space) void {
+        self.sent_head = 0;
         self.sent_len = 0;
+        self.ack_eliciting_in_flight = 0;
         self.largest_acked = null;
         self.loss_time = 0;
         self.last_ack_eliciting = 0;
@@ -661,10 +759,7 @@ pub const Space = struct {
     }
 
     fn ackElicitingInFlight(self: *const Space) bool {
-        for (self.sent[0..self.sent_len]) |packet| {
-            if (packet.ack_eliciting and packet.in_flight) return true;
-        }
-        return false;
+        return self.ack_eliciting_in_flight > 0;
     }
 
     /// Whether one more packet fits. Asking first is what lets a writer refuse
@@ -1293,4 +1388,69 @@ test "RFC 9002 §5.1, RTT sample succeeds when largest acknowledged is an untrac
     try sp.onAckReceived(&ack, ms(104), .{}, &events);
     try testing.expect(h.conn.rtt.first);
     try testing.expectEqual(ms(4), h.conn.rtt.smoothed);
+}
+
+test "RFC 9002 §6.1, sliding-window prefix strip compacts on capacity and keeps ack-eliciting count exact" {
+    var conn: Recovery = .init();
+    var sent_buf: [8]SentPacket = undefined;
+    var sp = conn.space(&sent_buf);
+    var acked_buf: [8]SentPacket = undefined;
+    var lost_buf: [8]SentPacket = undefined;
+    var events: Events = .init(&acked_buf, &lost_buf);
+
+    // Send 6 packets (one non-ack-eliciting) and acknowledge the first 4 in
+    // order: `sent_head` advances without copying the tail.
+    for (0..6) |i| {
+        try sp.onPacketSent(i, ms(i + 1), i != 2, true, 1200);
+    }
+    try testing.expectEqual(@as(usize, 5), sp.ack_eliciting_in_flight);
+
+    const ack0: frame.Ack = .{
+        .largest = 3,
+        .delay = 0,
+        .first_range = 3,
+        .range_count = 0,
+        .bytes = &.{},
+        .ecn = null,
+    };
+    try sp.onAckReceived(&ack0, ms(10), .{}, &events);
+    try testing.expectEqual(@as(usize, 4), sp.sent_head);
+    try testing.expectEqual(@as(usize, 2), sp.sent_len);
+    try testing.expectEqual(@as(usize, 2), sp.ack_eliciting_in_flight);
+    try testing.expectEqual(@as(u64, 4), sp.inFlight()[0].packet_number);
+    try testing.expectEqual(@as(u64, 5), sp.inFlight()[1].packet_number);
+
+    // Sending 6 more packets fills the 8-slot slice and triggers one compaction
+    // back to index 0 while preserving every in-flight packet in order.
+    for (6..12) |i| {
+        try sp.onPacketSent(i, ms(i + 10), true, true, 1200);
+    }
+    try testing.expectEqual(@as(usize, 0), sp.sent_head);
+    try testing.expectEqual(@as(usize, 8), sp.sent_len);
+    try testing.expectEqual(@as(usize, 8), sp.ack_eliciting_in_flight);
+    for (0..8) |i| {
+        try testing.expectEqual(@as(u64, i + 4), sp.inFlight()[i].packet_number);
+    }
+
+    // Acknowledge a higher packet to trigger packet-threshold loss on earlier
+    // entries; both acked and lost packets must decrement the count cleanly.
+    const ack_hi: frame.Ack = .{
+        .largest = 11,
+        .delay = 0,
+        .first_range = 0,
+        .range_count = 0,
+        .bytes = &.{},
+        .ecn = null,
+    };
+    try sp.onAckReceived(&ack_hi, ms(30), .{}, &events);
+    try testing.expectEqual(@as(usize, 1), events.ackedPackets().len);
+    try testing.expectEqual(@as(usize, 6), events.lostPackets().len);
+    try testing.expectEqual(@as(usize, 1), sp.sent_len);
+    try testing.expectEqual(@as(usize, 1), sp.ack_eliciting_in_flight);
+    try testing.expect(sp.hasAckElicitingInFlight());
+
+    sp.discard();
+    try testing.expectEqual(@as(usize, 0), sp.sent_head);
+    try testing.expectEqual(@as(usize, 0), sp.sent_len);
+    try testing.expect(!sp.hasAckElicitingInFlight());
 }
