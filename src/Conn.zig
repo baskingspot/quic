@@ -1168,6 +1168,10 @@ streams: []Stream,
 /// §4.1: the receive window across all streams, and the send allowance the peer
 /// gave.
 receive_window: FlowControl,
+/// Bytes retired by streams that have already been closed and removed from
+/// `stream_table`, kept so connection-level `consumedBytes` never moves
+/// backward as streams close (§4.1, §4.2).
+closed_consumed: u64,
 send_window: FlowControl.Sender,
 /// §4.6: the stream counts the peer may open now, and the ones it has been told
 /// about.
@@ -1284,6 +1288,7 @@ pub fn init(config: Config) Conn {
             else
                 config.receive_window_max,
         ),
+        .closed_consumed = 0,
         .send_window = .init(0),
         .streams_allowed = .{
             .bidi = config.max_streams_bidi,
@@ -2977,6 +2982,12 @@ pub fn closeStream(self: *Conn, id: u64) Error!void {
     const entry = self.stream(id) orelse return error.NotOpen;
     if (!streamFinished(entry)) return error.StreamState;
 
+    // Preserve bytes this stream contributed to `receive_window.used` so
+    // connection-level `consumedBytes` stays monotonic after the slot is freed.
+    if (entry.canRecv()) {
+        self.closed_consumed += entry.recv.highest;
+    }
+
     try self.stream_table.close(id);
     // The buffers are the caller's and stay; the state is this slot's to lose,
     // so the next stream can use it.
@@ -3671,7 +3682,7 @@ pub fn onMaxData(self: *Conn, limit: u64) void {
 pub fn hasFlowControlOwed(self: *Conn) bool {
     if (self.state != .open) return false;
     if (self.max_data_latest == .lost) return true;
-    var consumed: u64 = 0;
+    var consumed: u64 = self.closed_consumed;
     for (self.stream_table.iterator()) |*slot| {
         const recv = slot.recv orelse continue;
         consumed += recv.read_offset;
@@ -3705,7 +3716,7 @@ pub fn flowControlOwed(self: *Conn, out: []frame.Frame, now: Duration) []frame.F
 
     // Walk open streams once to both total `consumed` for MAX_DATA and collect
     // per-stream MAX_STREAM_DATA frames, keeping MAX_DATA at index 0 if owed.
-    var consumed: u64 = 0;
+    var consumed: u64 = self.closed_consumed;
     var stream_count: usize = 0;
     const reserve_data = out.len > 1;
     const stream_start: usize = if (reserve_data) 1 else 0;
@@ -4055,7 +4066,7 @@ pub fn onDatagramReceived(self: *Conn, bytes: u64) void {
 /// connection window to what was consumed, not to what arrived, because credit
 /// the rings cannot back is credit this endpoint would have to refuse.
 fn consumedBytes(self: *Conn) u64 {
-    var consumed: u64 = 0;
+    var consumed: u64 = self.closed_consumed;
     for (self.stream_table.iterator()) |slot| {
         const recv = slot.recv orelse continue;
         consumed += recv.read_offset;
@@ -9862,6 +9873,79 @@ test "RFC 9000 §4.2, connection and stream windows autotune up to their limits"
     try testing.expectEqual(@as(u64, 448), server.receive_window.limit);
     try testing.expectEqual(@as(u64, 320), entry.recv.limit);
     try testing.expectEqual(@as(usize, 0), server.flowControlOwed(&owed, 100).len);
+}
+
+test "RFC 9000 §4.2, closing streams preserves connection-level consumedBytes for MAX_DATA" {
+    const dcid = [_]u8{0xd9};
+    var send_a: [64]u8 = undefined;
+    var recv_a: [64]u8 = undefined;
+    var slots: [2]StreamTable.Slot = undefined;
+    var streams: [2]Conn.Stream = .{
+        Conn.Stream.init(&send_a, &recv_a, 64),
+        Conn.Stream.empty,
+    };
+    var server_loss: LossTables = .{};
+    var server: Conn = .init(.{
+        .role = .server,
+        .loss = server_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &.{0x11},
+        .source_connection_id = &dcid,
+        .stream_slots = &slots,
+        .streams = &streams,
+        .receive_limit = 64,
+        .max_streams_bidi = 0,
+        .max_streams_uni = 2,
+        .peer = .{ .max_data = 64, .stream_data = .{ .bidi_local = 64, .bidi_remote = 64, .uni = 0 } },
+    });
+    var client_loss: LossTables = .{};
+    var client: Conn = .init(.{
+        .role = .client,
+        .loss = client_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &.{0x11},
+        .peer = .{
+            .max_data = 64,
+            .stream_data = .{ .bidi_local = 64, .bidi_remote = 64, .uni = 64 },
+            .max_streams = .{ .bidi = 4, .uni = 4 },
+        },
+    });
+    const secret: [protection.secret_length]u8 = @splat(0x71);
+    installApp(&client, &server, secret, secret);
+
+    var frame_bytes: [128]u8 = undefined;
+    var datagram: [256]u8 = undefined;
+    var plaintext: [256]u8 = undefined;
+    var parsed: [8]frame.Frame = undefined;
+    var stream_events: [8]StreamEvent = undefined;
+    var acked: [8]Recovery.SentPacket = undefined;
+    var lost: [8]Recovery.SentPacket = undefined;
+    var report: Recovery.Events = .init(&acked, &lost);
+
+    // Send a 32-byte unidirectional stream with FIN, read it, and close it.
+    var w: Writer = .init(&frame_bytes);
+    try frame.write(&w, .{ .stream = .{
+        .id = 2,
+        .offset = 0,
+        .data = &@as([32]u8, @splat('a')),
+        .fin = true,
+        .length_present = true,
+    } });
+    const sent = try client.writeFrames(.app, w.written(), &datagram, .data(0));
+    _ = try server.feed(datagram[0..sent], &plaintext, &parsed, &stream_events, &report, 0);
+    const entry = server.stream(2) orelse return error.TestUnexpectedResult;
+    var out_buf: [32]u8 = undefined;
+    try testing.expectEqual(@as(usize, 32), try entry.recv.readInto(&out_buf));
+    try server.closeStream(2);
+
+    // Connection-level consumed bytes must remain 32 after stream 2 closes, so
+    // MAX_DATA is still owed and raises the connection limit to 96.
+    try testing.expectEqual(@as(u64, 32), server.consumedBytes());
+    var owed: [4]frame.Frame = undefined;
+    const due = server.flowControlOwed(&owed, 0);
+    try testing.expect(due.len >= 1);
+    try testing.expectEqual(@as(u64, 96), due[0].max_data);
 }
 
 test "RFC 9000 §4.6, a full stream table is peer-visible and not a dropped packet" {

@@ -7,6 +7,14 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- Coalesced handshake/1-RTT key availability and closed-stream connection flow
+  control accounting: `quic-tls` composes Client Finished and derives client
+  1-RTT application secrets immediately upon verifying Server Finished during
+  `feed` (RFC 9001 §4.1.1 / RFC 9000 §12.2), so a 1-RTT packet coalesced behind
+  the server's Handshake Finished in the same datagram opens instead of being
+  dropped as unreadable; and `Conn.closeStream` preserves closed streams'
+  retired receive bytes so connection-level `MAX_DATA` credit stays monotonic
+  across sequential streams (§4.2).
 - Handshake PTO arbitration and RTT sampling under datagram reordering
   (RFC 9002 §5.1, §6.2.1, §6.2.2.1, Appendix A.8):
   `Conn.peerCompletedAddressValidation()` supplies RFC 9002's address-validation
