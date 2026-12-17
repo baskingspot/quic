@@ -136,6 +136,14 @@ pub fn tuned(window: u64, max_window: u64, last: ?u64, now: u64, rtt: u64) u64 {
     return @min(window * 2, max_window);
 }
 
+/// Keep the connection window at least `min_window`, capped by `max_window`.
+/// A growing stream window may otherwise outrun the connection window and
+/// leave the peer unable to spend the stream credit. This changes the target
+/// window, not the advertised limit; the next MAX_DATA raise carries it.
+pub fn ensureWindowLowerBound(self: *FlowControl, min_window: u64) void {
+    if (min_window > self.window) self.window = @min(min_window, self.max_window);
+}
+
 /// §4.2: apply a limit the peer advertised. A smaller limit is ignored.
 pub fn raise(self: *FlowControl, limit: u64) void {
     if (limit > self.limit) self.limit = limit;
@@ -255,6 +263,16 @@ test "RFC 9000 §4.2, the receive window doubles when updates arrive within two 
     try testing.expectEqual(@as(u64, 10_500), capped);
     flow.commitLimit(capped, capped_consumed, 1_700);
     try testing.expectEqual(@as(u64, 8_000), flow.window);
+}
+
+test "RFC 9000 §4.2, a stream window raise keeps the connection window above 1.5x" {
+    var flow: FlowControl = .initTuned(1000, 8000);
+    flow.ensureWindowLowerBound(1500);
+    try testing.expectEqual(@as(u64, 1500), flow.window);
+    flow.ensureWindowLowerBound(900);
+    try testing.expectEqual(@as(u64, 1500), flow.window);
+    flow.ensureWindowLowerBound(10_000);
+    try testing.expectEqual(@as(u64, 8000), flow.window);
 }
 
 test "RFC 9000 §4.1, a sender stops at the connection limit and ignores a smaller one" {

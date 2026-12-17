@@ -3773,7 +3773,13 @@ fn onFlowControlSent(self: *Conn, number: u64, frames: []const frame.Frame, now:
             },
             .max_stream_data => |data| {
                 const entry = self.stream(data.stream_id) orelse continue;
+                const before = entry.recv.window_size;
                 entry.recv.commitMaxStreamData(data.maximum, now);
+                if (entry.recv.window_size > before) {
+                    self.receive_window.ensureWindowLowerBound(
+                        entry.recv.window_size + entry.recv.window_size / 2,
+                    );
+                }
                 entry.max_stream_data.onSent(number);
             },
             // The same rule as MAX_DATA: a limit only ever rises, so a repeated
@@ -9616,7 +9622,7 @@ test "RFC 9000 §4.2, connection and stream windows autotune up to their limits"
         .stream_slots = &server_slots,
         .streams = &server_streams,
         .receive_limit = 64,
-        .receive_window_max = 256,
+        .receive_window_max = 512,
         .max_streams_bidi = 1,
     });
     var client: Conn = .init(.{
@@ -9716,7 +9722,7 @@ test "RFC 9000 §4.2, connection and stream windows autotune up to their limits"
     try testing.expectEqual(@as(u64, 160), second[1].max_stream_data.maximum);
     _ = (try server.writeFlowControl(&owed, &control_bytes, &datagram, @intCast(datagram.len), 50)) orelse
         return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(u64, 128), server.receive_window.window);
+    try testing.expectEqual(@as(u64, 192), server.receive_window.window);
     try testing.expectEqual(@as(u64, 128), entry.recv.window_size);
     try testing.expectEqual(@as(u64, 160), server.receive_window.limit);
     try testing.expectEqual(@as(u64, 160), entry.recv.limit);
@@ -9736,15 +9742,20 @@ test "RFC 9000 §4.2, connection and stream windows autotune up to their limits"
     );
     _ = try entry.recv.readInto(read[0..32]);
 
-    // A third quick raise reaches the ring's 256-byte cap.
+    // A third quick raise reaches the ring's 256-byte cap. The connection
+    // window was already raised to 1.5x the stream window, so its raise is
+    // larger than the stream's.
     const third = server.flowControlOwed(&owed, 100);
     try testing.expectEqual(@as(usize, 2), third.len);
-    try testing.expectEqual(@as(u64, 320), third[0].max_data);
+    try testing.expectEqual(@as(u64, 448), third[0].max_data);
     try testing.expectEqual(@as(u64, 320), third[1].max_stream_data.maximum);
     _ = (try server.writeFlowControl(&owed, &control_bytes, &datagram, @intCast(datagram.len), 100)) orelse
         return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(u64, 256), server.receive_window.window);
+    try testing.expectEqual(@as(u64, 384), server.receive_window.window);
     try testing.expectEqual(@as(u64, 256), entry.recv.window_size);
+    try testing.expectEqual(@as(u64, 448), server.receive_window.limit);
+    try testing.expectEqual(@as(u64, 320), entry.recv.limit);
+    try testing.expectEqual(@as(usize, 0), server.flowControlOwed(&owed, 100).len);
 }
 
 test "RFC 9000 §4.6, a full stream table is peer-visible and not a dropped packet" {
