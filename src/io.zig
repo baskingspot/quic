@@ -1564,13 +1564,13 @@ test "SizingLimits.connections reserves four connections" {
     // crypto features, so assert only that the connection arrays scale.
     try testing.expect(@sizeOf(Endpoint(one)) > 0);
     try testing.expect(@sizeOf(Endpoint(four)) > @sizeOf(Endpoint(one)));
-    try testing.expectEqual(40632, one.listenBytes(411));
-    try testing.expectEqual(35904, one.connect_bytes);
-    try testing.expectEqual(48000, one.allocation_bytes);
+    try testing.expectEqual(69304, one.listenBytes(411));
+    try testing.expectEqual(64576, one.connect_bytes);
+    try testing.expectEqual(76672, one.allocation_bytes);
 
-    try testing.expectEqual(169200, four.listenBytes(411));
-    try testing.expectEqual(151536, four.connect_bytes);
-    try testing.expectEqual(187624, four.allocation_bytes);
+    try testing.expectEqual(283888, four.listenBytes(411));
+    try testing.expectEqual(266224, four.connect_bytes);
+    try testing.expectEqual(302312, four.allocation_bytes);
 }
 
 test "SizingLimits.connections above Socket.max_connections is refused at listen" {

@@ -7,6 +7,18 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- Spurious-loss detection, adaptive reordering thresholds, and early-Handshake
+  datagram buffering: `Recovery` retains recently declared-lost packets to
+  detect spurious losses on late ACKs, disables packet-threshold loss detection
+  on 1-RTT traffic once reordering is observed (RFC 9002 §6.1.1), and relaxes
+  the time threshold up to 3x RTT; `Congestion` saves cutback state in
+  `onPacketsLostCounted` and restores the pre-cutback window and slow-start
+  state via `onSpuriousLoss` once every packet in the episode is confirmed
+  spurious; `Driver` buffers up to 4 early Handshake datagrams arriving before
+  Handshake keys install (RFC 9000 §12.2) and replays them once Initial
+  installs Handshake keys; and `ReceiveStream.pending_capacity` and
+  `SendStream.pending_capacity` are raised from 32 to 256 so large bulk bursts
+  under jitter do not fail with `TooManyGaps` or `NoSpace`.
 - RFC 9000 §5.1.1 & §5.1.2 spare `NEW_CONNECTION_ID` issuance and
   `RETIRE_CONNECTION_ID` rotation in `Conn`, `quic.Driver`, and `quic-io`:
   after handshake confirmation, `Driver` issues spare local connection IDs

@@ -63,7 +63,7 @@ const Range = struct {
 };
 
 /// How many disjoint out-of-order runs are tracked beyond the contiguous end.
-pub const pending_capacity = 32;
+pub const pending_capacity = 256;
 
 id: u64,
 state: State,

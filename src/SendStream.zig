@@ -66,7 +66,7 @@ const Range = struct {
 
 /// How many out-of-order acknowledged runs are tracked. Beyond it, `onAck`
 /// reports `error.NoSpace` rather than forgetting an acknowledgment.
-pub const pending_capacity = 32;
+pub const pending_capacity = 256;
 
 /// How many separate lost runs are tracked. Beyond it the runs collapse into
 /// one, from the lowest lost offset to the highest: bytes the peer may already

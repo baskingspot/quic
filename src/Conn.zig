@@ -2822,6 +2822,8 @@ fn lossTablesValid(loss: Loss) bool {
 fn placeRecovery(loss: Loss, id: SpaceId) *Recovery.Space {
     const place = &loss.spaces[@backingInt(id)];
     place.* = loss.shared.space(loss.table(id));
+    place.space_tag = @backingInt(id);
+    if (id == .handshake or id == .app) place.adapt_reordering = true;
     return place;
 }
 

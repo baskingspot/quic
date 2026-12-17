@@ -373,6 +373,9 @@ const PendingProbe = struct {
     remaining: u8,
 };
 
+const max_early_hs_packets = 4;
+const max_early_hs_bytes = 1500;
+
 /// Queued RFC 9000 §8.2.2 PATH_RESPONSE to echo a peer's PATH_CHALLENGE back
 /// to the source address it arrived from.
 const PendingPathResponse = struct {
@@ -431,6 +434,9 @@ local_cids: [max_local_cids]LocalCid,
 next_local_cid_seq: u64,
 active_local_cids: u8,
 owe_local_cids: u8,
+early_hs_buf: [max_early_hs_packets][max_early_hs_bytes]u8,
+early_hs_lens: [max_early_hs_packets]u16,
+early_hs_count: u8,
 events: EventQueue,
 
 /// Initialize in place. `recovery` borrows `self.recovery_spaces`, so `Driver`
@@ -477,6 +483,9 @@ pub fn init(self: *Driver, options: Options) void {
         .next_local_cid_seq = 0,
         .active_local_cids = 0,
         .owe_local_cids = 0,
+        .early_hs_buf = undefined,
+        .early_hs_lens = @splat(0),
+        .early_hs_count = 0,
         .events = EventQueue.empty,
     };
     self.recovery = .init(options.loss.shared, &self.recovery_spaces);
@@ -532,6 +541,7 @@ pub fn reset(self: *Driver, loss: Conn.Loss) void {
     self.next_local_cid_seq = 0;
     self.active_local_cids = 0;
     self.owe_local_cids = 0;
+    self.early_hs_count = 0;
     self.events.clear();
     self.recovery_spaces = .{ &loss.spaces[0], &loss.spaces[1], &loss.spaces[2] };
     self.recovery = .init(loss.shared, &self.recovery_spaces);
@@ -621,17 +631,68 @@ pub fn feed(
     if (self.phase == .handshaking and self.conn.role == .client) {
         self.onSetupResponse(datagram) catch |err| return self.fail(err);
         if (self.phase == .closing or self.phase == .closed) return;
+        // RFC 9000 §12.2: buffer Handshake datagrams that arrive before
+        // Handshake keys are derived from Initial (ServerHello) rather than
+        // dropping them and forcing a handshake retransmit + cwnd cutback.
+        if (!self.conn.spaces_installed.handshake and
+            self.conn.handshake == null and
+            datagram.len <= max_early_hs_bytes and
+            (datagram[0] & 0xf0) == 0xe0)
+        {
+            if (self.early_hs_count < max_early_hs_packets) {
+                const slot = self.early_hs_count;
+                @memcpy(self.early_hs_buf[slot][0..datagram.len], datagram);
+                self.early_hs_lens[slot] = @intCast(datagram.len);
+                self.early_hs_count += 1;
+            }
+            return;
+        }
     }
 
     const prev_streams = self.conn.stream_table.count();
     const prev_bidi_credit = self.conn.peer_max_streams.bidi;
     const prev_uni_credit = self.conn.peer_max_streams.uni;
-    var path_bytes_counted = false;
+    self.feedDatagram(datagram, source, now, scratch);
+    if (self.phase == .closing or self.phase == .closed) return;
 
+    if (self.early_hs_count > 0 and self.conn.handshake != null) {
+        const count = self.early_hs_count;
+        self.early_hs_count = 0;
+        for (0..count) |i| {
+            const len = self.early_hs_lens[i];
+            self.feedDatagram(self.early_hs_buf[i][0..len], source, now, scratch);
+            if (self.phase == .closing or self.phase == .closed) return;
+        }
+    }
+
+    if (self.conn.peer_max_streams.bidi > prev_bidi_credit) {
+        self.events.push(.{ .stream_credit = .bidi });
+    }
+    if (self.conn.peer_max_streams.uni > prev_uni_credit) {
+        self.events.push(.{ .stream_credit = .uni });
+    }
+    self.pacer.refillWithGain(
+        now,
+        self.congestion.window,
+        self.smoothedRtt(),
+        self.congestion.inSlowStart(),
+    );
+    self.settle(prev_streams);
+}
+
+fn feedDatagram(
+    self: *Driver,
+    datagram: []u8,
+    source: ?Address,
+    now: Duration,
+    scratch: *Scratch,
+) void {
+    var path_bytes_counted = false;
     var walk: Conn.Datagram = .init(datagram);
     while (true) {
         const prev_init = self.spaceInFlightBytes(.initial);
         const prev_hs = self.spaceInFlightBytes(.handshake);
+        const prev_hs_done = self.conn.handshake_done;
         const opened = walk.next(
             self.conn,
             scratch.plaintext,
@@ -661,22 +722,22 @@ pub fn feed(
             const accounted = if (pkt.space == .handshake) eventsInFlightBytes(scratch.events) else 0;
             self.congestion.bytes_in_flight -|= prev_hs -| accounted;
         }
+        // If handshake completed faster than one min_rtt after a Handshake
+        // loss cutback, the peer must have received the original flight
+        // (reordered, not lost); undo the false cutback before 1-RTT starts.
+        if (!prev_hs_done and self.conn.handshake_done and
+            self.congestion.undo.lost_packets > 0 and
+            self.recovery.shared.rtt.first and
+            now < self.congestion.undo.cutback_at +| self.recovery.shared.rtt.min_rtt)
+        {
+            scratch.events.clear();
+            self.recovery.shared.resolveSpuriousHandshake(scratch.events);
+            for (scratch.events.spuriousLossTimes()) |sent_time| {
+                _ = self.congestion.onSpuriousLoss(sent_time);
+            }
+        }
         if (self.phase == .closing or self.phase == .closed) return;
     }
-
-    if (self.conn.peer_max_streams.bidi > prev_bidi_credit) {
-        self.events.push(.{ .stream_credit = .bidi });
-    }
-    if (self.conn.peer_max_streams.uni > prev_uni_credit) {
-        self.events.push(.{ .stream_credit = .uni });
-    }
-    self.pacer.refillWithGain(
-        now,
-        self.congestion.window,
-        self.smoothedRtt(),
-        self.congestion.inSlowStart(),
-    );
-    self.settle(prev_streams);
 }
 
 /// Advance idle, loss, probe, path-validation, and pacing timers to `now`.
@@ -1459,6 +1520,9 @@ fn onPacket(
     }
     try self.onAcked(opened.space, scratch.events.ackedPackets());
     self.onLost(opened.space, now, scratch.events);
+    for (scratch.events.spuriousLossTimes()) |sent_time| {
+        _ = self.congestion.onSpuriousLoss(sent_time);
+    }
     for (opened.streams) |event| self.onStreamEvent(event);
     for (opened.frames) |value| switch (value) {
         .connection_close => return self.fail(error.ConnectionClosed),
@@ -1663,12 +1727,17 @@ fn onLost(self: *Driver, id: Conn.SpaceId, now: Duration, events: *const Recover
     const packets = events.lostPackets();
     if (packets.len == 0) return;
     var lost_bytes: u32 = 0;
+    var lost_count: u32 = 0;
     for (packets) |pkt| {
-        if (pkt.in_flight) lost_bytes += pkt.sent_bytes;
+        if (pkt.in_flight) {
+            lost_bytes += pkt.sent_bytes;
+            if (pkt.ack_eliciting) lost_count += 1;
+        }
     }
     if (lost_bytes > 0) {
-        _ = self.congestion.onPacketsLost(
+        _ = self.congestion.onPacketsLostCounted(
             lost_bytes,
+            @max(lost_count, 1),
             events.largest_lost_sent_time,
             now,
             events.persistent_congestion,
@@ -3531,4 +3600,37 @@ test "Driver: NAT rebinding with peer switching to spare local CID and retiring 
         pair.client_driver.feed(t0 + Recovery.ms(48), TestPair.server_addr, out[0..stx.len], &sc);
     }
     try testing.expectEqualStrings("ack-on-spare-cid", buf[0..try pair.client_driver.readStream(h, &buf)]);
+}
+
+test "Driver: client buffers early Handshake datagrams arriving before Initial" {
+    var pair: TestPair = undefined;
+    try pair.init(5_000, 1, 0);
+    var sc = pair.scratch();
+
+    // Feed a Long-Header Handshake datagram before Handshake keys exist:
+    // the client must buffer it instead of dropping it immediately.
+    var early_hs: [64]u8 = @splat(0);
+    early_hs[0] = 0xe0; // Long header, fixed bit, Handshake type (0b10)
+    pair.client_driver.feed(Recovery.ms(1), TestPair.server_addr, &early_hs, &sc);
+    try testing.expectEqual(@as(u8, 1), pair.client_driver.early_hs_count);
+    try testing.expectEqual(@as(u16, 64), pair.client_driver.early_hs_lens[0]);
+    try testing.expectEqual(Phase.handshaking, pair.client_driver.phase);
+
+    // Once Handshake secrets become available and a server Initial packet
+    // carrying CRYPTO arrives, Handshake keys install and the buffered
+    // Handshake datagram drains cleanly.
+    pair.client_stub.handshake_secrets = .{
+        .client = &pair.app_client_secret,
+        .server = &pair.app_server_secret,
+    };
+    var pkt: [1500]u8 = undefined;
+    const s_len = try pair.server_driver.conn.writeFrames(
+        .initial,
+        &.{ 0x06, 0x00, 0x01, 0xaa },
+        &pkt,
+        .data(Recovery.ms(2)),
+    );
+    pair.client_driver.feed(Recovery.ms(3), TestPair.server_addr, pkt[0..s_len], &sc);
+    try testing.expect(pair.client_driver.conn.handshake != null);
+    try testing.expectEqual(@as(u8, 0), pair.client_driver.early_hs_count);
 }

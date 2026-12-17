@@ -55,6 +55,18 @@ pub const packet_threshold: u64 = 3;
 pub const time_threshold_numerator: u64 = 9;
 pub const time_threshold_denominator: u64 = 8;
 
+/// Maximum adaptive time-threshold numerator in eighths (24/8 = 3 * RTT).
+pub const max_time_threshold_eighths: u8 = 24;
+
+/// Recently declared-lost 1-RTT packets retained to detect spurious losses.
+pub const lost_history_capacity: usize = 128;
+
+const LostRecord = struct {
+    space: u8,
+    packet_number: u64,
+    time_sent: Duration,
+};
+
 /// RFC 9002 §6.1.2: "The RECOMMENDED value of the timer granularity
 /// (kGranularity) is 1 millisecond."
 pub const granularity: Duration = ms(1);
@@ -138,6 +150,10 @@ pub const Events = struct {
     /// §7.6.2: this acknowledgment established persistent congestion. The
     /// controller sets its window to the floor when it sees this.
     persistent_congestion: bool,
+    /// Send times of previously declared-lost packets acknowledged by this ACK
+    /// (spurious losses due to reordering).
+    spurious_losses: [lost_history_capacity]Duration,
+    spurious_loss_len: u16,
 
     /// A report over the caller's storage.
     pub fn init(acked: []SentPacket, lost: []SentPacket) Events {
@@ -152,6 +168,8 @@ pub const Events = struct {
             .lost_bytes = 0,
             .largest_lost_sent_time = 0,
             .persistent_congestion = false,
+            .spurious_losses = undefined,
+            .spurious_loss_len = 0,
         };
     }
 
@@ -170,6 +188,10 @@ pub const Events = struct {
         return self.lost[0..self.lost_len];
     }
 
+    pub fn spuriousLossTimes(self: *const Events) []const Duration {
+        return self.spurious_losses[0..self.spurious_loss_len];
+    }
+
     /// Start a new report. The machine calls this once per packet it parses, so
     /// a report describes the call the caller just made and never the one
     /// before it.
@@ -180,6 +202,14 @@ pub const Events = struct {
         self.lost_bytes = 0;
         self.largest_lost_sent_time = 0;
         self.persistent_congestion = false;
+        self.spurious_loss_len = 0;
+    }
+
+    fn pushSpurious(self: *Events, time_sent: Duration) void {
+        if (self.spurious_loss_len < lost_history_capacity) {
+            self.spurious_losses[self.spurious_loss_len] = time_sent;
+            self.spurious_loss_len += 1;
+        }
     }
 
     fn pushAcked(self: *Events, packet: SentPacket) void {
@@ -288,8 +318,14 @@ pub const Rtt = struct {
     /// kGranularity)`. The 9/8 multiplies up and rounds up, so a threshold
     /// never fires a fraction early.
     pub fn lossDelay(self: *const Rtt) Duration {
+        return self.lossDelayWith(@intCast(time_threshold_numerator));
+    }
+
+    /// Loss delay with an adaptive numerator in eighths (`9..=16`).
+    pub fn lossDelayWith(self: *const Rtt, numerator_eighths: u8) Duration {
         const base = @max(self.smoothed, self.latest);
-        const scaled = (base * time_threshold_numerator + time_threshold_denominator - 1) /
+        const num: u64 = numerator_eighths;
+        const scaled = (base * num + time_threshold_denominator - 1) /
             time_threshold_denominator;
         return @max(scaled, granularity);
     }
@@ -319,10 +355,64 @@ rtt: Rtt,
 /// §6.2.1: doubles the PTO period on each timeout, across every space, and
 /// resets on an acknowledgment that validates the peer's address.
 pto_count: u5,
+/// Recently declared-lost 1-RTT packets for spurious-loss detection.
+lost_history: [lost_history_capacity]LostRecord,
+lost_history_len: u16,
+/// RFC 9002 §6.1.1: once reordering triggers a spurious packet-threshold loss
+/// on 1-RTT traffic, switch to time-threshold-only loss detection.
+packet_threshold_disabled: bool,
+/// Adaptive time-threshold numerator in eighths (starts at 9/8, caps at 24/8).
+time_threshold_eighths: u8,
+/// First packet number eligible to relax `time_threshold_eighths` again, so
+/// one reordered burst relaxes the threshold at most once per flight.
+min_pn_to_relax: ?u64,
 
 /// A connection's loss recovery with nothing measured and no timeout taken.
 pub fn init() Recovery {
-    return .{ .rtt = Rtt.init(), .pto_count = 0 };
+    return .{
+        .rtt = Rtt.init(),
+        .pto_count = 0,
+        .lost_history = undefined,
+        .lost_history_len = 0,
+        .packet_threshold_disabled = false,
+        .time_threshold_eighths = @intCast(time_threshold_numerator),
+        .min_pn_to_relax = null,
+    };
+}
+
+fn recordLost(self: *Recovery, space_id: u8, packet_number: u64, time_sent: Duration) void {
+    if (self.lost_history_len == lost_history_capacity) {
+        @memmove(
+            self.lost_history[0 .. lost_history_capacity - 1],
+            self.lost_history[1..lost_history_capacity],
+        );
+        self.lost_history_len = lost_history_capacity - 1;
+    }
+    self.lost_history[self.lost_history_len] = .{
+        .space = space_id,
+        .packet_number = packet_number,
+        .time_sent = time_sent,
+    };
+    self.lost_history_len += 1;
+}
+
+/// When the peer completes the handshake faster than one `min_rtt` after a
+/// Handshake packet was declared lost, the peer must have received the
+/// original flight (reordered, not lost). Emit those handshake entries as
+/// spurious losses and switch 1-RTT loss detection off packet-threshold mode.
+pub fn resolveSpuriousHandshake(self: *Recovery, events: *Events) void {
+    var write: usize = 0;
+    const len: usize = self.lost_history_len;
+    for (self.lost_history[0..len]) |entry| {
+        if (entry.space == 1) {
+            self.packet_threshold_disabled = true;
+            events.pushSpurious(entry.time_sent);
+            continue;
+        }
+        self.lost_history[write] = entry;
+        write += 1;
+    }
+    self.lost_history_len = @intCast(write);
 }
 
 /// A per-space loss detector over caller-owned sent-packet storage.
@@ -347,6 +437,8 @@ pub fn space(self: *Recovery, sent: []SentPacket) Space {
         .run_last = 0,
         .run_eliciting = 0,
         .discarded = false,
+        .adapt_reordering = false,
+        .space_tag = 0,
     };
 }
 
@@ -378,6 +470,11 @@ pub const Space = struct {
     /// timer: the anti-deadlock probe of §6.2.2.1 is what would otherwise arm
     /// itself forever for a client that still doubts the peer's address.
     discarded: bool,
+    /// Enabled on Handshake and 1-RTT spaces to detect spurious losses and
+    /// adapt reordering thresholds (RFC 9002 §6.1.1).
+    adapt_reordering: bool,
+    /// Identifies which packet-number space owns recorded lost entries.
+    space_tag: u8,
 
     pub fn rtt(self: *const Space) *const Rtt {
         return &self.shared.rtt;
@@ -433,6 +530,12 @@ pub const Space = struct {
         if (ack_eliciting and in_flight) {
             self.ack_eliciting_in_flight += 1;
             self.last_ack_eliciting = now;
+            if (self.adapt_reordering and
+                self.shared.packet_threshold_disabled and
+                self.shared.min_pn_to_relax == null)
+            {
+                self.shared.min_pn_to_relax = packet_number;
+            }
         }
         assert(self.sentValid());
     }
@@ -548,6 +651,13 @@ pub const Space = struct {
         }
         if (self.sent_len == 0) self.sent_head = 0;
 
+        // Detect spurious losses even if no in-flight packets were newly
+        // acknowledged (a delayed ACK may only acknowledge packets already
+        // declared lost).
+        if (self.adapt_reordering and self.shared.lost_history_len > 0) {
+            self.detectSpuriousLosses(ack, now, events);
+        }
+
         if (events.acked_len == 0) return;
 
         // §5.1: if `ack.largest` advanced past the previous `largest_acked`
@@ -577,15 +687,72 @@ pub const Space = struct {
         if (options.peer_address_validated) self.shared.pto_count = 0;
     }
 
+    fn detectSpuriousLosses(
+        self: *Space,
+        ack: *const frame.Ack,
+        now: Duration,
+        events: *Events,
+    ) void {
+        const current_delay = self.shared.rtt.lossDelayWith(self.shared.time_threshold_eighths);
+        const prune_age = @max(self.shared.rtt.ptoBase() *| 3, self.shared.rtt.smoothed *| 4);
+        var max_reordering_delay: Duration = 0;
+        var write: usize = 0;
+        const len: usize = self.shared.lost_history_len;
+        for (self.shared.lost_history[0..len]) |entry| {
+            if (entry.space == self.space_tag and
+                entry.packet_number <= ack.largest and
+                ackedBy(ack, entry.packet_number))
+            {
+                if (self.space_tag == 2) self.shared.packet_threshold_disabled = true;
+                events.pushSpurious(entry.time_sent);
+                const delay = now -| entry.time_sent;
+                if (self.space_tag == 2) {
+                    if (self.shared.min_pn_to_relax) |min_pn| {
+                        if (entry.packet_number >= min_pn and delay > max_reordering_delay) {
+                            max_reordering_delay = delay;
+                        }
+                    } else if (delay > max_reordering_delay) {
+                        max_reordering_delay = delay;
+                    }
+                }
+                continue;
+            }
+            if (now >= entry.time_sent +| prune_age) continue;
+            self.shared.lost_history[write] = entry;
+            write += 1;
+        }
+        self.shared.lost_history_len = @intCast(write);
+
+        if (max_reordering_delay > current_delay and
+            self.shared.time_threshold_eighths < max_time_threshold_eighths)
+        {
+            const base = @max(self.shared.rtt.smoothed, self.shared.rtt.latest);
+            const needed: u8 = if (base > 0) blk: {
+                const raw = (max_reordering_delay *| time_threshold_denominator +| base - 1) / base;
+                break :blk @intCast(@min(raw +| 1, max_time_threshold_eighths));
+            } else max_time_threshold_eighths;
+            self.shared.time_threshold_eighths = @max(
+                self.shared.time_threshold_eighths + 1,
+                needed,
+            );
+            self.shared.min_pn_to_relax = null;
+        }
+    }
+
     /// §6.1 and A.10: the packets this space now calls lost, and the time the
     /// rest become lost if nothing else is acknowledged.
     fn detectLost(self: *Space, now: Duration, events: *Events, options: Options) void {
         self.loss_time = 0;
         const largest = self.largest_acked orelse return;
 
-        const delay = self.shared.rtt.lossDelay();
+        const delay = if (self.adapt_reordering and self.space_tag == 2)
+            self.shared.rtt.lossDelayWith(self.shared.time_threshold_eighths)
+        else
+            self.shared.rtt.lossDelay();
         // A.10: "Packets sent before this time are deemed lost."
         const lost_send_time = if (now > delay) now - delay else 0;
+        const use_packet_threshold = !(self.adapt_reordering and self.space_tag == 2) or
+            !self.shared.packet_threshold_disabled;
 
         // Sent packets are in send order, so packet numbers increase. Once a
         // packet is past `largest`, every remaining packet is too: stop
@@ -597,10 +764,16 @@ pub const Space = struct {
             const packet = self.sent[index];
             if (packet.packet_number > largest) break;
             const lost_by_time = packet.time_sent <= lost_send_time and now >= delay;
-            const lost_by_packet = largest >= packet.packet_number + packet_threshold;
+            const lost_by_packet = use_packet_threshold and
+                largest >= packet.packet_number + packet_threshold;
             if (!lost_by_time and !lost_by_packet) break;
             index += 1;
-            if (packet.ack_eliciting and packet.in_flight) self.ack_eliciting_in_flight -= 1;
+            if (packet.ack_eliciting and packet.in_flight) {
+                self.ack_eliciting_in_flight -= 1;
+                if (self.adapt_reordering) {
+                    self.shared.recordLost(self.space_tag, packet.packet_number, packet.time_sent);
+                }
+            }
             self.noteLost(packet, events, options);
             events.pushLost(packet);
         }
@@ -624,9 +797,15 @@ pub const Space = struct {
             index += 1;
             // A.10: the time threshold, or three packets newer already acked.
             const lost_by_time = packet.time_sent <= lost_send_time and now >= delay;
-            const lost_by_packet = largest >= packet.packet_number + packet_threshold;
+            const lost_by_packet = use_packet_threshold and
+                largest >= packet.packet_number + packet_threshold;
             if (lost_by_time or lost_by_packet) {
-                if (packet.ack_eliciting and packet.in_flight) self.ack_eliciting_in_flight -= 1;
+                if (packet.ack_eliciting and packet.in_flight) {
+                    self.ack_eliciting_in_flight -= 1;
+                    if (self.adapt_reordering) {
+                        self.shared.recordLost(self.space_tag, packet.packet_number, packet.time_sent);
+                    }
+                }
                 self.noteLost(packet, events, options);
                 events.pushLost(packet);
                 continue;
@@ -1453,4 +1632,62 @@ test "RFC 9002 §6.1, sliding-window prefix strip compacts on capacity and keeps
     try testing.expectEqual(@as(usize, 0), sp.sent_head);
     try testing.expectEqual(@as(usize, 0), sp.sent_len);
     try testing.expect(!sp.hasAckElicitingInFlight());
+}
+
+test "RFC 9002 §6.1.1, spurious loss disables packet threshold and relaxes time threshold" {
+    var h: Harness = .{};
+    var sp = h.space();
+    sp.adapt_reordering = true;
+    sp.space_tag = 2;
+    h.conn.rtt.onSample(0, ms(20), 0, .{});
+
+    var i: u64 = 0;
+    while (i < 5) : (i += 1) try sp.onPacketSent(i, ms(10), true, true, 1200);
+
+    var events_acked: [64]SentPacket = undefined;
+    var events_lost: [64]SentPacket = undefined;
+    var events: Events = .init(&events_acked, &events_lost);
+
+    // Packet 4 arrives first (reordered), declaring 0 and 1 lost by packet threshold.
+    const ack_hi: frame.Ack = .{
+        .largest = 4,
+        .delay = 0,
+        .first_range = 0,
+        .range_count = 0,
+        .bytes = &.{},
+        .ecn = null,
+    };
+    try sp.onAckReceived(&ack_hi, ms(30), .{}, &events);
+    try expectNumbers(events.lostPackets(), &.{ 0, 1 });
+    try testing.expect(!h.conn.packet_threshold_disabled);
+
+    // A delayed ACK covers 0..4 (no new in-flight acked beyond 2,3; 0 and 1 are spurious).
+    const ack_all: frame.Ack = .{
+        .largest = 4,
+        .delay = 0,
+        .first_range = 4,
+        .range_count = 0,
+        .bytes = &.{},
+        .ecn = null,
+    };
+    try sp.onAckReceived(&ack_all, ms(36), .{}, &events);
+    try testing.expectEqual(@as(usize, 2), events.spuriousLossTimes().len);
+    try testing.expect(h.conn.packet_threshold_disabled);
+    // 26 ms reordering delay exceeded 9/8 * 20 ms = 22.5 ms -> time threshold relaxed.
+    try testing.expect(h.conn.time_threshold_eighths > time_threshold_numerator);
+
+    // Subsequent reordering past kPacketThreshold no longer declares immediate packet loss.
+    var j: u64 = 5;
+    while (j < 10) : (j += 1) try sp.onPacketSent(j, ms(40), true, true, 1200);
+    const ack_9: frame.Ack = .{
+        .largest = 9,
+        .delay = 0,
+        .first_range = 0,
+        .range_count = 0,
+        .bytes = &.{},
+        .ecn = null,
+    };
+    try sp.onAckReceived(&ack_9, ms(55), .{}, &events);
+    try testing.expectEqual(@as(usize, 0), events.lostPackets().len);
+    try testing.expect(sp.loss_time > ms(55));
 }
