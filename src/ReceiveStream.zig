@@ -63,7 +63,7 @@ const Range = struct {
 };
 
 /// How many disjoint out-of-order runs are tracked beyond the contiguous end.
-pub const pending_capacity = 8;
+pub const pending_capacity = 32;
 
 id: u64,
 state: State,
@@ -212,16 +212,11 @@ pub fn onData(self: *ReceiveStream, offset: u64, data: []const u8, fin: bool) Er
             if (offset >= size) return error.FinalSize;
         }
         if (fin and end != size) return error.FinalSize;
-    } else if (fin) {
-        self.final_size = end;
     }
 
     // §4.1: the limit is an absolute offset, and the final size counts against
     // it whether or not every byte was sent.
     if (end > self.limit) return error.FlowControl;
-    if (fin) {
-        if (self.final_size.? > self.limit) return error.FlowControl;
-    }
 
     // A frame inside the advertised window always fits the ring, which is at
     // least as large as the maximum window. A caller that advertised more than
@@ -233,12 +228,15 @@ pub fn onData(self: *ReceiveStream, offset: u64, data: []const u8, fin: bool) Er
         return .backpressure;
     }
 
+    // Book the range before copying bytes or recording FIN so `TooManyGaps`
+    // leaves the stream unchanged.
     if (data.len > 0) {
+        try self.noteRange(offset, end);
         self.store(offset, data);
         self.highest = @max(self.highest, end);
-        try self.noteRange(offset, end);
     }
 
+    if (fin and self.final_size == null) self.final_size = end;
     if (fin and self.state == .recv) self.state = .size_known;
     if (self.final_size) |size| {
         if (self.contiguous_end >= size) {
@@ -337,29 +335,39 @@ fn noteRange(self: *ReceiveStream, start: u64, end: u64) Error!void {
         self.absorb();
         return;
     }
-    if (self.pending_len == self.pending.len) return error.TooManyGaps;
 
-    var index: usize = 0;
-    while (index < self.pending_len and self.pending[index].start < start) : (index += 1) {}
-    var shift = self.pending_len;
-    while (shift > index) : (shift -= 1) self.pending[shift] = self.pending[shift - 1];
-    self.pending[index] = .{ .start = start, .end = end };
-    self.pending_len += 1;
+    var merged: [pending_capacity + 1]Range = undefined;
+    var count: usize = 0;
+    var inserted = false;
+    for (self.pending[0..self.pending_len]) |range| {
+        if (!inserted and range.start >= start) {
+            merged[count] = .{ .start = start, .end = end };
+            count += 1;
+            inserted = true;
+        }
+        merged[count] = range;
+        count += 1;
+    }
+    if (!inserted) {
+        merged[count] = .{ .start = start, .end = end };
+        count += 1;
+    }
 
-    // Coalesce neighbours so the table does not fill with abutting runs.
-    var merged: usize = 1;
-    while (merged < self.pending_len) : (merged += 1) {
-        const previous = &self.pending[merged - 1];
-        if (self.pending[merged].start <= previous.end) {
-            previous.end = @max(previous.end, self.pending[merged].end);
-            var move = merged;
-            while (move + 1 < self.pending_len) : (move += 1) {
-                self.pending[move] = self.pending[move + 1];
-            }
-            self.pending_len -= 1;
-            merged -= 1;
+    // Coalesce abutting or overlapping runs before checking capacity so a
+    // frame that extends, duplicates, or bridges existing runs succeeds even
+    // when the table is full.
+    var kept: usize = 0;
+    for (merged[0..count]) |range| {
+        if (kept > 0 and range.start <= merged[kept - 1].end) {
+            merged[kept - 1].end = @max(merged[kept - 1].end, range.end);
+        } else {
+            merged[kept] = range;
+            kept += 1;
         }
     }
+    if (kept > self.pending.len) return error.TooManyGaps;
+    @memcpy(self.pending[0..kept], merged[0..kept]);
+    self.pending_len = kept;
 }
 
 fn absorb(self: *ReceiveStream) void {
@@ -704,4 +712,63 @@ test "RFC 9000 §2.2, ring wrap-around stores and reads across the buffer bounda
     try testing.expectEqual(@as(u64, 6), stream.readable());
     try testing.expectEqual(@as(usize, 6), try stream.readInto(out[0..6]));
     try testing.expectEqualStrings("abcdef", out[0..6]);
+}
+
+test "RFC 9000 §2.2, a full gap table coalesces abutting, duplicate, and bridging frames" {
+    const ring_len = (pending_capacity + 4) * 4;
+    var ring: [ring_len]u8 = @splat(0);
+    var stream: ReceiveStream = .init(0, &ring, ring_len);
+
+    // Fill every slot in `pending` with disjoint 2-byte runs starting at offset 4.
+    var i: u64 = 0;
+    while (i < pending_capacity) : (i += 1) {
+        try testing.expectEqual(Stored.accepted, try stream.onData(4 + i * 4, "ab", false));
+    }
+    try testing.expectEqual(@as(usize, pending_capacity), stream.pending_len);
+
+    // Extending the tail run, duplicating an existing run, and bridging two runs
+    // must all coalesce before checking capacity.
+    const tail_end = 4 + (pending_capacity - 1) * 4 + 2;
+    try testing.expectEqual(Stored.accepted, try stream.onData(tail_end, "c", false));
+    try testing.expectEqual(@as(usize, pending_capacity), stream.pending_len);
+    try testing.expectEqual(Stored.accepted, try stream.onData(4, "ab", false));
+    try testing.expectEqual(@as(usize, pending_capacity), stream.pending_len);
+
+    // A genuinely new disjoint run fails with TooManyGaps and leaves the stream
+    // untouched (highest, final_size, pending_len, and ring bytes).
+    const before_highest = stream.highest;
+    const extra_offset = tail_end + 3;
+    try testing.expectError(error.TooManyGaps, stream.onData(extra_offset, "zz", true));
+    try testing.expectEqual(before_highest, stream.highest);
+    try testing.expectEqual(@as(?u64, null), stream.final_size);
+    try testing.expectEqual(@as(usize, pending_capacity), stream.pending_len);
+    try testing.expectEqual(@as(u8, 0), ring[@intCast(extra_offset % ring.len)]);
+
+    // Bridging runs 0 and 1 reduces pending_len by one.
+    try testing.expectEqual(Stored.accepted, try stream.onData(6, "xy", false));
+    try testing.expectEqual(@as(usize, pending_capacity - 1), stream.pending_len);
+}
+
+test "RFC 9000 §2.2, burst reordering up to pending_capacity reassembles cleanly" {
+    const total = (pending_capacity + 1) * 4;
+    var ring: [total]u8 = undefined;
+    var stream: ReceiveStream = .init(0, &ring, total);
+
+    // Deliver all odd 2-byte chunks first (`pending_capacity` disjoint runs).
+    var i: u64 = 0;
+    while (i < pending_capacity) : (i += 1) {
+        const off = 2 + i * 4;
+        try testing.expectEqual(Stored.accepted, try stream.onData(off, "BB", false));
+    }
+    try testing.expectEqual(@as(usize, pending_capacity), stream.pending_len);
+    try testing.expectEqual(@as(u64, 0), stream.readable());
+
+    // Fill every missing even chunk; the entire stream becomes contiguous.
+    i = 0;
+    while (i < pending_capacity) : (i += 1) {
+        const off = i * 4;
+        try testing.expectEqual(Stored.accepted, try stream.onData(off, "AA", false));
+    }
+    try testing.expectEqual(@as(usize, 0), stream.pending_len);
+    try testing.expectEqual(@as(u64, pending_capacity * 4), stream.readable());
 }

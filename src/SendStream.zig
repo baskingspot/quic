@@ -66,13 +66,13 @@ const Range = struct {
 
 /// How many out-of-order acknowledged runs are tracked. Beyond it, `onAck`
 /// reports `error.NoSpace` rather than forgetting an acknowledgment.
-pub const pending_capacity = 8;
+pub const pending_capacity = 32;
 
 /// How many separate lost runs are tracked. Beyond it the runs collapse into
 /// one, from the lowest lost offset to the highest: bytes the peer may already
 /// have go again, which §2.2 allows because they are the same bytes at the same
 /// offsets, and nothing lost is ever forgotten.
-pub const lost_capacity = 8;
+pub const lost_capacity = 32;
 
 id: u64,
 state: State,
@@ -298,18 +298,58 @@ pub fn onLost(self: *SendStream, offset: u64, length: u32, fin: bool) void {
     if (start < end) self.insertLost(start, end);
 }
 
-/// Merge `[start, stop)` into the lost runs, collapsing them when full.
+/// Merge `[start, stop)` into `ranges[0..len.*]` in ascending order, coalescing
+/// abutting or overlapping runs. Returns `null` when more than `cap` disjoint
+/// runs remain, leaving `ranges` and `len` untouched.
+fn mergeRanges(
+    comptime cap: usize,
+    ranges: *[cap]Range,
+    len: *usize,
+    start: u64,
+    stop: u64,
+) ?Range {
+    assert(start < stop);
+    var merged: [cap + 1]Range = undefined;
+    var count: usize = 0;
+    var inserted = false;
+    for (ranges[0..len.*]) |range| {
+        if (!inserted and range.start >= start) {
+            merged[count] = .{ .start = start, .end = stop };
+            count += 1;
+            inserted = true;
+        }
+        merged[count] = range;
+        count += 1;
+    }
+    if (!inserted) {
+        merged[count] = .{ .start = start, .end = stop };
+        count += 1;
+    }
+
+    var kept: usize = 0;
+    for (merged[0..count]) |range| {
+        if (kept > 0 and range.start <= merged[kept - 1].end) {
+            merged[kept - 1].end = @max(merged[kept - 1].end, range.end);
+        } else {
+            merged[kept] = range;
+            kept += 1;
+        }
+    }
+    if (kept > cap) return .{ .start = merged[0].start, .end = merged[kept - 1].end };
+    @memcpy(ranges[0..kept], merged[0..kept]);
+    len.* = kept;
+    return null;
+}
+
+/// Merge `[start, stop)` into the lost runs, coalescing neighbours first and
+/// collapsing only when more than `lost_capacity` disjoint runs remain.
 fn insertLost(self: *SendStream, start: u64, stop: u64) void {
-    if (self.lost_len == self.lost.len) {
+    if (mergeRanges(lost_capacity, &self.lost, &self.lost_len, start, stop)) |span| {
         // Full: one run from the lowest lost byte to the highest. Bounded, and
         // it can only send a byte twice, never forget one.
-        const low = @min(start, self.lost[0].start);
-        const high = @max(stop, self.lost[self.lost_len - 1].end);
-        self.lost[0] = .{ .start = low, .end = high };
+        self.lost[0] = span;
         self.lost_len = 1;
-        return;
     }
-    insertRange(&self.lost, &self.lost_len, start, stop);
 }
 
 /// Drop the parts of the lost runs the peer has now acknowledged.
@@ -414,31 +454,8 @@ pub fn isBlocked(self: *const SendStream) bool {
 }
 
 fn insertPending(self: *SendStream, start: u64, stop: u64) Error!void {
-    if (self.pending_len == self.pending.len) return error.NoSpace;
-    insertRange(&self.pending, &self.pending_len, start, stop);
-}
-
-/// Insert `[start, stop)` into ascending runs with room for one more, merging
-/// neighbours so the table does not fill with abutting runs.
-fn insertRange(ranges: []Range, len: *usize, start: u64, stop: u64) void {
-    assert(len.* < ranges.len);
-    assert(start < stop);
-
-    var index: usize = 0;
-    while (index < len.* and ranges[index].start < start) : (index += 1) {}
-    var shift = len.*;
-    while (shift > index) : (shift -= 1) ranges[shift] = ranges[shift - 1];
-    ranges[index] = .{ .start = start, .end = stop };
-    len.* += 1;
-
-    var merged: usize = 1;
-    while (merged < len.*) : (merged += 1) {
-        const previous = &ranges[merged - 1];
-        if (ranges[merged].start <= previous.end) {
-            previous.end = @max(previous.end, ranges[merged].end);
-            removeRange(ranges, len, merged);
-            merged -= 1;
-        }
+    if (mergeRanges(pending_capacity, &self.pending, &self.pending_len, start, stop) != null) {
+        return error.NoSpace;
     }
 }
 
@@ -971,10 +988,11 @@ test "RFC 9000 §13.3, a reset stream sends no lost STREAM data" {
 }
 
 test "RFC 9000 §13.3, more lost runs than the table holds collapse and lose nothing" {
-    var buffer: [64]u8 = undefined;
-    var stream: SendStream = .init(0, &buffer, 1000);
-    try stream.write(&@as([40]u8, @splat('x')));
-    _ = stream.nextSegment(40).?;
+    const total = (lost_capacity + 1) * 4;
+    var buffer: [total]u8 = undefined;
+    var stream: SendStream = .init(0, &buffer, total * 2);
+    try stream.write(&@as([total]u8, @splat('x')));
+    _ = stream.nextSegment(total).?;
 
     // Every other two-byte run, one more than `lost_capacity`.
     var run: u64 = 0;
@@ -982,8 +1000,53 @@ test "RFC 9000 §13.3, more lost runs than the table holds collapse and lose not
     try testing.expectEqual(@as(usize, 1), stream.lost_len);
     // One run from the first lost byte to the last: bounded, and nothing lost
     // is forgotten, which is the trade §2.2 allows.
-    const again = stream.nextSegment(64).?;
+    const again = stream.nextSegment(total).?;
     try testing.expectEqual(@as(u64, 0), again.offset);
     try testing.expectEqual(@as(usize, lost_capacity * 4 + 2), again.data.len);
-    try testing.expectEqual(@as(?Segment, null), stream.nextSegment(64));
+    try testing.expectEqual(@as(?Segment, null), stream.nextSegment(total));
+}
+
+test "RFC 9000 §3.1, a full out-of-order ACK table coalesces abutting and bridging ACKs" {
+    const total = (pending_capacity + 4) * 4;
+    var buffer: [total]u8 = undefined;
+    var stream: SendStream = .init(0, &buffer, total * 2);
+    try stream.write(&@as([total]u8, @splat('x')));
+    _ = stream.nextSegment(total).?;
+
+    // Fill all `pending_capacity` out-of-order ACK slots starting at offset 4.
+    var i: u64 = 0;
+    while (i < pending_capacity) : (i += 1) {
+        try stream.onAck(4 + i * 4, 2, false);
+    }
+    try testing.expectEqual(@as(usize, pending_capacity), stream.pending_len);
+
+    // Extending the last ACK run and bridging two runs must succeed on a full table.
+    const tail_end = 4 + (pending_capacity - 1) * 4 + 2;
+    try stream.onAck(tail_end, 1, false);
+    try testing.expectEqual(@as(usize, pending_capacity), stream.pending_len);
+
+    // A genuinely disjoint (pending_capacity + 1)th run still returns NoSpace.
+    try testing.expectError(error.NoSpace, stream.onAck(tail_end + 3, 2, false));
+    try testing.expectEqual(@as(usize, pending_capacity), stream.pending_len);
+
+    // Bridging runs 0 and 1 reduces pending_len.
+    try stream.onAck(6, 2, false);
+    try testing.expectEqual(@as(usize, pending_capacity - 1), stream.pending_len);
+}
+
+test "RFC 9000 §13.3, a full lost table coalesces abutting losses before collapsing" {
+    const total = (lost_capacity + 4) * 4;
+    var buffer: [total]u8 = undefined;
+    var stream: SendStream = .init(0, &buffer, total * 2);
+    try stream.write(&@as([total]u8, @splat('x')));
+    _ = stream.nextSegment(total).?;
+
+    var i: u64 = 0;
+    while (i < lost_capacity) : (i += 1) stream.onLost(i * 4, 2, false);
+    try testing.expectEqual(@as(usize, lost_capacity), stream.lost_len);
+
+    // An abutting loss extends the tail run without collapsing the whole table.
+    const tail_end = (lost_capacity - 1) * 4 + 2;
+    stream.onLost(tail_end, 1, false);
+    try testing.expectEqual(@as(usize, lost_capacity), stream.lost_len);
 }

@@ -130,7 +130,7 @@ const SpacesInstalled = packed struct(u8) {
 /// How many separate received ranges a space tracks. Eight covers the
 /// reordering a handshake sees in practice; beyond it, the oldest range is
 /// forgotten, which §13.2.4 allows.
-pub const range_capacity = 8;
+pub const range_capacity = 32;
 
 /// The widest encoding of one integer, from the codec that writes it.
 const max_varint_len = varint.size(@intCast(varint.max));
@@ -953,7 +953,7 @@ pub const Space = struct {
     acked_through: ?u64,
     /// Received packet numbers, descending and merged, for the ACK frame.
     ranges: [range_capacity]Range,
-    range_count: u4,
+    range_count: u8,
 
     pub fn ackOwed(self: *const Space) bool {
         return self.range_count != 0 and self.acked_through != self.largest_received;
@@ -5466,7 +5466,7 @@ test "RFC 9000 §19.3.1, received numbers become the ACK ranges the wire wants" 
     conn.initial.?.record(10);
     conn.initial.?.record(11);
     conn.initial.?.record(12);
-    try testing.expectEqual(@as(u4, 1), conn.initial.?.range_count);
+    try testing.expectEqual(@as(u8, 1), conn.initial.?.range_count);
     try testing.expectEqual(@as(u64, 12), conn.initial.?.ranges[0].largest);
     try testing.expectEqual(@as(u64, 10), conn.initial.?.ranges[0].smallest);
 
@@ -5480,7 +5480,7 @@ test "RFC 9000 §19.3.1, received numbers become the ACK ranges the wire wants" 
     // A gap at 13 through 19 and a later range at 20..21.
     conn.initial.?.record(20);
     conn.initial.?.record(21);
-    try testing.expectEqual(@as(u4, 2), conn.initial.?.range_count);
+    try testing.expectEqual(@as(u8, 2), conn.initial.?.range_count);
     try testing.expectEqual(@as(u64, 21), conn.initial.?.ranges[0].largest);
     try testing.expectEqual(@as(u64, 12), conn.initial.?.ranges[1].largest);
 
@@ -5512,17 +5512,17 @@ test "RFC 9000 §19.3.1, a number that bridges two ranges merges them" {
 
     conn.initial.?.record(10);
     conn.initial.?.record(8);
-    try testing.expectEqual(@as(u4, 2), conn.initial.?.range_count);
+    try testing.expectEqual(@as(u8, 2), conn.initial.?.range_count);
 
     // 9 closes the gap: one range, 8 through 10.
     conn.initial.?.record(9);
-    try testing.expectEqual(@as(u4, 1), conn.initial.?.range_count);
+    try testing.expectEqual(@as(u8, 1), conn.initial.?.range_count);
     try testing.expectEqual(@as(u64, 10), conn.initial.?.ranges[0].largest);
     try testing.expectEqual(@as(u64, 8), conn.initial.?.ranges[0].smallest);
 
     // A duplicate changes nothing.
     conn.initial.?.record(9);
-    try testing.expectEqual(@as(u4, 1), conn.initial.?.range_count);
+    try testing.expectEqual(@as(u8, 1), conn.initial.?.range_count);
 }
 
 test "a full range table forgets the oldest range and only that" {
@@ -5540,7 +5540,7 @@ test "a full range table forgets the oldest range and only that" {
     var index: u64 = 0;
     while (index < range_capacity + 2) : (index += 1) conn.initial.?.record(index * 10);
 
-    try testing.expectEqual(@as(u4, range_capacity), conn.initial.?.range_count);
+    try testing.expectEqual(@as(u8, range_capacity), conn.initial.?.range_count);
     // §13.2.4 allows forgetting: the newest is kept and the oldest two are gone.
     try testing.expectEqual(@as(u64, (range_capacity + 1) * 10), conn.initial.?.ranges[0].largest);
     try testing.expectEqual(@as(u64, 20), conn.initial.?.ranges[range_capacity - 1].largest);
@@ -6869,7 +6869,7 @@ test "RFC 9001 §4.9, a discarded space keeps no keys and no counters" {
     try testing.expectEqual(@as(u64, 0), space.next_packet_number);
     try testing.expectEqual(@as(?u64, null), space.largest_received);
     try testing.expectEqual(@as(?u64, null), space.acked_through);
-    try testing.expectEqual(@as(u4, 0), space.range_count);
+    try testing.expectEqual(@as(u8, 0), space.range_count);
 }
 
 test "RFC 9000 §17.2.2.1, a packet for a discarded space is dropped and the connection goes on" {
@@ -7061,7 +7061,7 @@ test "RFC 9000 §19.3, eight received ranges do not overflow the ACK path" {
     try testing.expectEqual(@as(usize, range_capacity - 1), walked);
 
     // And the same ACK still seals into a packet.
-    var out: [512]u8 = undefined;
+    var out: [ack_payload_len + 128]u8 = undefined;
     try testing.expect((try server.writeAck(.initial, &out, @intCast(out.len), 0)).? > 0);
 }
 
@@ -12067,7 +12067,7 @@ test "RFC 9000 §13.2.1, non-ack-eliciting packets record ranges without gaps or
     const p2 = try f.client.writeFrames(.app, &pings(1), &f.datagram, .data(0));
     _ = try f.server.feed(f.datagram[0..p2], &plaintext, &frames, &stream_events, &f.report, 0);
     try testing.expect(f.server.ackOwed(.app));
-    try testing.expectEqual(@as(u4, 1), f.server.app.?.range_count);
+    try testing.expectEqual(@as(u8, 1), f.server.app.?.range_count);
     try testing.expectEqual(@as(u64, 0), f.server.app.?.ranges[0].smallest);
     try testing.expectEqual(@as(u64, 2), f.server.app.?.ranges[0].largest);
 }
