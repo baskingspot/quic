@@ -7,6 +7,14 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- Larger bounded out-of-order range tables and coalesce-before-reject merging
+  for bulk bursts under loss: `ReceiveStream.pending_capacity`,
+  `SendStream.pending_capacity`, `SendStream.lost_capacity`, and
+  `Conn.range_capacity` rise from 8 to 32 disjoint runs (+1,152 B per stream
+  slot, +1,152 B per connection), and `ReceiveStream.onData` /
+  `SendStream.onAck` / `SendStream.onLost` coalesce abutting, duplicate, and
+  bridging ranges before checking capacity while keeping `ReceiveStream`
+  unchanged on `error.TooManyGaps`.
 - Receive-window autotuning: `Conn.Config.receive_window_max` bounds the
   connection window, `Driver.Buffers.recv_limit` sets a stream's initial window
   while `recv.len` is its autotune ceiling, `FlowControl` and `ReceiveStream`
