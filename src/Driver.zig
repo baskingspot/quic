@@ -27,7 +27,9 @@ const math = std.math;
 const mem = std.mem;
 const testing = std.testing;
 
+const Congestion = @import("Congestion.zig");
 const Conn = @import("Conn.zig");
+const connection_setup = @import("connection_setup.zig");
 const error_code = @import("error_code.zig");
 const frame = @import("frame.zig");
 const handshake = @import("handshake.zig");
@@ -39,6 +41,7 @@ const RecoveryDriver = @import("RecoveryDriver.zig");
 const stream_id = @import("stream_id.zig");
 const StreamTable = @import("StreamTable.zig");
 const TransportParameters = @import("TransportParameters.zig");
+const varint = @import("varint.zig");
 const Writer = @import("Writer.zig");
 
 const Driver = @This();
@@ -318,6 +321,7 @@ const PendingClose = struct {
 const PendingReplay = struct {
     space: Conn.SpaceId,
     offset: usize,
+    bypass_congestion: bool,
 };
 
 const PendingProbe = struct {
@@ -332,6 +336,8 @@ failure: Failure,
 conn: *Conn,
 recovery_spaces: [3]*Recovery.Space,
 recovery: RecoveryDriver,
+/// RFC 9002 §7 NewReno congestion controller for this connection.
+congestion: Congestion,
 /// §10.1: monotonic time when a packet last opened, restarting the idle timer.
 received_at: Duration,
 idle_timeout: Duration,
@@ -369,6 +375,7 @@ pub fn init(self: *Driver, options: Options) void {
         .conn = options.conn,
         .recovery_spaces = .{ &options.loss.spaces[0], &options.loss.spaces[1], &options.loss.spaces[2] },
         .recovery = undefined,
+        .congestion = .init(storage.max_datagram),
         .received_at = 0,
         .idle_timeout = options.idle_timeout_ms *| std.time.ns_per_ms,
         .max_ack_delay = options.max_ack_delay_ms *| std.time.ns_per_ms,
@@ -437,6 +444,7 @@ pub fn reset(self: *Driver, loss: Conn.Loss) void {
     self.events.clear();
     self.recovery_spaces = .{ &loss.spaces[0], &loss.spaces[1], &loss.spaces[2] };
     self.recovery = .init(loss.shared, &self.recovery_spaces);
+    self.congestion = .init(self.storage.max_datagram);
 }
 
 /// Start a connection at monotonic time `now`. For a server, `first` is the
@@ -508,6 +516,8 @@ pub fn feed(
 
     var walk: Conn.Datagram = .init(datagram);
     while (true) {
+        const prev_init = self.spaceInFlightBytes(.initial);
+        const prev_hs = self.spaceInFlightBytes(.handshake);
         const opened = walk.next(
             self.conn,
             scratch.plaintext,
@@ -519,6 +529,16 @@ pub fn feed(
         const pkt = opened orelse break;
         self.received_at = now;
         self.onPacket(pkt, now, scratch) catch |err| return self.fail(err);
+        // RFC 9002 §6.4: when Initial or Handshake keys are discarded, any
+        // remaining unacknowledged/unlost packets from that space leave flight.
+        if (prev_init > 0 and self.conn.initial == null) {
+            const accounted = if (pkt.space == .initial) eventsInFlightBytes(scratch.events) else 0;
+            self.congestion.bytes_in_flight -|= prev_init -| accounted;
+        }
+        if (prev_hs > 0 and self.conn.handshake == null) {
+            const accounted = if (pkt.space == .handshake) eventsInFlightBytes(scratch.events) else 0;
+            self.congestion.bytes_in_flight -|= prev_hs -| accounted;
+        }
         if (self.phase == .closing or self.phase == .closed) return;
     }
 
@@ -595,20 +615,51 @@ pub fn nextDeadline(self: *const Driver) ?Duration {
 pub fn hasImmediateTransmit(self: *const Driver, now: Duration) bool {
     if (self.phase == .closing) return true;
     if (self.phase == .idle or self.phase == .closed) return false;
-    if (self.pending_replay != null or self.pending_probe != null) return true;
-    if (self.phase != .established) return true;
-    if (self.conn.initial != null or self.conn.handshake != null) return true;
+    // RFC 9002 §6.2.4 / §7: PTO probes and standalone ACKs bypass cwnd.
+    if (self.pending_probe != null) return true;
+    if (self.pending_replay) |replay| {
+        if (replay.bypass_congestion) return true;
+    }
+    if (self.conn.ackOwed(.initial) or self.conn.ackOwed(.handshake)) return true;
+    if (self.conn.ackOwed(.app) and self.appAckDue(now)) return true;
+
+    const cc_cap = self.congestionPayloadCap();
+    if (cc_cap == 0) return false;
+
+    if (self.pending_replay) |replay| {
+        return replay.space != .initial or cc_cap >= initial_payload_floor;
+    }
+    if (self.phase != .established) {
+        if (self.conn.initial != null and self.conn.handshake == null) {
+            return cc_cap >= initial_payload_floor;
+        }
+        return true;
+    }
+    if (self.conn.initial != null or self.conn.handshake != null) {
+        if (self.conn.initial != null and self.conn.handshake == null) {
+            return cc_cap >= initial_payload_floor;
+        }
+        return true;
+    }
     if (self.conn.role == .server and
         (!self.conn.confirmation_sent or self.conn.confirmation == .lost)) return true;
     if (self.owe_control > 0) return true;
-    if (self.conn.ackOwed(.app) and self.appAckDue(now)) return true;
     if (self.conn.hasFlowControlOwed()) return true;
     for (self.conn.stream_table.iterator()) |slot| {
         const send = slot.send orelse continue;
         const seg = send.peekSegment(1) orelse continue;
-        if (seg.retransmit or seg.data.len == 0 or self.conn.send_window.available() > 0) return true;
+        const overhead = streamFrameOverhead(slot.id, seg.offset);
+        if (cc_cap <= overhead) continue;
+        if (seg.retransmit or seg.data.len == 0 or self.conn.send_window.available() > overhead) {
+            return true;
+        }
     }
     return false;
+}
+
+fn streamFrameOverhead(id: u64, offset: u64) u32 {
+    const size = 1 + varint.size(@intCast(id)) + varint.size(@intCast(offset)) + 8;
+    return @intCast(size);
 }
 
 /// Request a graceful application close (`CONNECTION_CLOSE` type 0x1d, §10.2).
@@ -860,50 +911,69 @@ fn emitPendingClose(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) 
 }
 
 fn pollOnePacket(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) Failure!?u32 {
-    // 1. Queued crypto replay (Retry or loss in Initial/Handshake space).
+    // 1. Queued crypto replay (Retry, loss, or PTO in Initial/Handshake space).
     if (self.pending_replay) |*replay| {
         if (try self.pollReplayChunk(replay, now, out, scratch)) |len| return len;
     }
 
-    // 2. Queued PTO probes.
+    // 2. Queued PTO probes (RFC 9002 §6.2.4 / §7.1: exempt from cwnd).
     if (self.pending_probe) |*probe_state| {
         if (try self.pollProbePacket(probe_state, now, out, scratch)) |len| return len;
     }
 
-    // 3. Handshake CRYPTO bytes.
-    if (!self.conn.handshake_done or self.conn.initial != null or self.conn.handshake != null) {
-        if (try self.conn.writeHandshake(scratch.scratch, out, self.payloadCap(), now)) |len| {
+    const cc_cap = self.congestionPayloadCap();
+
+    // 3. Handshake CRYPTO bytes (congestion-controlled).
+    if (cc_cap > 0 and (!self.conn.handshake_done or self.conn.initial != null or self.conn.handshake != null)) {
+        const prev_init = self.spaceInFlightBytes(.initial);
+        const prev_hs = self.spaceInFlightBytes(.handshake);
+        const sent = try self.conn.writeHandshake(scratch.scratch, out, cc_cap, now);
+        // RFC 9002 §6.4: sending the first Handshake packet discards Initial keys.
+        if (prev_init > 0 and self.conn.initial == null) {
+            self.congestion.bytes_in_flight -|= prev_init;
+        }
+        if (prev_hs > 0 and self.conn.handshake == null) {
+            self.congestion.bytes_in_flight -|= prev_hs;
+        }
+        if (sent) |len| {
+            self.congestion.onPacketSent(len, true);
             self.noteEstablished();
             return len;
         }
     }
     self.noteEstablished();
 
-    // 4. Server HANDSHAKE_DONE confirmation.
-    if (self.conn.role == .server and
+    // 4. Server HANDSHAKE_DONE confirmation (congestion-controlled).
+    if (cc_cap > 0 and self.conn.role == .server and
         (!self.conn.confirmation_sent or self.conn.confirmation == .lost))
     {
         if (self.sentHasRoom(.app)) {
-            if (try self.conn.writeConfirmation(out, self.payloadCap(), now)) |len| return len;
+            if (try self.conn.writeConfirmation(out, cc_cap, now)) |len| {
+                self.congestion.onPacketSent(len, true);
+                return len;
+            }
         }
     }
 
-    // 5. 1-RTT control, flow control, and stream data.
-    if (self.conn.app != null) {
-        if (try self.pollControl(now, out, scratch)) |len| return len;
+    // 5. 1-RTT control, flow control, and stream data (congestion-controlled).
+    if (cc_cap > 0 and self.conn.app != null) {
+        if (try self.pollControl(now, out, cc_cap, scratch)) |len| return len;
         if (self.sentHasRoom(.app)) {
             if (try self.conn.writeFlowControl(
                 scratch.control,
                 scratch.scratch,
                 out,
-                self.payloadCap(),
+                cc_cap,
                 now,
-            )) |len| return len;
+            )) |len| {
+                self.congestion.onPacketSent(len, true);
+                return len;
+            }
         }
-        if (try self.pollStreamPacket(now, out, scratch)) |len| return len;
+        if (try self.pollStreamPacket(now, out, cc_cap, scratch)) |len| return len;
     }
 
-    // 6. Standalone ACKs.
+    // 6. Standalone ACKs (RFC 9002 §7: not congestion-controlled, not in flight).
     var owed: [3]Conn.SpaceId = undefined;
     for (self.conn.acksOwed(&owed)) |id| {
         if (id == .app and !self.appAckDue(now)) continue;
@@ -925,7 +995,7 @@ fn pollReplayChunk(
         if (replay.offset >= bytes.len) self.pending_replay = null;
         return null;
     }
-    const cap = self.payloadCap();
+    const cap = if (replay.bypass_congestion) self.payloadCap() else self.congestionPayloadCap();
     const packet_room: usize = out.len -| packet_overhead;
     const bound = @min(@as(usize, cap), @min(scratch.scratch.len, packet_room));
     const room = bound -| max_crypto_frame_overhead;
@@ -938,7 +1008,9 @@ fn pollReplayChunk(
     } });
     const payload = self.padded(id, &writer, scratch.scratch, cap) orelse return null;
     const length = try self.conn.writeFrames(id, payload, out, .data(now));
+    self.congestion.onPacketSent(length, true);
     replay.offset += chunk;
+    replay.bypass_congestion = false;
     if (replay.offset >= bytes.len) self.pending_replay = null;
     return length;
 }
@@ -953,7 +1025,7 @@ fn pollProbePacket(
     const id = probe_state.space;
     if (id != .app and self.conn.replayCrypto(id).len > 0) {
         self.pending_probe = null;
-        self.queueReplay(id);
+        self.pending_replay = .{ .space = id, .offset = 0, .bypass_congestion = true };
         return if (self.pending_replay) |*replay|
             try self.pollReplayChunk(replay, now, out, scratch)
         else
@@ -967,18 +1039,25 @@ fn pollProbePacket(
     try frame.write(&writer, .ping);
     const payload = self.padded(id, &writer, scratch.scratch, self.payloadCap()) orelse return null;
     const length = try self.conn.writeFrames(id, payload, out, .data(now));
+    self.congestion.onPacketSent(length, true);
     probe_state.remaining -= 1;
     if (probe_state.remaining == 0) self.pending_probe = null;
     return length;
 }
 
-fn pollControl(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) Failure!?u32 {
+fn pollControl(
+    self: *Driver,
+    now: Duration,
+    out: []u8,
+    cap: u32,
+    scratch: *Scratch,
+) Failure!?u32 {
     if (self.owe_control == 0) return null;
     for (self.storage.slots, self.conn.streams, 0..) |*slot, *entry, index| {
         if (!entry.isOpen()) continue;
         if (slot.owe_reset) {
             if (!self.appHasRoom()) return null;
-            const len = try self.sealOwed(.{ .reset_stream = idOf(entry) }, now, out, scratch);
+            const len = try self.sealOwed(.{ .reset_stream = idOf(entry) }, now, out, cap, scratch);
             if (len) |n| {
                 self.clearOweReset(@intCast(index));
                 return n;
@@ -989,7 +1068,7 @@ fn pollControl(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) Failu
         }
         if (slot.owe_stop) {
             if (!self.appHasRoom()) return null;
-            const len = try self.sealOwed(.{ .stop_sending = idOf(entry) }, now, out, scratch);
+            const len = try self.sealOwed(.{ .stop_sending = idOf(entry) }, now, out, cap, scratch);
             if (len) |n| {
                 self.clearOweStop(@intCast(index));
                 return n;
@@ -1020,18 +1099,26 @@ fn sealOwed(
     owed: Entry,
     now: Duration,
     out: []u8,
+    cap: u32,
     scratch: *Scratch,
 ) Failure!?u32 {
     var writer: Writer = .init(scratch.scratch);
     if (!try self.rewrite(&writer, owed)) return null;
-    if (writer.written().len > self.payloadCap()) return null;
+    if (writer.written().len > cap) return null;
     const number = self.conn.app.?.next_packet_number;
     const length = try self.conn.writeFrames(.app, writer.written(), out, .data(now));
+    self.congestion.onPacketSent(length, true);
     self.claimRecord(number, owed);
     return length;
 }
 
-fn pollStreamPacket(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) Failure!?u32 {
+fn pollStreamPacket(
+    self: *Driver,
+    now: Duration,
+    out: []u8,
+    cap: u32,
+    scratch: *Scratch,
+) Failure!?u32 {
     if (!self.sentHasRoom(.app)) return null;
     var count: usize = 0;
     for (self.conn.stream_table.iterator()) |slot| {
@@ -1047,9 +1134,10 @@ fn pollStreamPacket(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) 
         .frames = scratch.scratch,
         .out = out,
         .written = scratch.written,
-        .max_payload = self.payloadCap(),
+        .max_payload = cap,
         .now = now,
     })) orelse return null;
+    self.congestion.onPacketSent(pkt.length, true);
     return pkt.length;
 }
 
@@ -1060,13 +1148,19 @@ fn onSetupResponse(self: *Driver, data: []u8) Failure!void {
             .abandon, .negotiate => return error.VersionNegotiation,
         },
         .retry => |*retry| {
+            const prev_init = self.spaceInFlightBytes(.initial);
             const outcome = self.conn.onRetry(retry, data) catch |err| switch (err) {
                 error.IntegrityCheckFailed, error.EmptyToken, error.NoSpace => return,
                 else => return err,
             };
             switch (outcome) {
                 .ignored => return,
-                .accepted => self.queueReplay(.initial),
+                .accepted => {
+                    // RFC 9002 §6.4 / RFC 9000 §17.2.5.3: Retry discards the
+                    // prior Initial space's sent packets without loss events.
+                    self.congestion.bytes_in_flight -|= prev_init;
+                    self.queueReplay(.initial);
+                },
             }
         },
     }
@@ -1103,7 +1197,7 @@ fn onPacket(self: *Driver, opened: Conn.Opened, now: Duration, scratch: *Scratch
         }
     }
     try self.onAcked(opened.space, scratch.events.ackedPackets());
-    self.onLost(opened.space, scratch.events.lostPackets());
+    self.onLost(opened.space, now, scratch.events);
     for (opened.streams) |event| self.onStreamEvent(event);
     for (opened.frames) |value| switch (value) {
         .connection_close => return self.fail(error.ConnectionClosed),
@@ -1112,6 +1206,9 @@ fn onPacket(self: *Driver, opened: Conn.Opened, now: Duration, scratch: *Scratch
 }
 
 fn onAcked(self: *Driver, id: Conn.SpaceId, packets: []const Recovery.SentPacket) Failure!void {
+    for (packets) |pkt| {
+        self.congestion.onPacketAcked(pkt.sent_bytes, pkt.in_flight, pkt.time_sent);
+    }
     if (id != .app) return;
     if (self.active_records > 0) {
         for (packets) |pkt| {
@@ -1133,8 +1230,21 @@ fn onAcked(self: *Driver, id: Conn.SpaceId, packets: []const Recovery.SentPacket
     }
 }
 
-fn onLost(self: *Driver, id: Conn.SpaceId, packets: []const Recovery.SentPacket) void {
+fn onLost(self: *Driver, id: Conn.SpaceId, now: Duration, events: *const Recovery.Events) void {
+    const packets = events.lostPackets();
     if (packets.len == 0) return;
+    var lost_bytes: u32 = 0;
+    for (packets) |pkt| {
+        if (pkt.in_flight) lost_bytes += pkt.sent_bytes;
+    }
+    if (lost_bytes > 0) {
+        _ = self.congestion.onPacketsLost(
+            lost_bytes,
+            events.largest_lost_sent_time,
+            now,
+            events.persistent_congestion,
+        );
+    }
     if (id != .app) {
         self.queueReplay(id);
         return;
@@ -1229,7 +1339,7 @@ fn pollRecovery(self: *Driver, now: Duration, scratch: *Scratch) Failure!void {
     switch (fired.kind) {
         .loss => {
             self.conn.onPacketsLost(id, scratch.events.lostPackets());
-            self.onLost(id, scratch.events.lostPackets());
+            self.onLost(id, now, scratch.events);
         },
         .probe => {
             self.pending_probe = .{ .space = id, .remaining = @max(fired.probes, 1) };
@@ -1239,7 +1349,7 @@ fn pollRecovery(self: *Driver, now: Duration, scratch: *Scratch) Failure!void {
 
 pub fn queueReplay(self: *Driver, id: Conn.SpaceId) void {
     if (self.conn.replayCrypto(id).len == 0) return;
-    self.pending_replay = .{ .space = id, .offset = 0 };
+    self.pending_replay = .{ .space = id, .offset = 0, .bypass_congestion = false };
 }
 
 fn padded(self: *const Driver, id: Conn.SpaceId, writer: *const Writer, buf: []u8, cap: u32) ?[]const u8 {
@@ -1471,6 +1581,38 @@ pub fn idleDeadline(self: *const Driver) ?Duration {
 
 pub fn payloadCap(self: *const Driver) u32 {
     return capFor(self.conn.amplificationBudget(), self.storage.max_datagram);
+}
+
+/// Payload cap for congestion-controlled packets: the smaller of the
+/// anti-amplification/datagram cap and the remaining congestion window
+/// (RFC 9002 §7.1). Zero means the congestion window is currently full.
+pub fn congestionPayloadCap(self: *const Driver) u32 {
+    const room = self.congestion.window -| self.congestion.bytes_in_flight;
+    return @min(self.payloadCap(), capFor(room, self.storage.max_datagram));
+}
+
+fn spaceInFlightBytes(self: *const Driver, id: Conn.SpaceId) u64 {
+    const space = switch (id) {
+        .initial => self.conn.initial,
+        .handshake => self.conn.handshake,
+        .app => self.conn.app,
+    } orelse return 0;
+    var sum: u64 = 0;
+    for (space.recovery.inFlight()) |pkt| {
+        if (pkt.in_flight) sum += pkt.sent_bytes;
+    }
+    return sum;
+}
+
+fn eventsInFlightBytes(events: *const Recovery.Events) u64 {
+    var sum: u64 = 0;
+    for (events.ackedPackets()) |pkt| {
+        if (pkt.in_flight) sum += pkt.sent_bytes;
+    }
+    for (events.lostPackets()) |pkt| {
+        if (pkt.in_flight) sum += pkt.sent_bytes;
+    }
+    return sum;
 }
 
 pub fn capFor(budget: ?u64, datagram: usize) u32 {
@@ -2063,4 +2205,296 @@ test "Driver.Buffers.recv_limit separates the initial window from the ring ceili
     var full_entry: Conn.Stream = Conn.Stream.empty;
     place(&full_entry, .{ .send = &send, .recv = &recv, .recv_limit = 0 });
     try testing.expectEqual(@as(u64, 64), full_entry.recv_limit_bytes);
+}
+
+fn totalRecoveryInFlight(driver: *const Driver) u64 {
+    return driver.spaceInFlightBytes(.initial) +
+        driver.spaceInFlightBytes(.handshake) +
+        driver.spaceInFlightBytes(.app);
+}
+
+// RFC 9002 §6.4, §7.2, §7.3.1 — slow start grows cwnd by acknowledged bytes,
+// and in-flight accounting stays exact across handshake space discard and 1-RTT.
+test "Driver: slow start growth and exact in-flight accounting" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 10_000_000_000;
+    try pair.init(5_000, 2, t0);
+
+    try testing.expectEqual(@as(u64, 10 * TestPair.max_dg), pair.client_driver.congestion.window);
+    try testing.expect(pair.client_driver.congestion.inSlowStart());
+
+    try pair.pump(t0);
+    // All Initial/Handshake packets are acked or discarded; nothing leaked in flight.
+    try testing.expectEqual(@as(u64, 0), pair.client_driver.congestion.bytes_in_flight);
+    try testing.expectEqual(
+        totalRecoveryInFlight(&pair.client_driver),
+        pair.client_driver.congestion.bytes_in_flight,
+    );
+
+    const before_window = pair.client_driver.congestion.window;
+    const h = try pair.client_driver.tryOpenStream(.bidi);
+    var payload_data: [1000]u8 = @splat(0xab);
+    _ = try pair.client_driver.writeStream(h, &payload_data);
+
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    const tx = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(1), &out, &sc)).?;
+    try testing.expectEqual(@as(u64, tx.len), pair.client_driver.congestion.bytes_in_flight);
+    try testing.expectEqual(
+        totalRecoveryInFlight(&pair.client_driver),
+        pair.client_driver.congestion.bytes_in_flight,
+    );
+
+    // Deliver to server and feed back the ACK (advance past max_ack_delay so ACK leaves).
+    pair.server_driver.feed(t0 + Recovery.ms(2), TestPair.client_addr, out[0..tx.len], &sc);
+    const ack_t = t0 + Recovery.ms(50);
+    while (try pair.server_driver.pollTransmit(ack_t, &out, &sc)) |stx| {
+        pair.client_driver.feed(ack_t, TestPair.server_addr, out[0..stx.len], &sc);
+    }
+
+    try testing.expectEqual(@as(u64, 0), pair.client_driver.congestion.bytes_in_flight);
+    try testing.expectEqual(before_window + tx.len, pair.client_driver.congestion.window);
+    try testing.expect(pair.client_driver.congestion.inSlowStart());
+}
+
+// RFC 9002 §7.1 & §6.2.4 — congestion window blocks new stream data and
+// `hasImmediateTransmit`, while standalone ACKs and PTO probes bypass cwnd,
+// and incoming ACKs unblock transmission.
+test "Driver: cwnd blocks stream data, allows standalone ACK and PTO probe, unblocks on ACK" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 20_000_000_000;
+    try pair.init(5_000, 2, t0);
+    try pair.pump(t0);
+
+    // Tighten cwnd to 2 * max_datagram (2560 B) while stream ring holds 4096 B.
+    pair.client_driver.congestion.window = pair.client_driver.congestion.minimumWindow();
+    const cwnd = pair.client_driver.congestion.window;
+
+    const h = try pair.client_driver.tryOpenStream(.bidi);
+    var big: [4000]u8 = @splat(0x55);
+    const written = try pair.client_driver.writeStream(h, &big);
+    try testing.expectEqual(@as(usize, 4000), written);
+
+    var sc = pair.scratch();
+    var sent_pkts: [8][TestPair.max_dg]u8 = undefined;
+    var sent_lens: [8]u32 = undefined;
+    var sent_count: usize = 0;
+
+    // Drain until cwnd blocks further transmission.
+    while (try pair.client_driver.pollTransmit(t0 + Recovery.ms(1), &sent_pkts[sent_count], &sc)) |tx| {
+        sent_lens[sent_count] = tx.len;
+        sent_count += 1;
+        try testing.expect(pair.client_driver.congestion.bytes_in_flight <= cwnd);
+        try testing.expect(sent_count < sent_pkts.len);
+    }
+    try testing.expect(sent_count >= 1);
+    try testing.expect(pair.client_driver.congestion.bytes_in_flight > 0);
+    try testing.expect(pair.client_driver.congestion.bytes_in_flight <= cwnd);
+    try testing.expect(!pair.client_driver.hasImmediateTransmit(t0 + Recovery.ms(1)));
+
+    // Standalone ACK still bypasses cwnd when server sends ack-eliciting packets.
+    var srv_ping: [64]u8 = undefined;
+    const sp1 = try pair.server_driver.conn.writeFrames(.app, &.{0x01}, &srv_ping, .data(t0 + Recovery.ms(2)));
+    pair.client_driver.feed(t0 + Recovery.ms(2), TestPair.server_addr, srv_ping[0..sp1], &sc);
+    const sp2 = try pair.server_driver.conn.writeFrames(.app, &.{0x01}, &srv_ping, .data(t0 + Recovery.ms(2)));
+    pair.client_driver.feed(t0 + Recovery.ms(2), TestPair.server_addr, srv_ping[0..sp2], &sc);
+    try testing.expect(pair.client_driver.hasImmediateTransmit(t0 + Recovery.ms(2)));
+
+    const in_flight_before_ack = pair.client_driver.congestion.bytes_in_flight;
+    var ack_buf: [TestPair.max_dg]u8 = undefined;
+    const ack_tx = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(2), &ack_buf, &sc)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(ack_tx.len > 0);
+    // Standalone ACK is not in-flight and does not change bytes_in_flight.
+    try testing.expectEqual(in_flight_before_ack, pair.client_driver.congestion.bytes_in_flight);
+    try testing.expect(!pair.client_driver.hasImmediateTransmit(t0 + Recovery.ms(2)));
+
+    // PTO probe also bypasses cwnd and adds its wire bytes to bytes_in_flight.
+    const pto_at = pair.client_driver.nextDeadline().?;
+    pair.client_driver.advance(pto_at, &sc);
+    try testing.expect(pair.client_driver.hasImmediateTransmit(pto_at));
+    var probe_buf: [TestPair.max_dg]u8 = undefined;
+    const probe_tx = (try pair.client_driver.pollTransmit(pto_at, &probe_buf, &sc)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(
+        in_flight_before_ack + probe_tx.len,
+        pair.client_driver.congestion.bytes_in_flight,
+    );
+
+    // Deliver all queued packets + probe to server and feed ACKs back; remaining
+    // stream bytes unblock and arrive completely.
+    for (0..sent_count) |i| {
+        pair.server_driver.feed(pto_at + Recovery.ms(1), TestPair.client_addr, sent_pkts[i][0..sent_lens[i]], &sc);
+    }
+    pair.server_driver.feed(pto_at + Recovery.ms(1), TestPair.client_addr, probe_buf[0..probe_tx.len], &sc);
+    try pair.pump(pto_at + Recovery.ms(50));
+
+    const sh = (try pair.server_driver.acceptStream()) orelse return error.TestUnexpectedResult;
+    var got: [4096]u8 = undefined;
+    const n = try pair.server_driver.readStream(sh, &got);
+    try testing.expectEqual(@as(usize, 4000), n);
+    try testing.expectEqualSlices(u8, &big, got[0..n]);
+    try testing.expectEqual(@as(u64, 0), pair.client_driver.congestion.bytes_in_flight);
+}
+
+// RFC 9002 §7.3.2 & §7.3.3 — packet loss enters recovery, halves cwnd once per
+// recovery period, and an ACK of a post-recovery packet exits recovery into
+// congestion avoidance.
+test "Driver: loss halves cwnd into recovery and exits to congestion avoidance" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 30_000_000_000;
+    try pair.init(5_000, 2, t0);
+    try pair.pump(t0);
+
+    const h = try pair.client_driver.tryOpenStream(.bidi);
+    var sc = pair.scratch();
+    var pkts: [4][TestPair.max_dg]u8 = undefined;
+    var lens: [4]u32 = undefined;
+
+    for (0..4) |i| {
+        _ = try pair.client_driver.writeStream(h, "chunk");
+        const tx = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(1 + i), &pkts[i], &sc)).?;
+        lens[i] = tx.len;
+    }
+
+    const before_loss_window = pair.client_driver.congestion.window;
+    // Drop packet 0; deliver packets 1, 2, 3 so packet threshold (3) declares packet 0 lost.
+    for (1..4) |i| {
+        pair.server_driver.feed(t0 + Recovery.ms(10 + i), TestPair.client_addr, pkts[i][0..lens[i]], &sc);
+    }
+    const ack_t = t0 + Recovery.ms(50);
+    var out: [TestPair.max_dg]u8 = undefined;
+    while (try pair.server_driver.pollTransmit(ack_t, &out, &sc)) |stx| {
+        pair.client_driver.feed(ack_t, TestPair.server_addr, out[0..stx.len], &sc);
+    }
+
+    try testing.expect(pair.client_driver.congestion.inRecovery());
+    try testing.expectEqual(@as(u64, 0), pair.client_driver.congestion.bytes_in_flight);
+    try testing.expectEqual(
+        totalRecoveryInFlight(&pair.client_driver),
+        pair.client_driver.congestion.bytes_in_flight,
+    );
+    // In slow start, packets 1..3 acked grew the window before packet 0 loss halved it.
+    const expected_ssthresh = (before_loss_window + lens[1] + lens[2] + lens[3]) / 2;
+    try testing.expectEqual(expected_ssthresh, pair.client_driver.congestion.ssthresh);
+    try testing.expectEqual(expected_ssthresh, pair.client_driver.congestion.window);
+    try testing.expect(!pair.client_driver.congestion.inSlowStart());
+
+    // Send a new packet AFTER recovery_start and ACK it -> exits recovery into
+    // congestion avoidance (window grows by mds * acked / window, not full acked).
+    const post_t = ack_t + Recovery.ms(5);
+    const re_tx = (try pair.client_driver.pollTransmit(post_t, &out, &sc)).?;
+    pair.server_driver.feed(post_t + Recovery.ms(1), TestPair.client_addr, out[0..re_tx.len], &sc);
+    const post_ack_t = post_t + Recovery.ms(50);
+    var srv_out: [TestPair.max_dg]u8 = undefined;
+    while (try pair.server_driver.pollTransmit(post_ack_t, &srv_out, &sc)) |stx| {
+        pair.client_driver.feed(post_ack_t, TestPair.server_addr, srv_out[0..stx.len], &sc);
+    }
+
+    try testing.expect(!pair.client_driver.congestion.inRecovery());
+    try testing.expect(!pair.client_driver.congestion.inSlowStart());
+    const expected_ca_inc = (@as(u64, TestPair.max_dg) * re_tx.len) / expected_ssthresh;
+    try testing.expectEqual(expected_ssthresh + expected_ca_inc, pair.client_driver.congestion.window);
+}
+
+// RFC 9002 §7.6.2 — persistent congestion collapses cwnd to minimumWindow and
+// re-enters slow start.
+test "Driver: persistent congestion drops cwnd to minimum window" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 40_000_000_000;
+    try pair.init(60_000, 2, t0);
+    try pair.pump(t0);
+
+    const h = try pair.client_driver.tryOpenStream(.bidi);
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+
+    // 1. Seed a real RTT sample first (§7.6.2 requires an RTT sample prior to
+    //    the persistent congestion window).
+    _ = try pair.client_driver.writeStream(h, "seed");
+    const seed_tx = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(10), &out, &sc)).?;
+    pair.server_driver.feed(t0 + Recovery.ms(15), TestPair.client_addr, out[0..seed_tx.len], &sc);
+    var ack_out: [TestPair.max_dg]u8 = undefined;
+    while (try pair.server_driver.pollTransmit(t0 + Recovery.ms(50), &ack_out, &sc)) |stx| {
+        pair.client_driver.feed(t0 + Recovery.ms(50), TestPair.server_addr, ack_out[0..stx.len], &sc);
+    }
+    try testing.expect(pair.client_shared.rtt.first);
+
+    // 2. Send two packets spaced further apart than persistentPeriod, dropping both.
+    const period = Recovery.persistentPeriod(
+        &pair.client_shared.rtt,
+        pair.client_driver.conn.recoveryOptions().max_ack_delay,
+    );
+    const t_lost1 = t0 + Recovery.ms(100);
+    _ = try pair.client_driver.writeStream(h, "a");
+    _ = (try pair.client_driver.pollTransmit(t_lost1, &out, &sc)).?;
+
+    const t_lost2 = t_lost1 + period + Recovery.ms(10);
+    _ = try pair.client_driver.writeStream(h, "b");
+    _ = (try pair.client_driver.pollTransmit(t_lost2, &out, &sc)).?;
+
+    // 3. Deliver 3 subsequent packets and ACK them to declare both dropped
+    //    packets lost in one episode spanning > persistentPeriod.
+    const t_ok = t_lost2 + Recovery.ms(10);
+    for (0..3) |i| {
+        _ = try pair.client_driver.writeStream(h, "c");
+        const tx = (try pair.client_driver.pollTransmit(t_ok + Recovery.ms(i), &out, &sc)).?;
+        pair.server_driver.feed(t_ok + Recovery.ms(i), TestPair.client_addr, out[0..tx.len], &sc);
+    }
+    while (try pair.server_driver.pollTransmit(t_ok + Recovery.ms(50), &ack_out, &sc)) |stx| {
+        pair.client_driver.feed(t_ok + Recovery.ms(50), TestPair.server_addr, ack_out[0..stx.len], &sc);
+    }
+
+    try testing.expectEqual(
+        pair.client_driver.congestion.minimumWindow(),
+        pair.client_driver.congestion.window,
+    );
+    try testing.expect(pair.client_driver.congestion.inSlowStart());
+    try testing.expectEqual(@as(u64, 0), pair.client_driver.congestion.bytes_in_flight);
+}
+
+// RFC 9002 §6.4 & RFC 9000 §17.2.5.3 — accepting a Retry removes the prior
+// Initial packets from `bytes_in_flight` before replaying under the new keys.
+test "Driver: Retry clears prior Initial bytes from bytes_in_flight" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 50_000_000_000;
+    try pair.init(5_000, 2, t0);
+
+    var retry_storage: [128]u8 = undefined;
+    pair.client_driver.conn.retry_storage = &retry_storage;
+    pair.client_stub.app_secrets = null;
+    pair.client_stub.outbox = &.{.{ .level = .initial, .bytes = "ClientHello" }};
+    pair.client_stub.outbox_at = 0;
+
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    const init_tx = (try pair.client_driver.pollTransmit(t0, &out, &sc)).?;
+    try testing.expect(init_tx.len >= Conn.min_initial_datagram);
+    try testing.expectEqual(@as(u64, init_tx.len), pair.client_driver.congestion.bytes_in_flight);
+
+    const retry_scid = [_]u8{ 0x7a, 0x7b, 0x7c, 0x7d };
+    var retry_pkt: [256]u8 = undefined;
+    const rlen = try connection_setup.Retry.write(
+        &retry_pkt,
+        &pair.orig_dcid,
+        .{
+            .destination_connection_id = pair.client_driver.conn.source_connection_id,
+            .source_connection_id = &retry_scid,
+            .token = "tok",
+        },
+    );
+    pair.client_driver.feed(t0 + Recovery.ms(1), TestPair.server_addr, retry_pkt[0..rlen], &sc);
+    try testing.expectEqual(@as(u64, 0), pair.client_driver.congestion.bytes_in_flight);
+
+    const replay_tx = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(2), &out, &sc)).?;
+    try testing.expectEqual(@as(u64, replay_tx.len), pair.client_driver.congestion.bytes_in_flight);
+    try testing.expectEqual(
+        totalRecoveryInFlight(&pair.client_driver),
+        pair.client_driver.congestion.bytes_in_flight,
+    );
 }
