@@ -28,8 +28,7 @@
 
 const std = @import("std");
 const crypto = std.crypto;
-const Aes128Gcm = crypto.aead.aes_gcm.Aes128Gcm;
-const ChaCha20Poly1305 = crypto.aead.chacha_poly.ChaCha20Poly1305;
+const backend = @import("crypto");
 const Aes128 = crypto.core.aes.Aes128;
 const ChaCha20Ietf = crypto.stream.chacha.ChaCha20IETF;
 const assert = std.debug.assert;
@@ -93,6 +92,12 @@ pub const Keys = struct {
     key: [32]u8,
     iv: [nonce_length]u8,
     hp: [32]u8,
+    /// Reusable AEAD context for this key epoch. Native crypto backends cache
+    /// the AES-GCM schedule and GHASH tables here instead of rebuilding them
+    /// for every packet.
+    aead_ctx: backend.aead.Context,
+    /// Cached AES schedule for header-protection sampling.
+    hp_ctx: crypto.core.aes.AesEncryptCtx(Aes128),
 
     pub fn keyBytes(self: *const Keys) []const u8 {
         return self.key[0..self.suite.keyLength()];
@@ -102,6 +107,26 @@ pub const Keys = struct {
         return self.hp[0..self.suite.keyLength()];
     }
 };
+
+fn backendSuite(suite: Suite) backend.AeadAlgorithm {
+    return switch (suite) {
+        .aes_128_gcm => .aes_128_gcm,
+        .chacha20_poly1305 => .chacha20_poly1305,
+    };
+}
+
+fn initKeys(suite: Suite, key: [32]u8, iv: [nonce_length]u8, hp: [32]u8) Keys {
+    var out: Keys = .{
+        .suite = suite,
+        .key = key,
+        .iv = iv,
+        .hp = hp,
+        .aead_ctx = undefined,
+        .hp_ctx = Aes128.initEnc(hp[0..16].*),
+    };
+    backend.aead.initInto(&out.aead_ctx, backendSuite(suite), out.keyBytes()) catch unreachable;
+    return out;
+}
 
 pub const InitialSecrets = struct {
     client: [secret_length]u8,
@@ -135,28 +160,25 @@ pub fn initialSecrets(wire_version: version.Version, destination_connection_id: 
 pub fn deriveKeys(secret: []const u8, suite: Suite, wire_version: version.Version) Error!Keys {
     if (secret.len != suite.secretLength()) return error.SecretLengthMismatch;
 
-    var keys: Keys = .{
-        .suite = suite,
-        .key = @splat(0),
-        .iv = @splat(0),
-        .hp = @splat(0),
-    };
+    var key: [32]u8 = @splat(0);
+    var iv: [nonce_length]u8 = @splat(0);
+    var hp: [32]u8 = @splat(0);
     const labels = version.properties(wire_version);
     const sha256_secret: [secret_length]u8 = secret[0..secret_length].*;
-    keys.iv = hkdf.expandLabel(nonce_length, sha256_secret, labels.iv_label, "");
+    iv = hkdf.expandLabel(nonce_length, sha256_secret, labels.iv_label, "");
     switch (suite) {
         .aes_128_gcm => {
-            const key = hkdf.expandLabel(16, sha256_secret, labels.key_label, "");
-            const hp = hkdf.expandLabel(16, sha256_secret, labels.hp_label, "");
-            @memcpy(keys.key[0..16], &key);
-            @memcpy(keys.hp[0..16], &hp);
+            const raw_key = hkdf.expandLabel(16, sha256_secret, labels.key_label, "");
+            const raw_hp = hkdf.expandLabel(16, sha256_secret, labels.hp_label, "");
+            @memcpy(key[0..16], &raw_key);
+            @memcpy(hp[0..16], &raw_hp);
         },
         .chacha20_poly1305 => {
-            keys.key = hkdf.expandLabel(32, sha256_secret, labels.key_label, "");
-            keys.hp = hkdf.expandLabel(32, sha256_secret, labels.hp_label, "");
+            key = hkdf.expandLabel(32, sha256_secret, labels.key_label, "");
+            hp = hkdf.expandLabel(32, sha256_secret, labels.hp_label, "");
         },
     }
-    return keys;
+    return initKeys(suite, key, iv, hp);
 }
 
 /// RFC 9001 §6.1, RFC 9369 §3.3.2: derive the next 1-RTT traffic secret from
@@ -174,24 +196,20 @@ pub fn updateKeys(
     suite: Suite,
     wire_version: version.Version,
 ) Keys {
-    var keys: Keys = .{
-        .suite = suite,
-        .key = @splat(0),
-        .iv = @splat(0),
-        .hp = hp,
-    };
+    var key: [32]u8 = @splat(0);
+    var iv: [nonce_length]u8 = @splat(0);
     const labels = version.properties(wire_version);
-    keys.iv = hkdf.expandLabel(nonce_length, secret, labels.iv_label, "");
+    iv = hkdf.expandLabel(nonce_length, secret, labels.iv_label, "");
     switch (suite) {
         .aes_128_gcm => {
-            const key = hkdf.expandLabel(16, secret, labels.key_label, "");
-            @memcpy(keys.key[0..16], &key);
+            const raw_key = hkdf.expandLabel(16, secret, labels.key_label, "");
+            @memcpy(key[0..16], &raw_key);
         },
         .chacha20_poly1305 => {
-            keys.key = hkdf.expandLabel(32, secret, labels.key_label, "");
+            key = hkdf.expandLabel(32, secret, labels.key_label, "");
         },
     }
-    return keys;
+    return initKeys(suite, key, iv, hp);
 }
 
 /// §5.3: the IV with the packet number exclusive-ored into its low bytes.
@@ -211,9 +229,8 @@ pub fn mask(keys: *const Keys, sample: [sample_length]u8) [mask_length]u8 {
     switch (keys.suite) {
         .aes_128_gcm => {
             // §5.4.3: AES-ECB over the sample.
-            const ctx = Aes128.initEnc(keys.hp[0..16].*);
             var block: [16]u8 = undefined;
-            ctx.encrypt(&block, &sample);
+            keys.hp_ctx.encrypt(&block, &sample);
             @memcpy(&out, block[0..mask_length]);
         },
         .chacha20_poly1305 => {
@@ -291,24 +308,14 @@ pub fn seal(
 
     const npub = nonce(keys, pn);
     var tag: [tag_length]u8 = undefined;
-    switch (keys.suite) {
-        .aes_128_gcm => Aes128Gcm.encrypt(
-            out[0..plaintext.len],
-            &tag,
-            plaintext,
-            header,
-            npub,
-            keys.key[0..16].*,
-        ),
-        .chacha20_poly1305 => ChaCha20Poly1305.encrypt(
-            out[0..plaintext.len],
-            &tag,
-            plaintext,
-            header,
-            npub,
-            keys.key,
-        ),
-    }
+    backend.aead.encrypt(
+        @constCast(&keys.aead_ctx),
+        out[0..plaintext.len],
+        &tag,
+        plaintext,
+        header,
+        &npub,
+    ) catch unreachable;
     @memcpy(out[plaintext.len..][0..tag_length], &tag);
 }
 
@@ -325,24 +332,17 @@ pub fn open(
     if (ciphertext.len + tag_length > std.math.maxInt(u32)) return error.NoSpace;
 
     const npub = nonce(keys, pn);
-    switch (keys.suite) {
-        .aes_128_gcm => Aes128Gcm.decrypt(
-            out[0..ciphertext.len],
-            ciphertext,
-            tag,
-            header,
-            npub,
-            keys.key[0..16].*,
-        ) catch return error.AuthenticationFailed,
-        .chacha20_poly1305 => ChaCha20Poly1305.decrypt(
-            out[0..ciphertext.len],
-            ciphertext,
-            tag,
-            header,
-            npub,
-            keys.key,
-        ) catch return error.AuthenticationFailed,
-    }
+    backend.aead.decrypt(
+        @constCast(&keys.aead_ctx),
+        out[0..ciphertext.len],
+        ciphertext,
+        &tag,
+        header,
+        &npub,
+    ) catch |err| switch (err) {
+        error.AuthenticationFailed => return error.AuthenticationFailed,
+        else => unreachable,
+    };
 }
 
 /// A packet the caller has unprotected.

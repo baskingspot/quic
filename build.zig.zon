@@ -25,6 +25,10 @@
             .url = "git+https://github.com/baskingspot/tls#85c76777beb4c25932ed899628ce36cc3ab230ee",
             .hash = "tls-0.9.0-nf2MKLOtngCf1Xs4Ar8gYIpRsNtMs3h7VV0wTnycnqa0",
         },
+        .crypto = .{
+            .url = "git+https://github.com/baskingspot/crypto#a6b830fcadf7fb4e0f08d330d1c067603a5b8a56",
+            .hash = "crypto-0.0.0-9YYe0rPuewCxZE_a_mGceBsA5IE3-RPeXXJ49pJOaqf3",
+        },
     },
     .paths = .{
         "build.zig",

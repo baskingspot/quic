@@ -10,13 +10,28 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const crypto_backend = b.option(
+        CryptoBackend,
+        "crypto",
+        "TLS crypto backend: unset follows tls's default; auto, native, " ++
+            "openssl, aws-lc, or boringssl forks the tls package",
+    );
     // The exported modules. A consumer of `quic` gets the codecs; a consumer
     // that builds TLS also gets the driver and the I/O shell. Everything else
     // below is a developer step.
+    const crypto_dep = b.dependency("crypto", .{
+        .target = target,
+        .optimize = optimize,
+        .crypto = crypto_backend orelse .native,
+        .@"crypto-approved-only" = false,
+    });
     const mod = b.addModule("quic", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{
+            .{ .name = "crypto", .module = crypto_dep.module("crypto") },
+        },
     });
 
     // The TLS driver over baskingspot/tls is built by default: QUIC requires
@@ -37,12 +52,6 @@ pub fn build(b: *std.Build) void {
         "no-tls",
         "Build the codecs only, with no quic-tls driver and no baskingspot/tls build",
     ) orelse false;
-    const crypto_backend = b.option(
-        CryptoBackend,
-        "crypto",
-        "TLS crypto backend: unset follows tls's default; auto, native, " ++
-            "openssl, aws-lc, or boringssl forks the tls package",
-    );
     const stdx_dep = b.dependency("stdx", .{ .target = target, .optimize = optimize });
 
     const tls_dep: ?*std.Build.Dependency = if (no_tls)
