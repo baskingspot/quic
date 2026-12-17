@@ -114,6 +114,7 @@ driver: Driver = undefined,
 /// Total writers currently parked across `storage.slots`.
 write_waiters: u16,
 
+// ast-grep-ignore: public-struct-field-default -- options bag: callers override individual knobs
 pub const Options = struct {
     socket: *Socket,
     peer: Io.net.IpAddress,

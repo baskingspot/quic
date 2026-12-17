@@ -263,6 +263,7 @@ pub const Storage = struct {
     max_datagram: u32,
 };
 
+// ast-grep-ignore: public-struct-field-default -- options bag: callers override individual knobs
 pub const Options = struct {
     peer: Address,
     conn: *Conn,
