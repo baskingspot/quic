@@ -9,6 +9,7 @@
 //! The receive and the condition waits are the only places a task releases it.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Io = std.Io;
 
@@ -441,9 +442,39 @@ pub fn flushDirect(self: *Core) void {
     const now = self.clock();
     const out = self.socket.storage.datagram_out;
     var sc = self.driverScratch();
+    if (out.len > flush_batch_datagram) {
+        while (true) {
+            const tx = (self.driver.pollTransmit(now, out, &sc) catch unreachable) orelse break;
+            self.transmit(tx.len) catch {
+                self.socket.wakeSender();
+                return;
+            };
+        }
+        self.syncAfterDriver(now, null);
+        return;
+    }
+
+    var flat: [flush_batch_len * flush_batch_datagram]u8 = undefined;
+    var packets: [flush_batch_len]FlushPacket = undefined;
+    var used: usize = 0;
+    var count: usize = 0;
     while (true) {
-        const tx = (self.driver.pollTransmit(now, out, &sc) catch unreachable) orelse break;
-        self.transmit(tx.len) catch {
+        const tx = (self.driver.pollTransmit(now, flat[used..][0..out.len], &sc) catch unreachable) orelse break;
+        packets[count] = .{ .off = used, .len = tx.len };
+        used += tx.len;
+        count += 1;
+        if (count == flush_batch_len or self.driver.phase == .closed) {
+            self.sendBatch(flat[0..used], packets[0..count]) catch {
+                self.socket.wakeSender();
+                return;
+            };
+            used = 0;
+            count = 0;
+            if (self.driver.phase == .closed) break;
+        }
+    }
+    if (count > 0) {
+        self.sendBatch(flat[0..used], packets[0..count]) catch {
             self.socket.wakeSender();
             return;
         };
@@ -486,15 +517,132 @@ pub fn fail(self: *Core, err: Failure) void {
     }
 }
 
+const flush_batch_len = 16;
+const flush_batch_datagram = 1500;
+
+const FlushPacket = struct {
+    off: usize,
+    len: usize,
+};
+
 fn flushAt(self: *Core, now: Conn.Duration) Io.Cancelable!void {
     const out = self.socket.storage.datagram_out;
     var sc = self.driverScratch();
-    while (true) {
-        const tx = (self.driver.pollTransmit(now, out, &sc) catch unreachable) orelse break;
-        try self.transmit(tx.len);
-        if (self.driver.phase == .closed) break;
+    if (out.len > flush_batch_datagram) {
+        while (true) {
+            const tx = (self.driver.pollTransmit(now, out, &sc) catch unreachable) orelse break;
+            try self.transmit(tx.len);
+            if (self.driver.phase == .closed) break;
+        }
+        self.syncAfterDriver(now, null);
+        return;
     }
+
+    // Poll up to a batch of datagrams and hand them to the Io in one
+    // net_send operation. On Linux, runs of equal-size datagrams become one
+    // UDP_SEGMENT message; the fallback is one sendmmsg batch.
+    var flat: [flush_batch_len * flush_batch_datagram]u8 = undefined;
+    var packets: [flush_batch_len]FlushPacket = undefined;
+    var used: usize = 0;
+    var count: usize = 0;
+    while (true) {
+        const tx = (self.driver.pollTransmit(now, flat[used..][0..out.len], &sc) catch unreachable) orelse break;
+        packets[count] = .{ .off = used, .len = tx.len };
+        used += tx.len;
+        count += 1;
+        if (count == flush_batch_len or self.driver.phase == .closed) {
+            try self.sendBatch(flat[0..used], packets[0..count]);
+            used = 0;
+            count = 0;
+            if (self.driver.phase == .closed) break;
+        }
+    }
+    if (count > 0) try self.sendBatch(flat[0..used], packets[0..count]);
     self.syncAfterDriver(now, null);
+}
+
+fn sendBatch(
+    self: *Core,
+    data: []const u8,
+    packets: []const FlushPacket,
+) Io.Cancelable!void {
+    if (comptime builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var messages: [flush_batch_len]Io.net.OutgoingMessage = undefined;
+        var controls: [flush_batch_len][24]u8 align(8) = undefined;
+        var message_count: usize = 0;
+        var index: usize = 0;
+        while (index < packets.len) {
+            const segment_len = packets[index].len;
+            var total: usize = 0;
+            var group_end = index;
+            while (group_end < packets.len) {
+                const len = packets[group_end].len;
+                if (len == segment_len) {
+                    total += len;
+                    group_end += 1;
+                    continue;
+                }
+                if (len < segment_len and group_end == packets.len - 1) {
+                    total += len;
+                    group_end += 1;
+                }
+                break;
+            }
+            const message = &messages[message_count];
+            message.* = .{
+                .address = &self.peer,
+                .data_ptr = data.ptr + packets[index].off,
+                .data_len = total,
+            };
+            if (group_end - index > 1) {
+                const control = &controls[message_count];
+                @memset(control, 0);
+                const header: *linux.cmsghdr = @ptrCast(@alignCast(control));
+                header.* = .{
+                    .len = @sizeOf(linux.cmsghdr) + @sizeOf(u16),
+                    .level = linux.IPPROTO.UDP,
+                    .type = linux.UDP.SEGMENT,
+                };
+                const segment16: u16 = @intCast(segment_len);
+                const segment_bytes = std.mem.asBytes(&segment16);
+                @memcpy(control[@sizeOf(linux.cmsghdr)..][0..segment_bytes.len], segment_bytes);
+                message.control = control[0..];
+            }
+            message_count += 1;
+            index = group_end;
+        }
+        try self.sendMessages(messages[0..message_count]);
+        return;
+    }
+
+    var messages: [flush_batch_len]Io.net.OutgoingMessage = undefined;
+    for (packets, messages[0..packets.len]) |packet, *message| {
+        message.* = .{
+            .address = &self.peer,
+            .data_ptr = data.ptr + packet.off,
+            .data_len = packet.len,
+        };
+    }
+    try self.sendMessages(messages[0..packets.len]);
+}
+
+fn sendMessages(self: *Core, messages: []Io.net.OutgoingMessage) Io.Cancelable!void {
+    var sent: usize = 0;
+    while (sent < messages.len) {
+        const send_err, const count = self.socket.socket.sendManyTimeout(
+            self.socket.io,
+            messages[sent..],
+            .{},
+            .none,
+        );
+        sent += count;
+        if (send_err) |err| {
+            if (err == error.Canceled) return error.Canceled;
+            return;
+        }
+        if (count == 0) return;
+    }
 }
 
 fn flushPendingClose(self: *Core, now: Conn.Duration) void {
