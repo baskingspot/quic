@@ -7,6 +7,12 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- RFC 9438 CUBIC congestion control in `Congestion` and `Driver`:
+  `Congestion.initCubic` / `Congestion.initWith` adds CUBIC (`beta = 0.7`,
+  `C = 0.4`, fast convergence, Reno-friendly `W_est` lower bound, idle-pause
+  epoch shifting per §5.8, and spurious-loss undo), while `Congestion.init`
+  keeps RFC 9002 §7 NewReno. `Driver.Options.congestion` defaults to `.cubic`
+  so bulk transfers recover faster under real packet loss.
 - Spurious-loss detection, adaptive reordering thresholds, and early-Handshake
   datagram buffering: `Recovery` retains recently declared-lost packets to
   detect spurious losses on late ACKs, disables packet-threshold loss detection
