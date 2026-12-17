@@ -371,25 +371,18 @@ fn noteRange(self: *ReceiveStream, start: u64, end: u64) Error!void {
 }
 
 fn absorb(self: *ReceiveStream) void {
-    var progressed = true;
-    while (progressed) {
-        progressed = false;
-        var index: usize = 0;
-        while (index < self.pending_len) : (index += 1) {
-            if (self.pending[index].start <= self.contiguous_end) {
-                if (self.pending[index].end > self.contiguous_end) {
-                    self.contiguous_end = self.pending[index].end;
-                }
-                var move = index;
-                while (move + 1 < self.pending_len) : (move += 1) {
-                    self.pending[move] = self.pending[move + 1];
-                }
-                self.pending_len -= 1;
-                progressed = true;
-                break;
-            }
+    var consumed: usize = 0;
+    while (consumed < self.pending_len and self.pending[consumed].start <= self.contiguous_end) : (consumed += 1) {
+        if (self.pending[consumed].end > self.contiguous_end) {
+            self.contiguous_end = self.pending[consumed].end;
         }
     }
+    if (consumed == 0) return;
+    const remaining = self.pending_len - consumed;
+    if (remaining > 0) {
+        @memmove(self.pending[0..remaining], self.pending[consumed..self.pending_len]);
+    }
+    self.pending_len = remaining;
 }
 
 test "RFC 9000 §3.2, in-order data is read and the stream ends cleanly" {
