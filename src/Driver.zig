@@ -69,6 +69,9 @@ const max_crypto_frame_overhead = 1 + 8 + 8;
 /// accounting.
 pub const packet_overhead = 1 + 4 + 1 + max_peer_id_len + 1 + id_len + 4 + 4 + protection.tag_length;
 
+/// Wire size of a PATH_CHALLENGE or PATH_RESPONSE frame (type byte + 8 data bytes).
+const path_frame_len: u32 = 1 + 8;
+
 /// Pure transport-independent peer address (IPv4 or IPv6 + port).
 pub const Address = struct {
     family: Family,
@@ -97,6 +100,11 @@ pub const Address = struct {
 
     pub fn eql(a: Address, b: Address) bool {
         if (a.family != b.family or a.port != b.port) return false;
+        return sameIp(a, b);
+    }
+
+    pub fn sameIp(a: Address, b: Address) bool {
+        if (a.family != b.family) return false;
         return switch (a.family) {
             .ip4 => mem.eql(u8, a.ip[0..4], b.ip[0..4]),
             .ip6 => a.scope_id == b.scope_id and mem.eql(u8, &a.ip, &b.ip),
@@ -335,6 +343,27 @@ const PendingProbe = struct {
     remaining: u8,
 };
 
+/// Queued RFC 9000 §8.2.2 PATH_RESPONSE to echo a peer's PATH_CHALLENGE back
+/// to the source address it arrived from.
+const PendingPathResponse = struct {
+    data: [8]u8,
+    dest: Address,
+};
+
+/// RFC 9000 §8.2 & §9.3 server-side path validation for NAT rebinding /
+/// passive migration. Tracks the unvalidated peer address, its 8-byte
+/// challenge token, 3x anti-amplification budget, and retry/abandon timers.
+pub const PathValidation = struct {
+    peer: Address,
+    previous_peer: Address,
+    token: [8]u8,
+    retry_at: Duration,
+    abandon_at: Duration,
+    challenge_owed: bool,
+    bytes_received: u64,
+    bytes_sent: u64,
+};
+
 peer: Address,
 storage: Storage,
 phase: Phase,
@@ -365,6 +394,9 @@ peer_backlog: Conn.StreamLimits,
 pending_close: ?PendingClose,
 pending_replay: ?PendingReplay,
 pending_probe: ?PendingProbe,
+pending_path_response: ?PendingPathResponse,
+path_validation: ?PathValidation,
+path_challenge_seq: u32,
 events: EventQueue,
 
 /// Initialize in place. `recovery` borrows `self.recovery_spaces`, so `Driver`
@@ -404,6 +436,9 @@ pub fn init(self: *Driver, options: Options) void {
         .pending_close = null,
         .pending_replay = null,
         .pending_probe = null,
+        .pending_path_response = null,
+        .path_validation = null,
+        .path_challenge_seq = 0,
         .events = EventQueue.empty,
     };
     self.recovery = .init(options.loss.shared, &self.recovery_spaces);
@@ -452,6 +487,9 @@ pub fn reset(self: *Driver, loss: Conn.Loss) void {
     self.pending_close = null;
     self.pending_replay = null;
     self.pending_probe = null;
+    self.pending_path_response = null;
+    self.path_validation = null;
+    self.path_challenge_seq = 0;
     self.events.clear();
     self.recovery_spaces = .{ &loss.spaces[0], &loss.spaces[1], &loss.spaces[2] };
     self.recovery = .init(loss.shared, &self.recovery_spaces);
@@ -502,8 +540,12 @@ pub fn alive(self: *const Driver) Failure!void {
 /// Feed one received datagram at `now`.
 ///
 /// `source` is validated against `self.peer`; null means the configured peer
-/// (connected UDP socket). Foreign-source datagrams are dropped silently
-/// without updating the idle timer.
+/// (connected UDP socket). On a client or pre-confirmation server, foreign-
+/// source datagrams are dropped silently without updating the idle timer. On a
+/// confirmed server, authenticated 1-RTT packets from a new source address
+/// trigger RFC 9000 §9.3 passive migration / NAT rebinding with §8.2 path
+/// validation and §9.3.1 3x anti-amplification; unauthenticated datagrams from
+/// foreign sources are dropped silently without touching state or timers.
 pub fn feed(
     self: *Driver,
     now: Duration,
@@ -512,8 +554,11 @@ pub fn feed(
     scratch: *Scratch,
 ) void {
     if (self.phase == .idle or self.phase == .closing or self.phase == .closed) return;
-    if (source) |from| {
-        if (!from.eql(self.peer)) return;
+    const foreign_source = if (source) |from| !from.eql(self.peer) else false;
+    if (foreign_source) {
+        if (self.conn.role != .server or self.phase != .established or !self.conn.handshakeConfirmed()) {
+            return;
+        }
     }
     if (datagram.len == 0) return;
 
@@ -525,6 +570,7 @@ pub fn feed(
     const prev_streams = self.conn.stream_table.count();
     const prev_bidi_credit = self.conn.peer_max_streams.bidi;
     const prev_uni_credit = self.conn.peer_max_streams.uni;
+    var path_bytes_counted = false;
 
     var walk: Conn.Datagram = .init(datagram);
     while (true) {
@@ -540,7 +586,15 @@ pub fn feed(
         ) catch |err| return self.fail(err);
         const pkt = opened orelse break;
         self.received_at = now;
-        self.onPacket(pkt, now, scratch) catch |err| return self.fail(err);
+        if (!path_bytes_counted) {
+            if (self.path_validation) |*pv| {
+                if (source == null or source.?.eql(pv.peer)) {
+                    pv.bytes_received +|= datagram.len;
+                    path_bytes_counted = true;
+                }
+            }
+        }
+        self.onPacket(pkt, source, datagram.len, now, scratch) catch |err| return self.fail(err);
         // RFC 9002 §6.4: when Initial or Handshake keys are discarded, any
         // remaining unacknowledged/unlost packets from that space leave flight.
         if (prev_init > 0 and self.conn.initial == null) {
@@ -569,13 +623,23 @@ pub fn feed(
     self.settle(prev_streams);
 }
 
-/// Advance idle, loss, probe, and pacing timers to `now`. Does not transmit;
-/// call `pollTransmit` afterward to drain any queued retransmissions, probes,
-/// or paced packets.
+/// Advance idle, loss, probe, path-validation, and pacing timers to `now`.
+/// Does not transmit; call `pollTransmit` afterward to drain any queued
+/// retransmissions, probes, challenges, or paced packets.
 pub fn advance(self: *Driver, now: Duration, scratch: *Scratch) void {
     if (self.phase == .idle or self.phase == .closing or self.phase == .closed) return;
     if (self.idleDeadline()) |deadline| {
         if (now >= deadline) return self.fail(error.IdleTimeout);
+    }
+    if (self.path_validation) |*pv| {
+        if (now >= pv.abandon_at) {
+            // RFC 9000 §8.2.4: path validation failed; revert to last validated peer.
+            self.peer = pv.previous_peer;
+            self.path_validation = null;
+        } else if (now >= pv.retry_at) {
+            pv.challenge_owed = true;
+            pv.retry_at = now +| self.pathProbeInterval();
+        }
     }
     self.pacer.refillWithGain(
         now,
@@ -604,6 +668,17 @@ pub fn pollTransmit(
     if (self.phase == .idle or self.phase == .closed) return null;
     if (self.phase == .closing) return self.emitPendingClose(now, buf, scratch);
 
+    if (self.pollPathPacket(now, buf, scratch) catch |err| {
+        self.fail(err);
+        if (self.phase == .closing) return self.emitPendingClose(now, buf, scratch);
+        return null;
+    }) |tx| {
+        if (self.path_validation) |*pv| {
+            if (tx.dest.eql(pv.peer)) pv.bytes_sent +|= tx.len;
+        }
+        return tx;
+    }
+
     const len = self.pollOnePacket(now, buf, scratch) catch |err| {
         self.fail(err);
         if (self.phase == .closing) return self.emitPendingClose(now, buf, scratch);
@@ -614,13 +689,18 @@ pub fn pollTransmit(
         self.app_ack_immediate = false;
         self.app_ack_deadline = null;
     }
-    if (len) |n| return .{ .len = n, .dest = self.peer };
+    if (len) |n| {
+        if (self.path_validation) |*pv| {
+            if (self.peer.eql(pv.peer)) pv.bytes_sent +|= n;
+        }
+        return .{ .len = n, .dest = self.peer };
+    }
     return null;
 }
 
 /// Next monotonic deadline (in the same units as `now`), or null when no timer
-/// is pending. Includes idle, recovery (loss/PTO), delayed-ACK, and send-pacing
-/// deadlines when congestion-controlled data is waiting to leave.
+/// is pending. Includes idle, recovery (loss/PTO), delayed-ACK, path-validation,
+/// and send-pacing deadlines when congestion-controlled data is waiting to leave.
 pub fn nextDeadline(self: *const Driver) ?Duration {
     if (self.phase == .idle or self.phase == .closed) return null;
     var at = self.idleDeadline();
@@ -632,6 +712,10 @@ pub fn nextDeadline(self: *const Driver) ?Duration {
         if (self.app_ack_deadline) |ack_at| {
             at = if (at) |existing| @min(existing, ack_at) else ack_at;
         }
+    }
+    if (self.path_validation) |pv| {
+        const pv_at = @min(pv.retry_at, pv.abandon_at);
+        at = if (at) |existing| @min(existing, pv_at) else pv_at;
     }
     if (self.pacer.deadlineWithGain(
         self.congestion.window,
@@ -661,13 +745,23 @@ pub fn isPacerBlocked(self: *const Driver) bool {
 pub fn hasImmediateTransmit(self: *const Driver, now: Duration) bool {
     if (self.phase == .closing) return true;
     if (self.phase == .idle or self.phase == .closed) return false;
+    if (self.pending_path_response != null and self.conn.app != null and self.sentHasRoom(.app)) {
+        return true;
+    }
+    if (self.path_validation) |pv| {
+        if (pv.challenge_owed and self.conn.app != null and self.sentHasRoom(.app) and
+            self.pathFrameCap(pv.bytes_received *| 3 -| pv.bytes_sent) >= path_frame_len)
+        {
+            return true;
+        }
+    }
     // RFC 9002 §6.2.4 / §7 / §7.7: PTO probes and standalone ACKs bypass cwnd and pacing.
     if (self.pending_probe != null) return true;
     if (self.pending_replay) |replay| {
         if (replay.bypass_congestion) return true;
     }
     if (self.conn.ackOwed(.initial) or self.conn.ackOwed(.handshake)) return true;
-    if (self.conn.ackOwed(.app) and self.appAckDue(now)) return true;
+    if (self.conn.ackOwed(.app) and self.appAckDue(now) and self.payloadCap() > 0) return true;
 
     const cc_cap = self.congestionPayloadCap();
     if (cc_cap == 0) return false;
@@ -1270,11 +1364,20 @@ pub fn setupResponse(data: []const u8) ?SetupResponse {
     return .{ .retry = packet.parseRetry(invariant) catch return null };
 }
 
-fn onPacket(self: *Driver, opened: Conn.Opened, now: Duration, scratch: *Scratch) Failure!void {
+fn onPacket(
+    self: *Driver,
+    opened: Conn.Opened,
+    source: ?Address,
+    datagram_len: usize,
+    now: Duration,
+    scratch: *Scratch,
+) Failure!void {
+    var is_highest_app_pn = false;
     if (opened.space == .app) {
         const pn = opened.packet_number;
         const out_of_order = if (self.app_last_pn) |last| pn != last + 1 else false;
-        if (self.app_last_pn == null or pn > self.app_last_pn.?) {
+        is_highest_app_pn = self.app_last_pn == null or pn > self.app_last_pn.?;
+        if (is_highest_app_pn) {
             self.app_last_pn = pn;
         }
         if (opened.ack_eliciting) {
@@ -1290,8 +1393,174 @@ fn onPacket(self: *Driver, opened: Conn.Opened, now: Duration, scratch: *Scratch
     for (opened.streams) |event| self.onStreamEvent(event);
     for (opened.frames) |value| switch (value) {
         .connection_close => return self.fail(error.ConnectionClosed),
+        .path_challenge => |data| {
+            // RFC 9000 §8.2.2: echo PATH_CHALLENGE on the path it arrived from.
+            self.pending_path_response = .{ .data = data, .dest = source orelse self.peer };
+        },
+        .path_response => |data| {
+            // RFC 9000 §8.2.3: matching PATH_RESPONSE validates the peer path
+            // and lifts the 3x anti-amplification limit.
+            if (self.path_validation) |pv| {
+                const from_match = source == null or source.?.eql(pv.peer);
+                if (from_match and mem.eql(u8, &pv.token, &data)) {
+                    self.path_validation = null;
+                }
+            }
+        },
         else => {},
     };
+
+    // RFC 9000 §9.3: passive migration / NAT rebinding on a confirmed server.
+    // Only a non-probing 1-RTT packet with the highest packet number seen so
+    // far switches the active peer address, preventing reordered packets from
+    // an old port from bouncing the path back.
+    if (self.conn.role == .server and
+        opened.space == .app and
+        self.conn.handshakeConfirmed() and
+        opened.non_probing and
+        is_highest_app_pn)
+    {
+        if (source) |from| {
+            if (!from.eql(self.peer)) {
+                self.onPeerAddressChange(from, opened.packet_number, datagram_len, now);
+            }
+        }
+    }
+}
+
+fn onPeerAddressChange(
+    self: *Driver,
+    new_peer: Address,
+    packet_number: u64,
+    datagram_len: usize,
+    now: Duration,
+) void {
+    const prev_validated = if (self.path_validation) |pv| pv.previous_peer else self.peer;
+    const same_ip = self.peer.sameIp(new_peer);
+    self.peer = new_peer;
+
+    // RFC 9000 §9.3.3: retain cwnd/RTT on NAT port rebinding (same IP); reset
+    // congestion state when the IP address changes.
+    if (!same_ip) {
+        self.congestion = .init(self.storage.max_datagram);
+        self.pacer = .init(self.storage.max_datagram);
+    }
+
+    // Returning to the already-validated previous peer completes validation.
+    if (new_peer.eql(prev_validated)) {
+        self.path_validation = null;
+        return;
+    }
+
+    const pto = self.pathProbeInterval();
+    self.path_validation = .{
+        .peer = new_peer,
+        .previous_peer = prev_validated,
+        .token = self.generateChallengeToken(new_peer, packet_number, now),
+        .retry_at = now +| pto,
+        .abandon_at = now +| (3 *| pto),
+        .challenge_owed = true,
+        .bytes_received = datagram_len,
+        .bytes_sent = 0,
+    };
+}
+
+fn pathProbeInterval(self: *const Driver) Duration {
+    return @max(self.recovery.shared.rtt.ptoBase(), Recovery.ms(25));
+}
+
+fn generateChallengeToken(
+    self: *Driver,
+    peer_addr: Address,
+    packet_number: u64,
+    now: Duration,
+) [8]u8 {
+    self.path_challenge_seq +%= 1;
+    const key: [16]u8 = self.conn.app_keys.receive_secret[0..16].*;
+    var mac = std.crypto.auth.siphash.SipHash64(2, 4).init(&key);
+    mac.update(self.conn.source_connection_id);
+    mac.update(&peer_addr.ip);
+    mac.update(&mem.toBytes(peer_addr.port));
+    mac.update(&mem.toBytes(packet_number));
+    mac.update(&mem.toBytes(now));
+    mac.update(&mem.toBytes(self.path_challenge_seq));
+    var token: [8]u8 = undefined;
+    mac.final(&token);
+    return token;
+}
+
+fn shortHeaderOverhead(self: *const Driver) u32 {
+    return 1 + @as(u32, @intCast(self.conn.destination_connection_id.len)) +
+        @as(u32, self.conn.packet_number_len) + protection.tag_length;
+}
+
+fn pathFrameCap(self: *const Driver, budget: ?u64) u32 {
+    const overhead: u64 = self.shortHeaderOverhead();
+    const packet_room: u64 = @as(u64, self.storage.max_datagram) -| overhead;
+    const limit = if (budget) |remaining| @min(remaining -| overhead, packet_room) else packet_room;
+    return @intCast(@min(limit, math.maxInt(u32)));
+}
+
+fn pollPathPacket(
+    self: *Driver,
+    now: Duration,
+    out: []u8,
+    scratch: *Scratch,
+) Failure!?Transmit {
+    if (self.conn.app == null or !self.sentHasRoom(.app)) return null;
+
+    if (self.pending_path_response) |pr| {
+        const budget: ?u64 = if (self.path_validation) |pv|
+            if (pr.dest.eql(pv.peer)) pv.bytes_received *| 3 -| pv.bytes_sent else null
+        else
+            self.conn.amplificationBudget();
+        const cap = self.pathFrameCap(budget);
+        if (cap >= path_frame_len) {
+            const len = try self.sealPathFrame(.{ .path_response = pr.data }, cap, now, out, scratch);
+            self.pending_path_response = null;
+            return .{ .len = len, .dest = pr.dest };
+        }
+    }
+
+    if (self.path_validation) |*pv| {
+        if (pv.challenge_owed) {
+            const budget = pv.bytes_received *| 3 -| pv.bytes_sent;
+            const cap = self.pathFrameCap(budget);
+            if (cap >= path_frame_len) {
+                const len = try self.sealPathFrame(.{ .path_challenge = pv.token }, cap, now, out, scratch);
+                pv.challenge_owed = false;
+                return .{ .len = len, .dest = pv.peer };
+            }
+        }
+    }
+
+    return null;
+}
+
+fn sealPathFrame(
+    self: *Driver,
+    path_frame: frame.Frame,
+    cap: u32,
+    now: Duration,
+    out: []u8,
+    scratch: *Scratch,
+) Failure!u32 {
+    var writer: Writer = .init(scratch.scratch);
+    try frame.write(&writer, path_frame);
+
+    // RFC 9000 §8.2.1 & §8.2.2: expand PATH_CHALLENGE and PATH_RESPONSE
+    // datagrams to at least 1,200 bytes unless bounded by anti-amplification
+    // or datagram capacity.
+    const min_payload: u32 = Conn.min_initial_datagram -| self.shortHeaderOverhead();
+    const target = @min(min_payload, @min(cap, @as(u32, @intCast(scratch.scratch.len))));
+    if (writer.pos < target) {
+        @memset(scratch.scratch[writer.pos..target], 0);
+        writer.pos = target;
+    }
+
+    const length = try self.conn.writeFrames(.app, writer.written(), out, .data(now));
+    self.congestion.onPacketSent(length, true);
+    return length;
 }
 
 fn onAcked(self: *Driver, id: Conn.SpaceId, packets: []const Recovery.SentPacket) Failure!void {
@@ -1668,8 +1937,16 @@ pub fn idleDeadline(self: *const Driver) ?Duration {
     return self.received_at +| timeout;
 }
 
+pub fn effectiveAmplificationBudget(self: *const Driver) ?u64 {
+    if (self.conn.amplificationBudget()) |hs_budget| return hs_budget;
+    if (self.path_validation) |pv| {
+        return pv.bytes_received *| 3 -| pv.bytes_sent;
+    }
+    return null;
+}
+
 pub fn payloadCap(self: *const Driver) u32 {
-    return capFor(self.conn.amplificationBudget(), self.storage.max_datagram);
+    return capFor(self.effectiveAmplificationBudget(), self.storage.max_datagram);
 }
 
 /// Payload cap for congestion-controlled packets: the smaller of the
@@ -1712,7 +1989,7 @@ pub fn capFor(budget: ?u64, datagram: usize) u32 {
 
 fn recoveryAffordable(self: *const Driver, due: RecoveryDriver.Deadline) bool {
     return recoveryFits(
-        self.conn.amplificationBudget(),
+        self.effectiveAmplificationBudget(),
         self.storage.max_datagram,
         @fromBackingInt(@intCast(due.space)),
     );
@@ -2120,11 +2397,18 @@ test "Driver: foreign-source drop, idle timeout, and dropped/reordered/duplicate
     _ = try pair.client_driver.writeStream(h, "world");
     const tx2 = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(2), &pkt2, &sc)).?;
 
-    // Foreign source is dropped silently and does not touch server state.
+    // Unauthenticated foreign datagram is dropped silently without touching server state.
     const foreign: Address = .ip4(.{ 127, 0, 0, 2 }, 55555);
     var copy_foreign = pkt1;
+    copy_foreign[tx1.len - 1] ^= 0xff;
     pair.server_driver.feed(t0 + Recovery.ms(50), foreign, copy_foreign[0..tx1.len], &sc);
     try testing.expectEqual(t0, pair.server_driver.received_at);
+    try testing.expect(pair.server_driver.peer.eql(TestPair.client_addr));
+
+    // Clients always drop foreign-source datagrams silently.
+    var client_foreign = pkt1;
+    pair.client_driver.feed(t0 + Recovery.ms(50), foreign, client_foreign[0..tx1.len], &sc);
+    try testing.expectEqual(t0, pair.client_driver.received_at);
 
     // Reordered delivery (pkt2 before pkt1) + duplicate of pkt2.
     var dup2 = pkt2;
@@ -2739,4 +3023,119 @@ test "Driver: idle connection does not arm spurious pacing deadline" {
     // Only the idle timeout should be armed — NOT a sub-millisecond pacing timer.
     const due = pair.client_driver.nextDeadline() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(pair.client_driver.idleDeadline().?, due);
+}
+
+// RFC 9000 §8.2 & §9.3 — mid-stream NAT source-port rebinding triggers server
+// path validation with PATH_CHALLENGE, client answers padded PATH_RESPONSE,
+// same-IP port rebind retains cwnd, and in-flight stream traffic completes.
+test "Driver: NAT source-port rebinding validates path with PATH_CHALLENGE/PATH_RESPONSE" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 90_000_000_000;
+    try pair.init(60_000, 2, t0);
+    try pair.pump(t0);
+
+    const h = try pair.client_driver.tryOpenStream(.bidi);
+    _ = try pair.client_driver.writeStream(h, "before-rebind ");
+    try pair.pump(t0 + Recovery.ms(1));
+
+    const sh = (try pair.server_driver.acceptStream()) orelse return error.TestUnexpectedResult;
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings(
+        "before-rebind ",
+        buf[0..try pair.server_driver.readStream(sh, &buf)],
+    );
+
+    // Raise cwnd on server to verify same-IP port rebinding retains cwnd (§9.3.3).
+    pair.server_driver.congestion.window = 32_768;
+    const saved_cwnd = pair.server_driver.congestion.window;
+
+    // NAT rebinds client source port 40001 -> 49999 mid-query.
+    const rebound: Address = .ip4(.{ 127, 0, 0, 1 }, 49999);
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+
+    _ = try pair.client_driver.writeStream(h, "after-rebind");
+    const c_tx = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(5), &out, &sc)).?;
+    pair.server_driver.feed(t0 + Recovery.ms(6), rebound, out[0..c_tx.len], &sc);
+
+    // Server migrated to rebound address, retained cwnd, and started path validation.
+    try testing.expect(pair.server_driver.peer.eql(rebound));
+    try testing.expectEqual(saved_cwnd, pair.server_driver.congestion.window);
+    try testing.expect(pair.server_driver.path_validation != null);
+    try testing.expect(pair.server_driver.path_validation.?.challenge_owed);
+
+    // Server emits PATH_CHALLENGE to `rebound`, bounded by 3x anti-amplification.
+    const chal_tx = (try pair.server_driver.pollTransmit(t0 + Recovery.ms(6), &out, &sc)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(chal_tx.dest.eql(rebound));
+    try testing.expect(chal_tx.len <= c_tx.len * 3);
+
+    // Client receives PATH_CHALLENGE and replies with a padded (>= 1200 B) PATH_RESPONSE.
+    pair.client_driver.feed(t0 + Recovery.ms(7), TestPair.server_addr, out[0..chal_tx.len], &sc);
+    try testing.expect(pair.client_driver.pending_path_response != null);
+    const resp_tx = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(7), &out, &sc)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(resp_tx.len >= Conn.min_initial_datagram);
+    try testing.expect(resp_tx.dest.eql(TestPair.server_addr));
+
+    // Server receives PATH_RESPONSE from `rebound` -> path validated, 3x limit lifted.
+    pair.server_driver.feed(t0 + Recovery.ms(8), rebound, out[0..resp_tx.len], &sc);
+    try testing.expect(pair.server_driver.path_validation == null);
+    try testing.expect(pair.server_driver.effectiveAmplificationBudget() == null);
+
+    // Server replies on the same stream and client reads it cleanly.
+    try testing.expectEqualStrings(
+        "after-rebind",
+        buf[0..try pair.server_driver.readStream(sh, &buf)],
+    );
+    _ = try pair.server_driver.writeStream(sh, "migrated-ok");
+    while (try pair.server_driver.pollTransmit(t0 + Recovery.ms(9), &out, &sc)) |stx| {
+        try testing.expect(stx.dest.eql(rebound));
+        pair.client_driver.feed(t0 + Recovery.ms(10), TestPair.server_addr, out[0..stx.len], &sc);
+    }
+    try testing.expectEqualStrings(
+        "migrated-ok",
+        buf[0..try pair.client_driver.readStream(h, &buf)],
+    );
+}
+
+// RFC 9000 §8.2.4 & §9.3 — a reordered packet from the old port does not
+// bounce `peer` back, an IP change resets congestion state, and unanswered
+// path validation reverts `peer` to `previous_peer` after 3 * PTO.
+test "Driver: reordered old-port packet ignored, IP change resets cwnd, timeout reverts peer" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 100_000_000_000;
+    try pair.init(60_000, 2, t0);
+    try pair.pump(t0);
+
+    const h = try pair.client_driver.tryOpenStream(.bidi);
+    var sc = pair.scratch();
+    var old_pkt: [TestPair.max_dg]u8 = undefined;
+    var new_pkt: [TestPair.max_dg]u8 = undefined;
+
+    // Emit two packets in sequence: old_pkt (lower PN) and new_pkt (higher PN).
+    _ = try pair.client_driver.writeStream(h, "old");
+    const old_tx = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(1), &old_pkt, &sc)).?;
+    _ = try pair.client_driver.writeStream(h, "new");
+    const new_tx = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(2), &new_pkt, &sc)).?;
+
+    // Deliver new_pkt from a new IP address first -> migrates and resets cwnd.
+    pair.server_driver.congestion.window = 40_000;
+    const new_ip: Address = .ip4(.{ 127, 0, 0, 2 }, 50001);
+    pair.server_driver.feed(t0 + Recovery.ms(3), new_ip, new_pkt[0..new_tx.len], &sc);
+    try testing.expect(pair.server_driver.peer.eql(new_ip));
+    try testing.expectEqual(@as(u64, 10 * TestPair.max_dg), pair.server_driver.congestion.window);
+    try testing.expect(pair.server_driver.path_validation != null);
+
+    // Late arrival of old_pkt (lower PN) from old client_addr must NOT bounce peer back.
+    pair.server_driver.feed(t0 + Recovery.ms(4), TestPair.client_addr, old_pkt[0..old_tx.len], &sc);
+    try testing.expect(pair.server_driver.peer.eql(new_ip));
+
+    // Advance past abandon_at (3 * PTO) with no PATH_RESPONSE -> reverts to previous peer.
+    const abandon_at = pair.server_driver.path_validation.?.abandon_at;
+    pair.server_driver.advance(abandon_at, &sc);
+    try testing.expect(pair.server_driver.path_validation == null);
+    try testing.expect(pair.server_driver.peer.eql(TestPair.client_addr));
 }

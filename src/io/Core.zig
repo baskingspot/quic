@@ -404,10 +404,21 @@ pub fn onDatagram(self: *Core, data: []u8) void {
 }
 
 pub fn onDatagramDeferred(self: *Core, data: []u8, wakes: ?*PendingWakes) void {
+    self.onDatagramFromDeferred(null, data, wakes);
+}
+
+pub fn onDatagramFromDeferred(
+    self: *Core,
+    from: ?*const Io.net.IpAddress,
+    data: []u8,
+    wakes: ?*PendingWakes,
+) void {
     const now = self.clock();
     self.syncDriverPhase();
     var sc = self.driverScratch();
-    self.driver.feed(now, null, data, &sc);
+    const source: ?Driver.Address = if (from) |addr| addressFromIp(addr.*) else null;
+    self.driver.feed(now, source, data, &sc);
+    self.syncPeerFromDriver();
     self.afterFeed(now, wakes);
 }
 
@@ -448,7 +459,8 @@ pub fn flushDirect(self: *Core) void {
     if (out.len > flush_batch_datagram) {
         while (true) {
             const tx = (self.driver.pollTransmit(now, out, &sc) catch unreachable) orelse break;
-            self.transmit(tx.len) catch {
+            const dest = ipFromAddress(tx.dest);
+            self.transmitSliceTo(&dest, out[0..tx.len]) catch {
                 self.socket.wakeSender();
                 return;
             };
@@ -469,6 +481,23 @@ pub fn flushDirect(self: *Core) void {
                 flat[used..][0..out.len],
                 &sc,
             ) catch unreachable) orelse break;
+            if (!tx.dest.eql(self.driver.peer)) {
+                if (count > 0) {
+                    self.sendBatch(flat[0..used], packets[0..count]) catch {
+                        self.socket.wakeSender();
+                        return;
+                    };
+                }
+                const alt = ipFromAddress(tx.dest);
+                self.transmitSliceTo(&alt, flat[used..][0..tx.len]) catch {
+                    self.socket.wakeSender();
+                    return;
+                };
+                used = 0;
+                count = 0;
+                if (self.driver.phase == .closed) break;
+                continue;
+            }
             packets[count] = .{ .off = used, .len = tx.len };
             used += tx.len;
             count += 1;
@@ -560,6 +589,17 @@ fn flushAt(self: *Core, now: Conn.Duration) Io.Cancelable!void {
                 flat[used..][0..out.len],
                 &sc,
             ) catch unreachable) orelse break;
+            if (!tx.dest.eql(self.driver.peer)) {
+                if (count > 0) {
+                    try self.sendBatch(flat[0..used], packets[0..count]);
+                }
+                const alt = ipFromAddress(tx.dest);
+                try self.transmitSliceTo(&alt, flat[used..][0..tx.len]);
+                used = 0;
+                count = 0;
+                if (self.driver.phase == .closed) break;
+                continue;
+            }
             packets[count] = .{ .off = used, .len = tx.len };
             used += tx.len;
             count += 1;
@@ -688,6 +728,7 @@ fn flushPendingReplay(self: *Core, now: Conn.Duration) void {
 }
 
 fn syncAfterDriver(self: *Core, now: Conn.Duration, wakes: ?*PendingWakes) void {
+    self.syncPeerFromDriver();
     self.drainDriverEvents(wakes);
     if (self.driver.phase == .closing) {
         self.flushPendingClose(now);
@@ -770,10 +811,29 @@ fn end(self: *Core, err: Failure) void {
 }
 
 fn transmit(self: *Core, length: u32) Io.Cancelable!void {
-    const payload = self.socket.storage.datagram_out[0..length];
-    self.socket.socket.send(self.socket.io, &self.peer, payload) catch |err| switch (err) {
+    try self.transmitSliceTo(&self.peer, self.socket.storage.datagram_out[0..length]);
+}
+
+fn transmitSliceTo(self: *Core, dest: *const Io.net.IpAddress, payload: []const u8) Io.Cancelable!void {
+    self.socket.socket.send(self.socket.io, dest, payload) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => {},
+    };
+}
+
+fn syncPeerFromDriver(self: *Core) void {
+    const addr = ipFromAddress(self.driver.peer);
+    if (!self.peer.eql(&addr)) self.peer = addr;
+}
+
+fn ipFromAddress(addr: Driver.Address) Io.net.IpAddress {
+    return switch (addr.family) {
+        .ip4 => .{ .ip4 = .{ .bytes = addr.ip[0..4].*, .port = addr.port } },
+        .ip6 => .{ .ip6 = .{
+            .bytes = addr.ip,
+            .port = addr.port,
+            .interface = .{ .index = addr.scope_id },
+        } },
     };
 }
 
