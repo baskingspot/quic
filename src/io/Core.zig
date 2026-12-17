@@ -100,6 +100,9 @@ failure: Failure,
 /// This connection's destination connection ID as the socket's table keys it,
 /// or null while it is not in the table.
 route_key: ?u64 = null,
+/// Additional local connection IDs issued via `NEW_CONNECTION_ID` registered
+/// in `socket.routes` for each `driver.local_cids` slot.
+alias_keys: [Driver.max_local_cids]?u64,
 /// The destination ID of the first Initial, for duplicate-Initial routing.
 initial_id: []const u8,
 /// Incremented on reuse, so an old public handle names no later connection.
@@ -145,6 +148,7 @@ pub fn init(self: *Core, options: Options) void {
         .phase = .listening,
         .failure = error.ConnectionClosed,
         .route_key = null,
+        .alias_keys = @splat(null),
         .initial_id = &.{},
         .generation = 0,
         .accept_state = .none,
@@ -199,6 +203,7 @@ pub fn reset(self: *Core, loss: Conn.Loss) void {
     self.driver.reset(loss);
     for (self.storage.slots) |*slot| slot.write_waiters = 0;
     self.generation +%= 1;
+    self.alias_keys = @splat(null);
     self.accept_state = .none;
     self.phase = .listening;
     self.initial_id = &.{};
@@ -453,6 +458,7 @@ fn afterFeed(self: *Core, now: Conn.Duration, wakes: ?*PendingWakes) void {
 pub fn flushDirect(self: *Core) void {
     if (self.phase == .listening or self.phase == .closed) return;
     self.syncDriverPhase();
+    self.syncCidRoutes();
     const now = self.clock();
     const out = self.socket.storage.datagram_out;
     var sc = self.driverScratch();
@@ -562,6 +568,7 @@ const FlushPacket = struct {
 };
 
 fn flushAt(self: *Core, now: Conn.Duration) Io.Cancelable!void {
+    self.syncCidRoutes();
     const out = self.socket.storage.datagram_out;
     var sc = self.driverScratch();
     if (out.len > flush_batch_datagram) {
@@ -729,6 +736,7 @@ fn flushPendingReplay(self: *Core, now: Conn.Duration) void {
 
 fn syncAfterDriver(self: *Core, now: Conn.Duration, wakes: ?*PendingWakes) void {
     self.syncPeerFromDriver();
+    self.syncCidRoutes();
     self.drainDriverEvents(wakes);
     if (self.driver.phase == .closing) {
         self.flushPendingClose(now);
@@ -804,10 +812,41 @@ fn end(self: *Core, err: Failure) void {
     if (self.phase == .closed) return;
     self.phase = .closed;
     self.failure = err;
+    for (&self.alias_keys) |*slot| {
+        if (slot.*) |key| {
+            self.socket.unregisterAlias(key);
+            slot.* = null;
+        }
+    }
     self.socket.unregister(self);
     self.socket.closed(self);
     self.socket.changed.broadcast(self.socket.io);
     for (self.storage.slots) |*slot| slot.changed.broadcast(self.socket.io);
+}
+
+fn syncCidRoutes(self: *Core) void {
+    if (self.phase == .closed or self.route_key == null) return;
+    for (self.driver.local_cids, 0..) |cid, i| {
+        if (cid.active and cid.sequence == 0) {
+            if (self.alias_keys[i]) |old_key| {
+                self.socket.unregisterAlias(old_key);
+                self.alias_keys[i] = null;
+            }
+            continue;
+        }
+        if (cid.active and cid.len == self.socket.id_len) {
+            const wanted = Socket.keyOf(cid.slice());
+            if (self.alias_keys[i] == wanted) continue;
+            if (self.alias_keys[i]) |old_key| {
+                self.socket.unregisterAlias(old_key);
+                self.alias_keys[i] = null;
+            }
+            self.alias_keys[i] = self.socket.registerAlias(self, cid.slice());
+        } else if (self.alias_keys[i]) |old_key| {
+            self.socket.unregisterAlias(old_key);
+            self.alias_keys[i] = null;
+        }
+    }
 }
 
 fn transmit(self: *Core, length: u32) Io.Cancelable!void {

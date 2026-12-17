@@ -7,6 +7,18 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- RFC 9000 §5.1.1 & §5.1.2 spare `NEW_CONNECTION_ID` issuance and
+  `RETIRE_CONNECTION_ID` rotation in `Conn`, `quic.Driver`, and `quic-io`:
+  after handshake confirmation, `Driver` issues spare local connection IDs
+  (matching `source_connection_id.len`, with keyed stateless reset tokens) up
+  to `min(peer.active_connection_id_limit, Driver.max_local_cids)` (skipping
+  zero-length CIDs), tracks them for exact loss retransmission (§13.3), and
+  replenishes retired slots upon `RETIRE_CONNECTION_ID` so peers validating
+  migrated or NAT-rebound paths (§9.5) always have an unused destination CID.
+  `Conn.noteIssuedConnectionId` extends `RETIRE_CONNECTION_ID` sequence-number
+  validation (§19.16), and `Socket`/`Core` register and clean up alias CID
+  routes so incoming short-header packets on any active local CID reach the
+  connection.
 - RFC 9000 §8.2 & §9.3 passive NAT rebinding and path validation in
   `quic.Driver` and `quic-io`: both clients and servers answer incoming
   `PATH_CHALLENGE` frames with padded `PATH_RESPONSE` frames on the challenge
