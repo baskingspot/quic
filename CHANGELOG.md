@@ -7,6 +7,13 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- Scale WAN congestion-avoidance pacing micro-bursts with `cwnd / 2` up to 32
+  datagrams: `Pacer.min_burst_packets` rises from 8 to 32, `Pacer.refillTarget`
+  rounds `cwnd / 2` up to whole datagrams (capped by `min_burst_packets * mds`
+  and `cwnd`), and `Pacer.refillWithGain` allows tokens to accumulate up to the
+  WAN burst target while keeping initial, slow-start, LAN (`< 2 ms`), and fast
+  lossless links at the 10-packet initial burst ceiling and single-packet
+  refill.
 - Coalesced lost-packet range history and stacked congestion undo for large or
   back-to-back spurious loss waves:
   - `Recovery` tracks up to 64 coalesced `LostRange` intervals tagged by

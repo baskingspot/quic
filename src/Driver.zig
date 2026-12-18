@@ -4010,10 +4010,10 @@ test "Driver: SWS guard suppresses sub-MSS stream runts while bytes are in fligh
         &sc,
     ));
 
-    // Raising cwnd to fit a second full datagram immediately unlocks sending.
+    // Raising cwnd to fit a second full datagram unlocks sending once the pacer refills.
     pair.client_driver.congestion.window = 2 * TestPair.max_dg;
     try testing.expect(pair.client_driver.streamPayloadCap() > 0);
-    const second = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(41), &out, &sc)).?;
+    const second = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(500), &out, &sc)).?;
     try testing.expect(second.len > 0);
 
     // When nothing is in flight, even a sub-MSS cwnd allows sending so progress
