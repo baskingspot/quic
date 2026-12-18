@@ -56,10 +56,11 @@ All notable changes to quic are recorded here. The format follows
     receiver `recvmmsg` batching under loss-shrunk windows while keeping LAN,
     slow-start, and fast lossless links at single-packet refill.
   - `Driver.effectiveAckThreshold` keeps `ack_eliciting_threshold` (2) during
-    startup and after idle gaps, stepping to 4 (at 32 continuous 1-RTT packets,
-    matching `Pacer.min_burst_packets`) during sustained bulk receives while
-    `max_ack_delay` and isolated forward-gap immediate ACKs still bound loss
-    and tail latency.
+    startup and after idle gaps, steps to 4 at 32 continuous 1-RTT packets, and
+    steps to 8 at 64 continuous 1-RTT packets on WAN paths
+    (`srtt >= 2 * max_ack_delay`) where larger micro-bursts avoid multi-RTT
+    delayed-ACK stalls while `max_ack_delay` and isolated forward-gap immediate
+    ACKs still bound loss and tail latency.
 - Loss-path packet and CPU efficiency: `Driver.streamPayloadCap` requires a
   full datagram of congestion-window headroom for `STREAM` frames while bytes
   are in flight (suppressing sub-MSS runt cascades under congestion avoidance);

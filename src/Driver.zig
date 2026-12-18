@@ -2018,12 +2018,14 @@ pub fn isEstablished(self: *const Driver) bool {
 }
 
 /// Effective 1-RTT ACK packet threshold: keeps `ack_eliciting_threshold` (2)
-/// during startup and short request/response traffic, then steps up to 4
-/// during continuous bulk receives (matching `Pacer.min_burst_packets` so each
-/// 4-packet WAN micro-burst triggers an ACK without waiting for `max_ack_delay`).
+/// during startup and short request/response traffic, steps up to 4 during
+/// continuous bulk receives, and steps up to 8 on WAN paths (`srtt >= 2 * max_ack_delay`)
+/// where sustained large-window bursts fill 8+ packets without risking multi-RTT
+/// `max_ack_delay` stalls on sub-millisecond or 1 ms LAN paths.
 pub fn effectiveAckThreshold(self: *const Driver) u8 {
     const base = self.ack_eliciting_threshold;
     if (base > 2) return base;
+    if (self.app_bulk_rx >= 64 and self.smoothedRtt() >= self.max_ack_delay *| 2) return 8;
     if (self.app_bulk_rx >= 32) return 4;
     return base;
 }
@@ -4099,6 +4101,24 @@ test "Driver: adaptive bulk ACK threshold stays 2 on startup and idle gaps, step
         now += Recovery.ms(1);
     }
     try testing.expectEqual(@as(u8, 4), pair.server_driver.effectiveAckThreshold());
+
+    // Continue past 64 continuous 1-RTT packets: low-RTT LAN paths
+    // (srtt < 2 * max_ack_delay) stay at 4, while WAN paths (srtt >= 2 * max_ack_delay)
+    // step up to 8.
+    pair.server_driver.max_ack_delay = Recovery.ms(5);
+    pair.server_shared.rtt.smoothed = Recovery.ms(1);
+    for (0..32) |_| {
+        const len = try pair.client_driver.conn.writeFrames(.app, &.{0x01}, &pkt, .data(now));
+        pair.server_driver.feed(now, TestPair.client_addr, pkt[0..len], &sc);
+        while (try pair.server_driver.pollTransmit(now, &ack_buf, &sc)) |atx| {
+            pair.client_driver.feed(now, TestPair.server_addr, ack_buf[0..atx.len], &sc);
+        }
+        now += Recovery.ms(1);
+    }
+    try testing.expectEqual(@as(u8, 4), pair.server_driver.effectiveAckThreshold());
+
+    pair.server_shared.rtt.smoothed = Recovery.ms(20);
+    try testing.expectEqual(@as(u8, 8), pair.server_driver.effectiveAckThreshold());
 
     // After an idle gap (> max(2 * max_ack_delay, 10 ms)), threshold resets to 2.
     now += Recovery.ms(100);
