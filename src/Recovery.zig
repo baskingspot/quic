@@ -363,6 +363,10 @@ lost_history_len: u16,
 packet_threshold_disabled: bool,
 /// Adaptive time-threshold numerator in eighths (starts at 9/8, caps at 24/8).
 time_threshold_eighths: u8,
+/// Absolute reordering-delay floor observed from confirmed spurious losses
+/// (bounded by `ptoBase()`), preventing short-RTT reordered spikes from
+/// shrinking `lossDelay` below the normal path delay.
+reordering_delay_floor: Duration,
 /// First packet number eligible to relax `time_threshold_eighths` again, so
 /// one reordered burst relaxes the threshold at most once per flight.
 min_pn_to_relax: ?u64,
@@ -376,6 +380,7 @@ pub fn init() Recovery {
         .lost_history_len = 0,
         .packet_threshold_disabled = false,
         .time_threshold_eighths = @intCast(time_threshold_numerator),
+        .reordering_delay_floor = 0,
         .min_pn_to_relax = null,
     };
 }
@@ -732,19 +737,24 @@ pub const Space = struct {
         }
         self.shared.lost_history_len = @intCast(write);
 
-        if (max_reordering_delay > current_delay and
-            self.shared.time_threshold_eighths < max_time_threshold_eighths)
-        {
-            const base = @max(self.shared.rtt.smoothed, self.shared.rtt.latest);
-            const needed: u8 = if (base > 0) blk: {
-                const raw = (max_reordering_delay *| time_threshold_denominator +| base - 1) / base;
-                break :blk @intCast(@min(raw +| 1, max_time_threshold_eighths));
-            } else max_time_threshold_eighths;
-            self.shared.time_threshold_eighths = @max(
-                self.shared.time_threshold_eighths + 1,
-                needed,
-            );
-            self.shared.min_pn_to_relax = null;
+        if (max_reordering_delay > current_delay) {
+            const cap = self.shared.rtt.ptoBase();
+            const floored = @min(max_reordering_delay +| granularity, cap);
+            if (floored > self.shared.reordering_delay_floor) {
+                self.shared.reordering_delay_floor = floored;
+            }
+            if (self.shared.time_threshold_eighths < max_time_threshold_eighths) {
+                const base = @max(self.shared.rtt.smoothed, self.shared.rtt.latest);
+                const needed: u8 = if (base > 0) blk: {
+                    const raw = (max_reordering_delay *| time_threshold_denominator +| base - 1) / base;
+                    break :blk @intCast(@min(raw +| 1, max_time_threshold_eighths));
+                } else max_time_threshold_eighths;
+                self.shared.time_threshold_eighths = @max(
+                    self.shared.time_threshold_eighths + 1,
+                    needed,
+                );
+                self.shared.min_pn_to_relax = null;
+            }
         }
     }
 
@@ -755,7 +765,10 @@ pub const Space = struct {
         const largest = self.largest_acked orelse return;
 
         const delay = if (self.adapt_reordering and self.space_tag == 2)
-            self.shared.rtt.lossDelayWith(self.shared.time_threshold_eighths)
+            @max(
+                self.shared.rtt.lossDelayWith(self.shared.time_threshold_eighths),
+                self.shared.reordering_delay_floor,
+            )
         else
             self.shared.rtt.lossDelay();
         // A.10: "Packets sent before this time are deemed lost."
@@ -1763,6 +1776,22 @@ test "RFC 9002 §6.1.1, spurious loss disables packet threshold and relaxes time
     try sp.onAckReceived(&ack_9, ms(55), .{}, &events);
     try testing.expectEqual(@as(usize, 0), events.lostPackets().len);
     try testing.expect(sp.loss_time > ms(55));
+
+    // Observed reordering delay floor keeps lossDelay above the normal path
+    // delay even if a short-RTT reordered sample dips `smoothed`/`latest`.
+    try testing.expect(h.conn.reordering_delay_floor >= ms(26));
+    h.conn.rtt.smoothed = ms(5);
+    h.conn.rtt.latest = ms(1);
+    const ack_9_dup: frame.Ack = .{
+        .largest = 9,
+        .delay = 0,
+        .first_range = 1, // acks 8..9, leaving 5..7 unacked at age 20 ms (< 26 ms floor)
+        .range_count = 0,
+        .bytes = &.{},
+        .ecn = null,
+    };
+    try sp.onAckReceived(&ack_9_dup, ms(60), .{}, &events);
+    try testing.expectEqual(@as(usize, 0), events.lostPackets().len);
 }
 
 test "Recovery: multi-range ACK decodes once and matches all ranges in O(log R)" {

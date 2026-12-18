@@ -7,6 +7,13 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- Raise WAN micro-burst pacing floor to 8 datagrams and retain an absolute
+  reordering-delay floor on confirmed spurious losses: `Pacer.min_burst_packets`
+  increases from 4 to 8 (still capped by `cwnd / 4` and `burstCap`, gated to
+  WAN congestion avoidance with `srtt >= 2 ms` and `>= 100 us/pkt`), and
+  `Recovery` records `reordering_delay_floor` (bounded by `ptoBase()`) when
+  confirmed spurious losses exceed the current time threshold so short-RTT
+  reordered spikes cannot shrink `lossDelay` below observed reordering delay.
 - RFC 9000 §13.2.4 ACK range pruning and receive-path cleanup: `Conn` records
   recently sent 1-RTT packets carrying ACK frames and prunes acknowledged
   `Space.ranges` entries once the peer confirms receipt, preventing stale gap

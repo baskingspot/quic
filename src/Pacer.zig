@@ -41,7 +41,7 @@ pub const min_rtt: Duration = 10 * std.time.ns_per_us;
 /// Minimum packets accumulated before waking from an empty pacer on WAN paths
 /// (`srtt >= min_burst_rtt`), preserving GSO and receiver `recvmmsg` batching
 /// when congestion windows shrink under loss.
-pub const min_burst_packets: u64 = 4;
+pub const min_burst_packets: u64 = 8;
 
 /// Minimum per-packet pacing interval before micro-burst accumulation engages:
 /// fast lossless links (`< 100 us/pkt`) already drain back-to-back in full
@@ -369,13 +369,13 @@ test "RFC 9002 §7.7, overspend carries debt into next send interval" {
     try testing.expectEqual(@as(u64, 780), pacer.debt);
 
     // At 64 KB cwnd and 10 ms RTT (160 us/pkt >= 100 us), micro-burst refill
-    // accumulates 4 datagrams plus the carried 780-byte debt.
+    // accumulates min(8 * mds, cwnd / 4) = 8 datagrams plus the 780-byte debt.
     const due = pacer.nextSendAt(t0, cwnd, srtt).?;
-    try testing.expectEqual(t0 + packetInterval(4 * 1280 + 780, cwnd, srtt), due);
+    try testing.expectEqual(t0 + packetInterval(8 * 1280 + 780, cwnd, srtt), due);
     try testing.expectEqual(@as(?Duration, null), pacer.nextSendAt(due, cwnd, srtt));
 }
 
-test "RFC 9002 §7.7, WAN micro-burst refill drains 4 packets and skips LAN/fast/slow-start paths" {
+test "RFC 9002 §7.7, WAN micro-burst refill drains 8 packets and skips LAN/fast/slow-start paths" {
     var pacer: Pacer = .init(1280);
     const cwnd: u64 = 64_000;
     const wan_rtt = Recovery.ms(20);
@@ -391,16 +391,17 @@ test "RFC 9002 §7.7, WAN micro-burst refill drains 4 packets and skips LAN/fast
     const lan_due = pacer.nextSendAt(t0, cwnd, Recovery.ms(1)).?;
     try testing.expectEqual(t0 + packetInterval(1280, cwnd, Recovery.ms(1)), lan_due);
 
-    // In WAN congestion avoidance (320 us/pkt >= 100 us), refills 4 datagrams.
+    // In WAN congestion avoidance (320 us/pkt >= 100 us), refills 8 datagrams
+    // (capped by cwnd / 4 = 16,000 B >= 10,240 B).
     const due = pacer.nextSendAt(t0, cwnd, wan_rtt).?;
-    try testing.expectEqual(t0 + packetInterval(4 * 1280, cwnd, wan_rtt), due);
+    try testing.expectEqual(t0 + packetInterval(8 * 1280, cwnd, wan_rtt), due);
     try testing.expect(pacer.nextSendAt(due - 1, cwnd, wan_rtt) != null);
     try testing.expectEqual(@as(?Duration, null), pacer.nextSendAt(due, cwnd, wan_rtt));
 
-    // All 4 packets drain back-to-back at `due`, then the 5th waits for the next 4-pkt burst.
+    // All 8 packets drain back-to-back at `due`, then the 9th waits for the next burst.
     pacer.refill(due, cwnd, wan_rtt);
     try testing.expect(!pacer.refilling);
-    for (0..4) |_| {
+    for (0..8) |_| {
         try testing.expectEqual(@as(?Duration, null), pacer.nextSendAt(due, cwnd, wan_rtt));
         pacer.onPacketSent(due, 1280, cwnd, wan_rtt);
     }
