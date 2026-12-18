@@ -41,12 +41,14 @@ All notable changes to quic are recorded here. The format follows
   reordered spikes cannot shrink `lossDelay` below observed reordering delay.
 - RFC 9000 §13.2.4 ACK range pruning and receive-path cleanup: `Conn` records
   recently sent 1-RTT packets carrying ACK frames and prunes acknowledged
-  `Space.ranges` entries once the peer confirms receipt, preventing stale gap
-  accumulation from bloating ACK frames and keeping `range_count` small across
-  long-lived lossy connections; `Core.syncCidRoutes` gates alias-route syncing
-  on `Driver.local_cids_gen` instead of re-hashing on every packet; and
-  `Driver.pollOnePacket` evaluates `Pacer.nextSendAtWithGain` only when
-  congestion-controlled work is pending.
+  `Space.ranges` entries once the peer confirms receipt (deferring pruning
+  across `last_gap_fill_tx_pn` and still recording late reordered arrivals so
+  previously missing packets are always acknowledged for spurious-loss
+  detection), preventing stale gap accumulation from bloating ACK frames and
+  keeping `range_count` small across long-lived lossy connections;
+  `Core.syncCidRoutes` gates alias-route syncing on `Driver.local_cids_gen`
+  instead of re-hashing on every packet; and `Driver.pollOnePacket` evaluates
+  `Pacer.nextSendAtWithGain` only when congestion-controlled work is pending.
 - WAN micro-burst send pacing and adaptive bulk ACK thresholds:
   - `Pacer` accumulates 4-datagram micro-bursts (`min_burst_packets = 4`,
     capped at `cwnd / 4`) once a burst drains on WAN congestion-avoidance paths
