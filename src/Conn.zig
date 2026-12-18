@@ -936,6 +936,15 @@ pub const StreamEvent = struct {
     };
 };
 
+/// One sent 1-RTT packet carrying an ACK frame, tracked so its acknowledged
+/// `largest_received` can prune older received ACK ranges (RFC 9000 §13.2.4).
+const SentAck = struct {
+    packet_number: u64,
+    acked_largest: u64,
+};
+
+const sent_ack_capacity = 16;
+
 /// One packet number space: its keys, its counters, and the ranges it has
 /// received. The connection IDs a packet names belong to the connection, not to
 /// a space, because a space can be discarded and the connection keeps going.
@@ -960,6 +969,9 @@ pub const Space = struct {
     /// Received packet numbers, descending and merged, for the ACK frame.
     ranges: [range_capacity]Range,
     range_count: u16,
+    /// Packet numbers strictly below this floor were already acknowledged in a
+    /// peer-confirmed ACK frame and pruned per RFC 9000 §13.2.4.
+    min_ack_pn: u64,
 
     pub fn ackOwed(self: *const Space) bool {
         return self.range_count != 0 and self.acked_through != self.largest_received;
@@ -980,12 +992,36 @@ pub const Space = struct {
         self.largest_received = null;
         self.acked_through = null;
         self.range_count = 0;
+        self.min_ack_pn = 0;
+    }
+
+    /// RFC 9000 §13.2.4: stop acknowledging packet numbers `<= threshold` once
+    /// a sent packet carrying an ACK with Largest Acknowledged `>= threshold`
+    /// has itself been acknowledged. Always retains `ranges[0]` so the newest
+    /// range remains available for subsequent ACKs.
+    fn pruneThrough(self: *Space, threshold: u64) void {
+        const floor = threshold +| 1;
+        if (floor > self.min_ack_pn) self.min_ack_pn = floor;
+        if (self.range_count <= 1) return;
+        var index: usize = 1;
+        while (index < self.range_count) : (index += 1) {
+            if (self.ranges[index].largest <= threshold) {
+                self.range_count = @intCast(index);
+                return;
+            }
+            if (self.ranges[index].smallest <= threshold) {
+                self.ranges[index].smallest = threshold + 1;
+                self.range_count = @intCast(index + 1);
+                return;
+            }
+        }
     }
 
     /// Note a packet number that arrived, merging it into the ranges an ACK
     /// frame is built from (§19.3.1).
     fn record(self: *Space, pn: u64) void {
         assert(self.range_count <= range_capacity);
+        if (self.range_count > 0 and pn < self.min_ack_pn) return;
         if (self.range_count == 0) {
             self.ranges[0] = .{ .smallest = pn, .largest = pn };
             self.range_count = 1;
@@ -1108,6 +1144,9 @@ inflight_max_stream_data: u16,
 /// were placed outside their preferred `number % len` slot due to collision.
 sent_stream_count: u16,
 sent_stream_overflow: u16,
+/// Recent 1-RTT packets that carried an ACK frame, for RFC 9000 §13.2.4 range pruning.
+sent_acks: [sent_ack_capacity]SentAck,
+sent_ack_len: u8,
 /// §6.2 and §17.2.5.2: the client's memory of what the server has said, which
 /// is what decides whether a Version Negotiation or a Retry still counts. Absent
 /// on a server, which never has to remember either.
@@ -1292,6 +1331,8 @@ pub fn init(config: Config) Conn {
         .inflight_max_stream_data = 0,
         .sent_stream_count = 0,
         .sent_stream_overflow = 0,
+        .sent_acks = undefined,
+        .sent_ack_len = 0,
         .peer_address_validated = config.peer_address_validated,
         .peer_completed_address_validation = config.role == .server,
         .retry_source_connection_id = "",
@@ -1350,6 +1391,7 @@ pub fn init(config: Config) Conn {
             .acked_through = null,
             .ranges = undefined,
             .range_count = 0,
+            .min_ack_pn = 0,
         },
     };
     if (config.peer) |peer| conn.adopt(peer);
@@ -1431,6 +1473,7 @@ fn forgetSent(self: *Conn) void {
     for (self.loss.sent_streams) |*record| record.len = 0;
     self.sent_stream_count = 0;
     self.sent_stream_overflow = 0;
+    self.sent_ack_len = 0;
     self.confirmation = .idle;
     self.max_data_latest = .idle;
     self.max_streams_latest = .{ .bidi = .idle, .uni = .idle };
@@ -1966,8 +2009,66 @@ fn onAck(
     // lost ones carried is owed again. Only 1-RTT packets have sent records;
     // a handshake space's CRYPTO bytes are `replayCrypto`'s.
     if (id != .app) return;
+    if (self.sent_ack_len > 0) self.pruneAckedAppRanges(space, &ack);
     for (events.ackedPackets()) |sent| try self.onPacketAcked(sent.packet_number);
     self.onPacketsLost(.app, events.lostPackets());
+}
+
+fn recordSentAck(self: *Conn, number: u64, acked_largest: u64) void {
+    if (self.sent_ack_len == sent_ack_capacity) {
+        @memmove(self.sent_acks[0 .. sent_ack_capacity - 1], self.sent_acks[1..sent_ack_capacity]);
+        self.sent_ack_len = sent_ack_capacity - 1;
+    }
+    self.sent_acks[self.sent_ack_len] = .{
+        .packet_number = number,
+        .acked_largest = acked_largest,
+    };
+    self.sent_ack_len += 1;
+}
+
+fn ackFrameContains(ack: *const frame.Ack, pn: u64) bool {
+    if (pn > ack.largest) return false;
+    const first_smallest = ack.largest - ack.first_range;
+    if (pn >= first_smallest) return true;
+    if (ack.range_count == 0) return false;
+
+    var smallest = first_smallest;
+    var iter = ack.ranges();
+    while (iter.next() catch null) |range| {
+        if (smallest < range.gap + 2) return false;
+        const range_largest = smallest - range.gap - 2;
+        const range_smallest = range_largest - range.length;
+        if (pn >= range_smallest and pn <= range_largest) return true;
+        smallest = range_smallest;
+    }
+    return false;
+}
+
+fn pruneAckedAppRanges(self: *Conn, space: *Space, ack: *const frame.Ack) void {
+    var highest_acked_pn: ?u64 = null;
+    var max_acked_largest: ?u64 = null;
+    for (self.sent_acks[0..self.sent_ack_len]) |entry| {
+        if (ackFrameContains(ack, entry.packet_number)) {
+            highest_acked_pn = if (highest_acked_pn) |prev|
+                @max(prev, entry.packet_number)
+            else
+                entry.packet_number;
+            max_acked_largest = if (max_acked_largest) |prev|
+                @max(prev, entry.acked_largest)
+            else
+                entry.acked_largest;
+        }
+    }
+    const cutoff = highest_acked_pn orelse return;
+    space.pruneThrough(max_acked_largest.?);
+
+    var write: usize = 0;
+    for (self.sent_acks[0..self.sent_ack_len]) |entry| {
+        if (entry.packet_number <= cutoff) continue;
+        self.sent_acks[write] = entry;
+        write += 1;
+    }
+    self.sent_ack_len = @intCast(write);
 }
 
 /// §13.3: a 1-RTT packet was acknowledged, so its STREAM ranges are delivered
@@ -2764,6 +2865,7 @@ fn installSpace(
         .acked_through = null,
         .ranges = undefined,
         .range_count = 0,
+        .min_ack_pn = 0,
     };
     switch (id) {
         // Initial keys are derived from the connection ID in `init`, and a
@@ -3645,7 +3747,10 @@ pub fn writeStreams(self: *Conn, packing: Packing) Error!?Packet {
     const piggybacked_ack = self.appendAppAck(space, &packer.writer, room, packing.now);
 
     const length = try self.writeFrames(.app, packer.writer.written(), packing.out, .data(packing.now));
-    if (piggybacked_ack) space.acked_through = space.largest_received;
+    if (piggybacked_ack) {
+        space.acked_through = space.largest_received;
+        self.recordSentAck(number, space.ranges[0].largest);
+    }
     const frames = packing.written[0..packer.count];
     self.claimSentRecord(record, number, frames);
     return .{
@@ -3952,7 +4057,10 @@ pub fn writeFlowControl(
     const piggybacked_ack = self.appendAppAck(space, &writer, room, now);
     const number = space.next_packet_number;
     const length = try self.writeFrames(.app, writer.written(), out, .data(now));
-    if (piggybacked_ack) space.acked_through = space.largest_received;
+    if (piggybacked_ack) {
+        space.acked_through = space.largest_received;
+        self.recordSentAck(number, space.ranges[0].largest);
+    }
     self.onFlowControlSent(number, owed, now);
     return length;
 }
@@ -4140,6 +4248,7 @@ fn rekeyInitial(self: *Conn, destination_connection_id: []const u8) void {
         .acked_through = null,
         .ranges = undefined,
         .range_count = 0,
+        .min_ack_pn = 0,
     };
 }
 
@@ -4405,8 +4514,10 @@ pub fn writeAck(self: *Conn, id: SpaceId, out: []u8, max_payload: u32, now: Dura
 
     // §13.2.1 and §7.1 of RFC 9002: an acknowledgment on its own is neither
     // ack-eliciting nor in flight, so nothing will ever report it lost.
+    const number = space.next_packet_number;
     const total = try self.writeFrames(id, bytes, out, .{ .now = now, .ack_eliciting = false, .in_flight = false });
     space.acked_through = space.largest_received;
+    if (id == .app) self.recordSentAck(number, space.ranges[0].largest);
     return total;
 }
 
@@ -11480,6 +11591,7 @@ fn plantSpace(conn: *Conn, id: SpaceId, send: protection.Keys, receive: protecti
         .acked_through = null,
         .ranges = undefined,
         .range_count = 0,
+        .min_ack_pn = 0,
     };
     switch (id) {
         .initial => unreachable,
@@ -12747,4 +12859,43 @@ test "Conn tracks inflight_max_stream_data and sent_stream_overflow across ack, 
     f.client.onPacketLost(first_pkt.number);
     try testing.expectEqual(@as(u16, 0), f.client.sent_stream_count);
     try testing.expectEqual(@as(u16, 0), f.client.sent_stream_overflow);
+}
+
+test "RFC 9000 §13.2.4, acknowledged ACK prunes stale received ACK ranges" {
+    var f: ResendFixture = .{};
+    f.init(16);
+    var plaintext: [256]u8 = undefined;
+    var parsed: [8]frame.Frame = undefined;
+    var stream_events: [4]StreamEvent = undefined;
+
+    // Server sends packets 0, 1, 2, 3, 4; packets 1 and 3 are lost on the wire.
+    var pkts: [5][128]u8 = undefined;
+    var lens: [5]u32 = undefined;
+    for (0..5) |i| {
+        lens[i] = try f.server.writeFrames(.app, &pings(1), &pkts[i], .data(@intCast(i)));
+    }
+    _ = try f.client.feed(pkts[0][0..lens[0]], &plaintext, &parsed, &stream_events, &f.report, 0);
+    _ = try f.client.feed(pkts[2][0..lens[2]], &plaintext, &parsed, &stream_events, &f.report, 2);
+    _ = try f.client.feed(pkts[4][0..lens[4]], &plaintext, &parsed, &stream_events, &f.report, 4);
+    try testing.expectEqual(@as(u16, 3), f.client.app.?.range_count);
+
+    // Client sends standalone ACK covering [4], [2], [0] (largest=4).
+    const c_ack_len = (try f.client.writeAck(.app, &f.datagram, @intCast(f.datagram.len), 5)).?;
+    try testing.expectEqual(@as(u8, 1), f.client.sent_ack_len);
+    _ = try f.server.feed(f.datagram[0..c_ack_len], &plaintext, &parsed, &stream_events, &f.report, 6);
+
+    // Server sends a packet whose ACK acknowledges the client's ACK packet.
+    const s_ack_len = (try f.server.writeAck(.app, &f.datagram, @intCast(f.datagram.len), 7)).?;
+    _ = try f.client.feed(f.datagram[0..s_ack_len], &plaintext, &parsed, &stream_events, &f.report, 8);
+
+    // Stale ranges [2] and [0] are pruned, leaving only the newest range [4..5] (range_count == 1).
+    try testing.expectEqual(@as(u16, 1), f.client.app.?.range_count);
+    try testing.expectEqual(@as(u64, 4), f.client.app.?.ranges[0].smallest);
+    try testing.expectEqual(@as(u64, 5), f.client.app.?.ranges[0].largest);
+    try testing.expectEqual(@as(u64, 5), f.client.app.?.min_ack_pn);
+    try testing.expectEqual(@as(u8, 0), f.client.sent_ack_len);
+
+    // A late arrival of already-pruned packet 1 does not re-create a stale range.
+    _ = try f.client.feed(pkts[1][0..lens[1]], &plaintext, &parsed, &stream_events, &f.report, 9);
+    try testing.expectEqual(@as(u16, 1), f.client.app.?.range_count);
 }

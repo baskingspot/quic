@@ -103,6 +103,8 @@ route_key: ?u64 = null,
 /// Additional local connection IDs issued via `NEW_CONNECTION_ID` registered
 /// in `socket.routes` for each `driver.local_cids` slot.
 alias_keys: [Driver.max_local_cids]?u64,
+/// Last `driver.local_cids_gen` synchronized into `socket.routes`.
+synced_cid_gen: u32,
 /// The destination ID of the first Initial, for duplicate-Initial routing.
 initial_id: []const u8,
 /// Incremented on reuse, so an old public handle names no later connection.
@@ -150,6 +152,7 @@ pub fn init(self: *Core, options: Options) void {
         .failure = error.ConnectionClosed,
         .route_key = null,
         .alias_keys = @splat(null),
+        .synced_cid_gen = 0,
         .initial_id = &.{},
         .generation = 0,
         .accept_state = .none,
@@ -206,6 +209,7 @@ pub fn reset(self: *Core, loss: Conn.Loss) void {
     for (self.storage.slots) |*slot| slot.write_waiters = 0;
     self.generation +%= 1;
     self.alias_keys = @splat(null);
+    self.synced_cid_gen = 0;
     self.accept_state = .none;
     self.phase = .listening;
     self.initial_id = &.{};
@@ -828,6 +832,8 @@ fn end(self: *Core, err: Failure) void {
 
 fn syncCidRoutes(self: *Core) void {
     if (self.phase == .closed or self.route_key == null) return;
+    if (self.synced_cid_gen == self.driver.local_cids_gen) return;
+    self.synced_cid_gen = self.driver.local_cids_gen;
     for (self.driver.local_cids, 0..) |cid, i| {
         if (cid.active and cid.sequence == 0) {
             if (self.alias_keys[i]) |old_key| {

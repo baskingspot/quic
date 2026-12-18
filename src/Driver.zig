@@ -445,6 +445,7 @@ local_cids: [max_local_cids]LocalCid,
 next_local_cid_seq: u64,
 active_local_cids: u8,
 owe_local_cids: u8,
+local_cids_gen: u32,
 early_hs_buf: [max_early_hs_packets][max_early_hs_bytes]u8,
 early_hs_lens: [max_early_hs_packets]u16,
 early_hs_count: u8,
@@ -499,6 +500,7 @@ pub fn init(self: *Driver, options: Options) void {
         .next_local_cid_seq = 0,
         .active_local_cids = 0,
         .owe_local_cids = 0,
+        .local_cids_gen = 0,
         .early_hs_buf = undefined,
         .early_hs_lens = @splat(0),
         .early_hs_count = 0,
@@ -561,6 +563,7 @@ pub fn reset(self: *Driver, loss: Conn.Loss) void {
     self.next_local_cid_seq = 0;
     self.active_local_cids = 0;
     self.owe_local_cids = 0;
+    self.local_cids_gen +%= 1;
     self.early_hs_count = 0;
     self.events.clear();
     self.recovery_spaces = .{ &loss.spaces[0], &loss.spaces[1], &loss.spaces[2] };
@@ -599,6 +602,7 @@ pub fn begin(
         self.active_local_cids = 0;
         self.next_local_cid_seq = 0;
     }
+    self.local_cids_gen +%= 1;
     if (first) |data| self.feed(now, null, data, scratch);
 }
 
@@ -1211,19 +1215,15 @@ fn emitPendingClose(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) 
     return null;
 }
 
+const PacerGate = enum { unchecked, ready, blocked };
+
 fn pollOnePacket(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) Failure!?u32 {
     const cc_cap = self.congestionPayloadCap();
-    const pacer_ready = cc_cap > 0 and
-        self.pacer.nextSendAtWithGain(
-            now,
-            self.congestion.window,
-            self.smoothedRtt(),
-            self.congestion.inSlowStart(),
-        ) == null;
+    var pacer_state: PacerGate = if (cc_cap > 0) .unchecked else .blocked;
 
     // 1. Queued crypto replay (Retry, loss, or PTO in Initial/Handshake space).
     if (self.pending_replay) |*replay| {
-        if (replay.bypass_congestion or pacer_ready) {
+        if (replay.bypass_congestion or self.checkPacerReady(&pacer_state, now)) {
             if (try self.pollReplayChunk(replay, now, out, scratch)) |len| return len;
         }
     }
@@ -1234,7 +1234,9 @@ fn pollOnePacket(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) Fai
     }
 
     // 3. Handshake CRYPTO bytes (congestion-controlled and paced).
-    if (pacer_ready and (!self.conn.handshake_done or self.conn.initial != null or self.conn.handshake != null)) {
+    if ((!self.conn.handshake_done or self.conn.initial != null or self.conn.handshake != null) and
+        self.checkPacerReady(&pacer_state, now))
+    {
         const prev_init = self.spaceInFlightBytes(.initial);
         const prev_hs = self.spaceInFlightBytes(.handshake);
         const sent = try self.conn.writeHandshake(scratch.scratch, out, cc_cap, now);
@@ -1254,8 +1256,9 @@ fn pollOnePacket(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) Fai
     self.noteEstablished();
 
     // 4. Server HANDSHAKE_DONE confirmation (congestion-controlled and paced).
-    if (pacer_ready and self.conn.role == .server and
-        (!self.conn.confirmation_sent or self.conn.confirmation == .lost))
+    if (self.conn.role == .server and
+        (!self.conn.confirmation_sent or self.conn.confirmation == .lost) and
+        self.checkPacerReady(&pacer_state, now))
     {
         if (self.sentHasRoom(.app)) {
             if (try self.conn.writeConfirmation(out, cc_cap, now)) |len| {
@@ -1266,13 +1269,19 @@ fn pollOnePacket(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) Fai
     }
 
     // 5. 1-RTT control, flow control, stream data, and keepalive PING (congestion-controlled and paced).
-    if (pacer_ready and self.conn.app != null) {
-        if (try self.pollControl(now, out, cc_cap, scratch)) |len| {
-            self.keepalive_owed = false;
-            self.keepalive_sent_at = now;
-            return len;
+    if (cc_cap > 0 and self.conn.app != null and pacer_state != .blocked) {
+        if ((self.owe_local_cids > 0 or self.owe_control > 0) and
+            self.checkPacerReady(&pacer_state, now))
+        {
+            if (try self.pollControl(now, out, cc_cap, scratch)) |len| {
+                self.keepalive_owed = false;
+                self.keepalive_sent_at = now;
+                return len;
+            }
         }
-        if (self.sentHasRoom(.app)) {
+        if (self.sentHasRoom(.app) and self.conn.flowControlOwed(scratch.control, now).len > 0 and
+            self.checkPacerReady(&pacer_state, now))
+        {
             if (try self.conn.writeFlowControl(
                 scratch.control,
                 scratch.scratch,
@@ -1287,14 +1296,18 @@ fn pollOnePacket(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) Fai
             }
         }
         const stream_cap = self.streamPayloadCap();
-        if (stream_cap > 0) {
+        if (stream_cap > 0 and self.hasStreamOffer(out.len) and
+            self.checkPacerReady(&pacer_state, now))
+        {
             if (try self.pollStreamPacket(now, out, stream_cap, scratch)) |len| {
                 self.keepalive_owed = false;
                 self.keepalive_sent_at = now;
                 return len;
             }
         }
-        if (self.keepalive_owed and self.sentHasRoom(.app) and cc_cap >= 1) {
+        if (self.keepalive_owed and self.sentHasRoom(.app) and cc_cap >= 1 and
+            self.checkPacerReady(&pacer_state, now))
+        {
             const len = try self.conn.writeFrames(.app, &.{0x01}, out, .data(now));
             self.notePacedSend(now, len);
             self.keepalive_owed = false;
@@ -1310,6 +1323,36 @@ fn pollOnePacket(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) Fai
         if (try self.conn.writeAck(id, out, self.payloadCap(), now)) |len| return len;
     }
     return null;
+}
+
+fn checkPacerReady(
+    self: *const Driver,
+    state: *PacerGate,
+    now: Duration,
+) bool {
+    switch (state.*) {
+        .ready => return true,
+        .blocked => return false,
+        .unchecked => {
+            const ok = self.pacer.nextSendAtWithGain(
+                now,
+                self.congestion.window,
+                self.smoothedRtt(),
+                self.congestion.inSlowStart(),
+            ) == null;
+            state.* = if (ok) .ready else .blocked;
+            return ok;
+        },
+    }
+}
+
+fn hasStreamOffer(self: *const Driver, out_len: usize) bool {
+    if (!self.sentHasRoom(.app)) return false;
+    for (self.conn.stream_table.iterator()) |slot| {
+        const send = slot.send orelse continue;
+        if (send.peekSegment(@intCast(out_len)) != null) return true;
+    }
+    return false;
 }
 
 fn notePacedSend(self: *Driver, now: Duration, length: u32) void {
@@ -1905,6 +1948,7 @@ fn onLocalCidRetired(self: *Driver, sequence: u64) void {
     }
     cid.* = LocalCid.empty;
     self.active_local_cids -= 1;
+    self.local_cids_gen +%= 1;
     self.replenishLocalCids();
 }
 
@@ -1931,6 +1975,7 @@ fn replenishLocalCids(self: *Driver) void {
         self.next_local_cid_seq += 1;
         self.active_local_cids += 1;
         self.owe_local_cids += 1;
+        self.local_cids_gen +%= 1;
     }
 }
 
@@ -4056,4 +4101,42 @@ test "Driver: adaptive bulk ACK threshold stays 2 on startup and idle gaps, step
     const len = try pair.client_driver.conn.writeFrames(.app, &.{0x01}, &pkt, .data(now));
     pair.server_driver.feed(now, TestPair.client_addr, pkt[0..len], &sc);
     try testing.expectEqual(@as(u8, 2), pair.server_driver.effectiveAckThreshold());
+}
+
+// Verify `local_cids_gen` advances only on begin/replenish/retire/reset, and
+// standalone ACKs still transmit when no congestion-controlled work exists even
+// if pacer tokens are empty.
+test "Driver: local_cids_gen tracks CID changes and ACK-only send skips pacer check" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 170_000_000_000;
+    try pair.init(60_000, 2, t0);
+    const gen_after_begin = pair.client_driver.local_cids_gen;
+    try testing.expect(gen_after_begin > 0);
+
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+    const gen_after_est = pair.client_driver.local_cids_gen;
+    try testing.expect(gen_after_est > gen_after_begin);
+
+    // Exhaust client pacer tokens with zero congestion-controlled work owed;
+    // receiving 2 server packets still emits a standalone ACK immediately.
+    pair.client_driver.pacer.started = true;
+    pair.client_driver.pacer.tokens = 0;
+    pair.client_driver.pacer.last_send = t0 + Recovery.ms(40);
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    for (0..2) |i| {
+        const len = try pair.server_driver.conn.writeFrames(
+            .app,
+            &.{0x01},
+            &out,
+            .data(t0 + Recovery.ms(40 + i)),
+        );
+        pair.client_driver.feed(t0 + Recovery.ms(40 + i), TestPair.server_addr, out[0..len], &sc);
+    }
+    const ack_tx = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(41), &out, &sc)).?;
+    try testing.expect(ack_tx.len > 0);
+    // Steady-state ACK traffic never bumps `local_cids_gen`.
+    try testing.expectEqual(gen_after_est, pair.client_driver.local_cids_gen);
 }
