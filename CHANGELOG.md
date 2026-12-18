@@ -7,6 +7,17 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- Heavy-jitter ACK range tracking and O(log R) ACK matching:
+  - Raised `Conn.range_capacity` from 32 to 256 with in-place binary-search
+    `Space.record` and budget-bounded `ACK` encoding (dropping oldest ranges
+    only when `max_payload` is exceeded, RFC 9000 §13.2.4) so large reordered
+    bursts no longer evict received packet numbers from ACK frames and trigger
+    spurious time-threshold retransmissions.
+  - Decoded multi-range ACK frames once per `Recovery.Space.onAckReceived` into
+    an `AckRanges` table with binary search instead of re-parsing varints per
+    in-flight packet.
+  - Honored `Driver.ack_eliciting_threshold` on out-of-order 1-RTT arrivals
+    instead of forcing a standalone ACK on every single reordered packet.
 - Shared per-connection `RangePool` for out-of-order stream byte ranges:
   `ReceiveStream` and `SendStream` drop inline `pending_capacity` from 256 down
   to 8 (128 B per stream) and spill into a single shared 256-node `RangePool`

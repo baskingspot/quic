@@ -568,6 +568,8 @@ pub const Space = struct {
         const end = self.sent_head + self.sent_len;
         const single_range = ack.range_count == 0;
         const first_smallest = ack.largest - ack.first_range;
+        var parsed_ranges: AckRanges = undefined;
+        if (!single_range) parsed_ranges = AckRanges.decode(ack);
 
         var index = self.sent_head;
         var acked_largest_eliciting = false;
@@ -584,7 +586,7 @@ pub const Space = struct {
             const is_acked = if (single_range)
                 packet.packet_number >= first_smallest
             else
-                ackedBy(ack, packet.packet_number);
+                parsed_ranges.contains(ack, packet.packet_number);
             if (!is_acked) break;
             index += 1;
             if (packet.ack_eliciting) {
@@ -625,7 +627,7 @@ pub const Space = struct {
                 const is_acked = if (single_range)
                     packet.packet_number >= first_smallest
                 else
-                    ackedBy(ack, packet.packet_number);
+                    parsed_ranges.contains(ack, packet.packet_number);
                 if (!is_acked) {
                     if (write != index - 1) self.sent[write] = packet;
                     write += 1;
@@ -655,7 +657,12 @@ pub const Space = struct {
         // acknowledged (a delayed ACK may only acknowledge packets already
         // declared lost).
         if (self.adapt_reordering and self.shared.lost_history_len > 0) {
-            self.detectSpuriousLosses(ack, now, events);
+            self.detectSpuriousLosses(
+                ack,
+                if (single_range) null else &parsed_ranges,
+                now,
+                events,
+            );
         }
 
         if (events.acked_len == 0) return;
@@ -690,19 +697,21 @@ pub const Space = struct {
     fn detectSpuriousLosses(
         self: *Space,
         ack: *const frame.Ack,
+        parsed: ?*const AckRanges,
         now: Duration,
         events: *Events,
     ) void {
         const current_delay = self.shared.rtt.lossDelayWith(self.shared.time_threshold_eighths);
         const prune_age = @max(self.shared.rtt.ptoBase() *| 3, self.shared.rtt.smoothed *| 4);
+        const first_smallest = ack.largest - ack.first_range;
         var max_reordering_delay: Duration = 0;
         var write: usize = 0;
         const len: usize = self.shared.lost_history_len;
         for (self.shared.lost_history[0..len]) |entry| {
-            if (entry.space == self.space_tag and
+            const is_acked = entry.space == self.space_tag and
                 entry.packet_number <= ack.largest and
-                ackedBy(ack, entry.packet_number))
-            {
+                if (parsed) |p| p.contains(ack, entry.packet_number) else entry.packet_number >= first_smallest;
+            if (is_acked) {
                 if (self.space_tag == 2) self.shared.packet_threshold_disabled = true;
                 events.pushSpurious(entry.time_sent);
                 const delay = now -| entry.time_sent;
@@ -947,6 +956,70 @@ pub const Space = struct {
     pub fn hasRoom(self: *const Space) bool {
         assert(self.sentValid());
         return self.sent_len < self.sent.len;
+    }
+};
+
+const AckRange = struct {
+    smallest: u64,
+    largest: u64,
+};
+
+/// Decoded ACK frame ranges (descending) for O(log R) membership checks across
+/// every in-flight packet without re-parsing `ack.bytes` per packet.
+const AckRanges = struct {
+    const cap = 256;
+    items: [cap]AckRange,
+    len: u16,
+    truncated: bool,
+
+    fn decode(ack: *const frame.Ack) AckRanges {
+        var out: AckRanges = .{
+            .items = undefined,
+            .len = 1,
+            .truncated = false,
+        };
+        var smallest = ack.largest - ack.first_range;
+        out.items[0] = .{ .smallest = smallest, .largest = ack.largest };
+
+        var iter = ack.ranges();
+        while (iter.next() catch null) |range| {
+            if (smallest < range.gap + 2) break;
+            const range_largest = smallest - range.gap - 2;
+            const range_smallest = range_largest - range.length;
+            if (out.len == cap) {
+                out.truncated = true;
+                break;
+            }
+            out.items[out.len] = .{ .smallest = range_smallest, .largest = range_largest };
+            out.len += 1;
+            smallest = range_smallest;
+        }
+        return out;
+    }
+
+    fn contains(self: *const AckRanges, ack: *const frame.Ack, pn: u64) bool {
+        if (pn > self.items[0].largest) return false;
+        if (pn >= self.items[0].smallest) return true;
+        if (self.len == 1) return false;
+        const oldest = self.items[self.len - 1].smallest;
+        if (pn < oldest) {
+            return if (self.truncated) ackedBy(ack, pn) else false;
+        }
+        // Binary search descending disjoint ranges.
+        var lo: usize = 1;
+        var hi: usize = self.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const r = self.items[mid];
+            if (pn > r.largest) {
+                hi = mid;
+            } else if (pn < r.smallest) {
+                lo = mid + 1;
+            } else {
+                return true;
+            }
+        }
+        return false;
     }
 };
 
@@ -1690,4 +1763,31 @@ test "RFC 9002 §6.1.1, spurious loss disables packet threshold and relaxes time
     try sp.onAckReceived(&ack_9, ms(55), .{}, &events);
     try testing.expectEqual(@as(usize, 0), events.lostPackets().len);
     try testing.expect(sp.loss_time > ms(55));
+}
+
+test "Recovery: multi-range ACK decodes once and matches all ranges in O(log R)" {
+    var h: Harness = .{};
+    var sent_buf: [128]SentPacket = undefined;
+    var sp = h.conn.space(&sent_buf);
+
+    // Send 100 packets; build an ACK acknowledging every even packet (50 ranges).
+    // Each additional range encodes gap = 0, len = 0 (two 0x00 varint bytes).
+    for (0..100) |i| try sp.onPacketSent(i, ms(10), true, true, 1200);
+    const range_bytes: [98]u8 = @splat(0);
+    const ack: frame.Ack = .{
+        .largest = 98,
+        .delay = 0,
+        .first_range = 0,
+        .range_count = 49,
+        .bytes = &range_bytes,
+        .ecn = null,
+    };
+    var events_acked: [128]SentPacket = undefined;
+    var events_lost: [128]SentPacket = undefined;
+    var events: Events = .init(&events_acked, &events_lost);
+    try sp.onAckReceived(&ack, ms(30), .{}, &events);
+    try testing.expectEqual(@as(usize, 50), events.ackedPackets().len);
+    for (events.ackedPackets(), 0..) |pkt, idx| {
+        try testing.expectEqual(@as(u64, idx * 2), pkt.packet_number);
+    }
 }
