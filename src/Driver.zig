@@ -753,14 +753,16 @@ fn feedDatagram(
         // loss cutback, the peer must have received the original flight
         // (reordered, not lost); undo the false cutback before 1-RTT starts.
         if (!prev_hs_done and self.conn.handshake_done and
-            self.congestion.undo.lost_packets > 0 and
-            self.recovery.shared.rtt.first and
-            now < self.congestion.undo.cutback_at +| self.recovery.shared.rtt.min_rtt)
+            self.recovery.shared.rtt.first)
         {
-            scratch.events.clear();
-            self.recovery.shared.resolveSpuriousHandshake(scratch.events);
-            for (scratch.events.spuriousLossTimes()) |sent_time| {
-                _ = self.congestion.onSpuriousLoss(sent_time);
+            if (self.congestion.pendingUndoAt()) |cutback_at| {
+                if (now < cutback_at +| self.recovery.shared.rtt.min_rtt) {
+                    scratch.events.clear();
+                    self.recovery.shared.resolveSpuriousHandshake(scratch.events);
+                    for (scratch.events.spuriousLosses()) |sp| {
+                        _ = self.congestion.onSpuriousLossEpisode(sp.episode_id, sp.time_sent, sp.count);
+                    }
+                }
             }
         }
         if (self.phase == .closing or self.phase == .closed) return;
@@ -1630,8 +1632,8 @@ fn onPacket(
     }
     try self.onAcked(opened.space, now, scratch.events.ackedPackets());
     self.onLost(opened.space, now, scratch.events);
-    for (scratch.events.spuriousLossTimes()) |sent_time| {
-        _ = self.congestion.onSpuriousLoss(sent_time);
+    for (scratch.events.spuriousLosses()) |sp| {
+        _ = self.congestion.onSpuriousLossEpisode(sp.episode_id, sp.time_sent, sp.count);
     }
     for (opened.streams) |event| self.onStreamEvent(event);
     for (opened.frames) |value| switch (value) {
@@ -1851,13 +1853,14 @@ fn onLost(self: *Driver, id: Conn.SpaceId, now: Duration, events: *const Recover
         }
     }
     if (lost_bytes > 0) {
-        _ = self.congestion.onPacketsLostCounted(
+        const loss = self.congestion.onPacketsLostCounted(
             lost_bytes,
             @max(lost_count, 1),
             events.largest_lost_sent_time,
             now,
             events.persistent_congestion,
         );
+        self.recovery.shared.tagLostEpisode(loss.episode_id);
     }
     if (id != .app) {
         self.queueReplay(id);
@@ -2484,10 +2487,10 @@ const TestPair = struct {
     server_shared: Recovery = undefined,
     client_spaces: [3]Recovery.Space = undefined,
     server_spaces: [3]Recovery.Space = undefined,
-    client_sent: [3][32]Recovery.SentPacket = undefined,
-    server_sent: [3][32]Recovery.SentPacket = undefined,
-    client_sent_streams: [32]Conn.SentStreams = undefined,
-    server_sent_streams: [32]Conn.SentStreams = undefined,
+    client_sent: [3][256]Recovery.SentPacket = undefined,
+    server_sent: [3][256]Recovery.SentPacket = undefined,
+    client_sent_streams: [256]Conn.SentStreams = undefined,
+    server_sent_streams: [256]Conn.SentStreams = undefined,
 
     client_streams: [stream_cap]Conn.Stream = @splat(Conn.Stream.empty),
     server_streams: [stream_cap]Conn.Stream = @splat(Conn.Stream.empty),
@@ -2526,8 +2529,8 @@ const TestPair = struct {
     offers_buf: [stream_cap]Conn.Offer = undefined,
     written_buf: [32]Conn.Written = undefined,
     control_buf: [16]frame.Frame = undefined,
-    acked_buf: [32]Recovery.SentPacket = undefined,
-    lost_buf: [32]Recovery.SentPacket = undefined,
+    acked_buf: [256]Recovery.SentPacket = undefined,
+    lost_buf: [256]Recovery.SentPacket = undefined,
     events_rep: Recovery.Events = undefined,
 
     const client_addr: Address = .ip4(.{ 127, 0, 0, 1 }, 40001);
@@ -4139,4 +4142,66 @@ test "Driver: local_cids_gen tracks CID changes and ACK-only send skips pacer ch
     try testing.expect(ack_tx.len > 0);
     // Steady-state ACK traffic never bumps `local_cids_gen`.
     try testing.expectEqual(gen_after_est, pair.client_driver.local_cids_gen);
+}
+
+test "Driver: >128 packet false-loss wave coalesces, arms the floor, and undoes the cutback" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 60_000_000_000;
+    try pair.init(60_000, 2, t0);
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+    try testing.expectEqual(Phase.established, pair.client_driver.phase);
+    try testing.expectEqual(Phase.established, pair.server_driver.phase);
+
+    const h = try pair.client_driver.tryOpenStream(.bidi);
+    pair.client_driver.congestion.window = 1_000_000;
+    const before_window = pair.client_driver.congestion.window;
+    var sc = pair.scratch();
+
+    const packet_count = 150;
+    var pkts: [packet_count][256]u8 = undefined;
+    var lens: [packet_count]u32 = undefined;
+    var pkt_buf: [TestPair.max_dg]u8 = undefined;
+    const base_time = t0 + Recovery.ms(100);
+    for (0..packet_count) |i| {
+        _ = try pair.client_driver.writeStream(h, "x");
+        const now = base_time + Recovery.ms(i);
+        const tx = (try pair.client_driver.pollTransmit(now, &pkt_buf, &sc)) orelse
+            return error.TestUnexpectedResult;
+        try testing.expect(tx.len > 0 and tx.len <= pkts[i].len);
+        @memcpy(pkts[i][0..tx.len], pkt_buf[0..tx.len]);
+        lens[i] = tx.len;
+    }
+
+    // The newest packet skips the reordering delay and is ACKed first. Packet
+    // threshold declares the 147 older packets lost in one wave before the
+    // reordering floor has armed.
+    const newest = packet_count - 1;
+    const short_deliver = base_time + Recovery.ms(packet_count);
+    pair.server_driver.feed(short_deliver, TestPair.client_addr, pkts[newest][0..lens[newest]], &sc);
+    const short_ack_time = short_deliver + Recovery.ms(30);
+    var srv_out: [TestPair.max_dg]u8 = undefined;
+    while (try pair.server_driver.pollTransmit(short_ack_time, &srv_out, &sc)) |stx| {
+        pair.client_driver.feed(short_ack_time, TestPair.server_addr, srv_out[0..stx.len], &sc);
+    }
+    try testing.expect(pair.client_driver.congestion.inRecovery());
+    try testing.expect(pair.client_driver.congestion.window < before_window);
+    try testing.expectEqual(@as(Duration, 0), pair.client_driver.recovery.shared.reordering_delay_floor);
+
+    // Deliver the delayed packets and ACK the whole flight. The coalesced lost
+    // episode clears as one spurious batch, restoring the cutback and arming
+    // the reordering floor.
+    const late_deliver = short_ack_time + Recovery.ms(5);
+    for (0..newest) |i| {
+        pair.server_driver.feed(late_deliver, TestPair.client_addr, pkts[i][0..lens[i]], &sc);
+    }
+    const late_ack_time = late_deliver + Recovery.ms(30);
+    while (try pair.server_driver.pollTransmit(late_ack_time, &srv_out, &sc)) |stx| {
+        pair.client_driver.feed(late_ack_time, TestPair.server_addr, srv_out[0..stx.len], &sc);
+    }
+    try testing.expect(pair.client_driver.congestion.window >= before_window);
+    try testing.expect(pair.client_driver.congestion.inSlowStart());
+    try testing.expect(pair.client_driver.recovery.shared.reordering_delay_floor > 0);
+    try testing.expectEqual(@as(u64, 0), pair.client_driver.congestion.bytes_in_flight);
 }
