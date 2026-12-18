@@ -706,7 +706,10 @@ pub const Space = struct {
         now: Duration,
         events: *Events,
     ) void {
-        const current_delay = self.shared.rtt.lossDelayWith(self.shared.time_threshold_eighths);
+        const current_delay = @max(
+            self.shared.rtt.lossDelayWith(self.shared.time_threshold_eighths),
+            @min(self.shared.reordering_delay_floor, self.shared.rtt.ptoBase()),
+        );
         const prune_age = @max(self.shared.rtt.ptoBase() *| 3, self.shared.rtt.smoothed *| 4);
         const first_smallest = ack.largest - ack.first_range;
         var max_reordering_delay: Duration = 0;
@@ -738,10 +741,12 @@ pub const Space = struct {
         self.shared.lost_history_len = @intCast(write);
 
         if (max_reordering_delay > current_delay) {
-            const cap = self.shared.rtt.ptoBase();
-            const floored = @min(max_reordering_delay +| granularity, cap);
-            if (floored > self.shared.reordering_delay_floor) {
-                self.shared.reordering_delay_floor = floored;
+            if (self.shared.rtt.first) {
+                const cap = self.shared.rtt.ptoBase();
+                const floored = @min(max_reordering_delay +| granularity, cap);
+                if (floored > self.shared.reordering_delay_floor) {
+                    self.shared.reordering_delay_floor = floored;
+                }
             }
             if (self.shared.time_threshold_eighths < max_time_threshold_eighths) {
                 const base = @max(self.shared.rtt.smoothed, self.shared.rtt.latest);
@@ -767,7 +772,7 @@ pub const Space = struct {
         const delay = if (self.adapt_reordering and self.space_tag == 2)
             @max(
                 self.shared.rtt.lossDelayWith(self.shared.time_threshold_eighths),
-                self.shared.reordering_delay_floor,
+                @min(self.shared.reordering_delay_floor, self.shared.rtt.ptoBase()),
             )
         else
             self.shared.rtt.lossDelay();
@@ -1778,9 +1783,12 @@ test "RFC 9002 §6.1.1, spurious loss disables packet threshold and relaxes time
     try testing.expect(sp.loss_time > ms(55));
 
     // Observed reordering delay floor keeps lossDelay above the normal path
-    // delay even if a short-RTT reordered sample dips `smoothed`/`latest`.
+    // delay even if a short-RTT reordered sample dips `smoothed`/`latest`,
+    // while re-capping against current `ptoBase()` so a stale floor from an
+    // earlier RTT spike never pushes `loss_time` past PTO.
     try testing.expect(h.conn.reordering_delay_floor >= ms(26));
     h.conn.rtt.smoothed = ms(5);
+    h.conn.rtt.variance = ms(10); // ptoBase = 45 ms >= 26 ms
     h.conn.rtt.latest = ms(1);
     const ack_9_dup: frame.Ack = .{
         .largest = 9,
@@ -1792,6 +1800,25 @@ test "RFC 9002 §6.1.1, spurious loss disables packet threshold and relaxes time
     };
     try sp.onAckReceived(&ack_9_dup, ms(60), .{}, &events);
     try testing.expectEqual(@as(usize, 0), events.lostPackets().len);
+
+    // If a large floor (200 ms) was latched earlier and RTT later settles to
+    // 20 ms (ptoBase = 24 ms), detectLost caps loss_time at sent + ptoBase().
+    h.conn.reordering_delay_floor = ms(200);
+    h.conn.rtt.smoothed = ms(20);
+    h.conn.rtt.variance = ms(1);
+    h.conn.rtt.latest = ms(20);
+    try sp.onPacketSent(10, ms(100), true, true, 1200);
+    try sp.onPacketSent(11, ms(100), true, true, 1200);
+    const ack_11: frame.Ack = .{
+        .largest = 11,
+        .delay = 0,
+        .first_range = 0,
+        .range_count = 0,
+        .bytes = &.{},
+        .ecn = null,
+    };
+    try sp.onAckReceived(&ack_11, ms(110), .{}, &events);
+    try testing.expect(sp.loss_time <= ms(100) + h.conn.rtt.ptoBase());
 }
 
 test "Recovery: multi-range ACK decodes once and matches all ranges in O(log R)" {
