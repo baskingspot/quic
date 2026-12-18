@@ -48,12 +48,17 @@ All notable changes to quic are recorded here. The format follows
     `Recovery` memory by 512 B while tracking arbitrarily large >128-packet
     false-loss waves and splitting cleanly when any single packet is genuinely
     lost). `tagLostEpisode` coalesces single-packet loss-timer ticks across
-    calls inside the same recovery episode, and the `reordering_delay_floor`
-    cap uses `ptoBase() + max_ack_delay` so `loss_time <= PTO`.
-  - `Congestion` keeps a 4-deep `undo_stack` keyed by `episode_id` so
+    calls inside the same recovery episode, `detectSpuriousLosses` floors
+    history pruning at `initial_rtt` (333 ms) and `4 * reordering_delay_floor`
+    so transiently collapsed short-RTT samples do not prune ranges before
+    normal-path packets arrive, and `reordering_delay_floor` latches on any
+    confirmed spurious loss while keeping the use-time
+    `ptoBase() + max_ack_delay` cap (`loss_time <= PTO`).
+  - `Congestion` keeps a 5-deep `undo_stack` keyed by `episode_id` so
     back-to-back spurious loss episodes within one RTT cascade-pop cleanly back
     to the pre-cutback window and slow-start state once all episodes clear,
-    while any real loss blocks unwinding past it.
+    while any real loss blocks unwinding past it; `Driver` guards handshake
+    spurious-loss resolution with `max(min_rtt, smoothed_rtt)`.
 - Raise WAN micro-burst pacing floor to 8 datagrams and retain an absolute
   reordering-delay floor on confirmed spurious losses: `Pacer.min_burst_packets`
   increases from 4 to 8 (still capped by `cwnd / 4` and `burstCap`, gated to
@@ -63,12 +68,14 @@ All notable changes to quic are recorded here. The format follows
   reordered spikes cannot shrink `lossDelay` below observed reordering delay.
 - RFC 9000 §13.2.4 ACK range pruning and receive-path cleanup: `Conn` records
   recently sent 1-RTT packets carrying ACK frames and prunes acknowledged
-  `Space.ranges` entries once the peer confirms receipt, preventing stale gap
-  accumulation from bloating ACK frames and keeping `range_count` small across
-  long-lived lossy connections; `Core.syncCidRoutes` gates alias-route syncing
-  on `Driver.local_cids_gen` instead of re-hashing on every packet; and
-  `Driver.pollOnePacket` evaluates `Pacer.nextSendAtWithGain` only when
-  congestion-controlled work is pending.
+  `Space.ranges` entries once the peer confirms receipt (deferring pruning
+  across `last_gap_fill_tx_pn` and still recording late reordered arrivals so
+  previously missing packets are always acknowledged for spurious-loss
+  detection), preventing stale gap accumulation from bloating ACK frames and
+  keeping `range_count` small across long-lived lossy connections;
+  `Core.syncCidRoutes` gates alias-route syncing on `Driver.local_cids_gen`
+  instead of re-hashing on every packet; and `Driver.pollOnePacket` evaluates
+  `Pacer.nextSendAtWithGain` only when congestion-controlled work is pending.
 - WAN micro-burst send pacing and adaptive bulk ACK thresholds:
   - `Pacer` accumulates 4-datagram micro-bursts (`min_burst_packets = 4`,
     capped at `cwnd / 4`) once a burst drains on WAN congestion-avoidance paths

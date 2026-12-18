@@ -969,9 +969,12 @@ pub const Space = struct {
     /// Received packet numbers, descending and merged, for the ACK frame.
     ranges: [range_capacity]Range,
     range_count: u16,
-    /// Packet numbers strictly below this floor were already acknowledged in a
-    /// peer-confirmed ACK frame and pruned per RFC 9000 §13.2.4.
-    min_ack_pn: u64,
+    /// `next_packet_number` when a non-leading range (`pn < ranges[0].smallest`)
+    /// was last created or extended. Pruning through a peer-confirmed ACK at
+    /// `confirmed_tx_pn` is deferred while `confirmed_tx_pn < last_gap_fill_tx_pn`
+    /// so newly arrived late packets are never pruned before the peer confirms
+    /// an ACK that actually carried them (RFC 9000 §13.2.4).
+    last_gap_fill_tx_pn: u64,
 
     pub fn ackOwed(self: *const Space) bool {
         return self.range_count != 0 and self.acked_through != self.largest_received;
@@ -992,16 +995,16 @@ pub const Space = struct {
         self.largest_received = null;
         self.acked_through = null;
         self.range_count = 0;
-        self.min_ack_pn = 0;
+        self.last_gap_fill_tx_pn = 0;
     }
 
-    /// RFC 9000 §13.2.4: stop acknowledging packet numbers `<= threshold` once
-    /// a sent packet carrying an ACK with Largest Acknowledged `>= threshold`
-    /// has itself been acknowledged. Always retains `ranges[0]` so the newest
-    /// range remains available for subsequent ACKs.
-    fn pruneThrough(self: *Space, threshold: u64) void {
-        const floor = threshold +| 1;
-        if (floor > self.min_ack_pn) self.min_ack_pn = floor;
+    /// RFC 9000 §13.2.4: stop acknowledging already-reported packet numbers
+    /// `<= threshold` once a sent packet carrying an ACK with Largest
+    /// Acknowledged `>= threshold` has itself been acknowledged and no newer
+    /// late packet has touched a non-leading gap since `confirmed_tx_pn`.
+    /// Always retains `ranges[0]` so the newest range stays available for ACKs.
+    fn pruneThrough(self: *Space, confirmed_tx_pn: u64, threshold: u64) void {
+        if (confirmed_tx_pn < self.last_gap_fill_tx_pn) return;
         if (self.range_count <= 1) return;
         var index: usize = 1;
         while (index < self.range_count) : (index += 1) {
@@ -1021,7 +1024,6 @@ pub const Space = struct {
     /// frame is built from (§19.3.1).
     fn record(self: *Space, pn: u64) void {
         assert(self.range_count <= range_capacity);
-        if (self.range_count > 0 and pn < self.min_ack_pn) return;
         if (self.range_count == 0) {
             self.ranges[0] = .{ .smallest = pn, .largest = pn };
             self.range_count = 1;
@@ -1033,6 +1035,7 @@ pub const Space = struct {
             self.ranges[0].largest = pn;
             return;
         }
+        const below_leading = pn < self.ranges[0].smallest;
 
         // Binary search descending disjoint ranges for the first range with
         // `range.largest <= pn`.
@@ -1055,6 +1058,8 @@ pub const Space = struct {
         // all `ranges[lo..n]` have `largest < pn`.
         const touches_prev = lo > 0 and self.ranges[lo - 1].smallest == pn + 1;
         const touches_next = lo < n and self.ranges[lo].largest + 1 == pn;
+
+        if (below_leading) self.last_gap_fill_tx_pn = self.next_packet_number;
 
         if (touches_prev and touches_next) {
             self.ranges[lo - 1].smallest = self.ranges[lo].smallest;
@@ -1395,7 +1400,7 @@ pub fn init(config: Config) Conn {
             .acked_through = null,
             .ranges = undefined,
             .range_count = 0,
-            .min_ack_pn = 0,
+            .last_gap_fill_tx_pn = 0,
         },
     };
     if (config.peer) |peer| conn.adopt(peer);
@@ -2064,7 +2069,7 @@ fn pruneAckedAppRanges(self: *Conn, space: *Space, ack: *const frame.Ack) void {
         }
     }
     const cutoff = highest_acked_pn orelse return;
-    space.pruneThrough(max_acked_largest.?);
+    space.pruneThrough(cutoff, max_acked_largest.?);
 
     var write: usize = 0;
     for (self.sent_acks[0..self.sent_ack_len]) |entry| {
@@ -2869,7 +2874,7 @@ fn installSpace(
         .acked_through = null,
         .ranges = undefined,
         .range_count = 0,
-        .min_ack_pn = 0,
+        .last_gap_fill_tx_pn = 0,
     };
     switch (id) {
         // Initial keys are derived from the connection ID in `init`, and a
@@ -4268,7 +4273,7 @@ fn rekeyInitial(self: *Conn, destination_connection_id: []const u8) void {
         .acked_through = null,
         .ranges = undefined,
         .range_count = 0,
-        .min_ack_pn = 0,
+        .last_gap_fill_tx_pn = 0,
     };
 }
 
@@ -11611,7 +11616,7 @@ fn plantSpace(conn: *Conn, id: SpaceId, send: protection.Keys, receive: protecti
         .acked_through = null,
         .ranges = undefined,
         .range_count = 0,
-        .min_ack_pn = 0,
+        .last_gap_fill_tx_pn = 0,
     };
     switch (id) {
         .initial => unreachable,
@@ -12912,10 +12917,31 @@ test "RFC 9000 §13.2.4, acknowledged ACK prunes stale received ACK ranges" {
     try testing.expectEqual(@as(u16, 1), f.client.app.?.range_count);
     try testing.expectEqual(@as(u64, 4), f.client.app.?.ranges[0].smallest);
     try testing.expectEqual(@as(u64, 5), f.client.app.?.ranges[0].largest);
-    try testing.expectEqual(@as(u64, 5), f.client.app.?.min_ack_pn);
     try testing.expectEqual(@as(u8, 0), f.client.sent_ack_len);
 
-    // A late arrival of already-pruned packet 1 does not re-create a stale range.
+    // A previously-missing reordered packet 1 arriving AFTER pruning MUST still
+    // be recorded so the client acknowledges it and the peer can detect spurious loss.
     _ = try f.client.feed(pkts[1][0..lens[1]], &plaintext, &parsed, &stream_events, &f.report, 9);
+    try testing.expectEqual(@as(u16, 2), f.client.app.?.range_count);
+    try testing.expectEqual(@as(u64, 1), f.client.app.?.ranges[1].smallest);
+    try testing.expectEqual(@as(u64, 1), f.client.app.?.ranges[1].largest);
+
+    // If a late packet fills a gap AFTER an ACK is sent (`c_pn_a`) and BEFORE
+    // `c_pn_a` is confirmed by the peer, confirming `c_pn_a` MUST NOT prune the
+    // newly arrived late packet before a newer ACK (`c_pn_b`) carries it.
+    const c_ack_a = (try f.client.writeAck(.app, &f.datagram, @intCast(f.datagram.len), 10)).?;
+    _ = try f.server.feed(f.datagram[0..c_ack_a], &plaintext, &parsed, &stream_events, &f.report, 11);
+    // Late packet 3 arrives AFTER c_ack_a left (merges [4..5] -> [3..5], touches below leading).
+    _ = try f.client.feed(pkts[3][0..lens[3]], &plaintext, &parsed, &stream_events, &f.report, 12);
+    // Server confirms c_ack_a -> deferred because last_gap_fill_tx_pn > c_ack_a's pn.
+    const s_ack_a = (try f.server.writeAck(.app, &f.datagram, @intCast(f.datagram.len), 13)).?;
+    _ = try f.client.feed(f.datagram[0..s_ack_a], &plaintext, &parsed, &stream_events, &f.report, 14);
+    try testing.expectEqual(@as(u16, 2), f.client.app.?.range_count);
+
+    // Client now sends c_ack_b (covering packet 3) and server confirms it -> stale [1] prunes cleanly.
+    const c_ack_b = (try f.client.writeAck(.app, &f.datagram, @intCast(f.datagram.len), 15)).?;
+    _ = try f.server.feed(f.datagram[0..c_ack_b], &plaintext, &parsed, &stream_events, &f.report, 16);
+    const s_ack_b = (try f.server.writeAck(.app, &f.datagram, @intCast(f.datagram.len), 17)).?;
+    _ = try f.client.feed(f.datagram[0..s_ack_b], &plaintext, &parsed, &stream_events, &f.report, 18);
     try testing.expectEqual(@as(u16, 1), f.client.app.?.range_count);
 }
