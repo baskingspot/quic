@@ -7,6 +7,17 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- WAN micro-burst send pacing and adaptive bulk ACK thresholds:
+  - `Pacer` accumulates 4-datagram micro-bursts (`min_burst_packets = 4`,
+    capped at `cwnd / 4`) once a burst drains on WAN congestion-avoidance paths
+    with `srtt >= 2 ms` and per-packet interval `>= 100 us`, preserving GSO and
+    receiver `recvmmsg` batching under loss-shrunk windows while keeping LAN,
+    slow-start, and fast lossless links at single-packet refill.
+  - `Driver.effectiveAckThreshold` keeps `ack_eliciting_threshold` (2) during
+    startup and after idle gaps, stepping to 4 (at 32 continuous 1-RTT packets,
+    matching `Pacer.min_burst_packets`) during sustained bulk receives while
+    `max_ack_delay` and isolated forward-gap immediate ACKs still bound loss
+    and tail latency.
 - Loss-path packet and CPU efficiency: `Driver.streamPayloadCap` requires a
   full datagram of congestion-window headroom for `STREAM` frames while bytes
   are in flight (suppressing sub-MSS runt cascades under congestion avoidance);
