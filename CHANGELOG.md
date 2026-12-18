@@ -7,6 +7,13 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- Loss-path packet and CPU efficiency: `Driver.streamPayloadCap` requires a
+  full datagram of congestion-window headroom for `STREAM` frames while bytes
+  are in flight (suppressing sub-MSS runt cascades under congestion avoidance);
+  `Conn` tracks `inflight_max_stream_data`, `sent_stream_count`, and
+  `sent_stream_overflow` to skip per-packet stream-table and `sent_streams`
+  linear scans on ACK and loss; and `SendStream.onAck` subtracts out-of-order
+  acknowledged ranges from `lost`.
 - Heavy-jitter ACK range tracking and O(log R) ACK matching:
   - Raised `Conn.range_capacity` from 32 to 256 with in-place binary-search
     `Space.record` and budget-bounded `ACK` encoding (dropping oldest ranges

@@ -368,6 +368,45 @@ fn insertLost(self: *SendStream, start: u64, stop: u64) void {
     }
 }
 
+/// Subtract `[start, stop)` from the pending lost runs so bytes acknowledged
+/// out of order are not needlessly retransmitted while an earlier hole remains.
+fn removeLostRange(self: *SendStream, start: u64, stop: u64) void {
+    if (self.lost_len == 0 or start >= stop) return;
+    var index: usize = 0;
+    while (index < self.lost_len) {
+        const r = self.lost[index];
+        if (r.end <= start) {
+            index += 1;
+            continue;
+        }
+        if (r.start >= stop) break;
+        if (r.start >= start and r.end <= stop) {
+            removeRange(&self.lost, &self.lost_len, index);
+            continue;
+        }
+        if (r.start < start and r.end > stop) {
+            // Interior hole: split into [r.start, start) and [stop, r.end)
+            // when a slot is free; if full, keep the covering range intact.
+            if (self.lost_len >= lost_capacity) return;
+            var j = self.lost_len;
+            while (j > index + 1) : (j -= 1) {
+                self.lost[j] = self.lost[j - 1];
+            }
+            self.lost[index] = .{ .start = r.start, .end = start };
+            self.lost[index + 1] = .{ .start = stop, .end = r.end };
+            self.lost_len += 1;
+            return;
+        }
+        if (r.start < start) {
+            self.lost[index].end = start;
+            index += 1;
+        } else {
+            self.lost[index].start = stop;
+            break;
+        }
+    }
+}
+
 /// Drop the parts of the lost runs the peer has now acknowledged.
 fn trimLost(self: *SendStream) void {
     while (self.lost_len > 0 and self.lost[0].end <= self.acked) {
@@ -416,6 +455,7 @@ pub fn onAck(self: *SendStream, offset: u64, length: u32, fin: bool) Error!void 
             self.trimLost();
         } else {
             try self.insertPending(offset, stop);
+            self.removeLostRange(offset, stop);
         }
     }
     if (fin) {
@@ -1085,4 +1125,30 @@ test "RFC 9000 §13.3, a full lost table coalesces abutting losses before collap
     const tail_end = (lost_capacity - 1) * 4 + 2;
     stream.onLost(tail_end, 1, false);
     try testing.expectEqual(@as(usize, lost_capacity), stream.lost_len);
+}
+
+test "RFC 9000 §13.3, out-of-order ACK subtracts covered bytes from lost runs" {
+    var buffer: [512]u8 = undefined;
+    var stream: SendStream = .init(0, &buffer, 512);
+    try stream.write(&@as([300]u8, @splat('a')));
+    _ = stream.nextSegment(300).?;
+
+    // Mark [0, 300) lost, then ACK [100, 200) out of order while [0, 100) is still missing.
+    stream.onLost(0, 300, false);
+    try stream.onAck(100, 100, false);
+    try testing.expectEqual(@as(u64, 0), stream.acked);
+    try testing.expectEqual(@as(usize, 2), stream.lost_len);
+    try testing.expectEqual(@as(u64, 0), stream.lost[0].start);
+    try testing.expectEqual(@as(u64, 100), stream.lost[0].end);
+    try testing.expectEqual(@as(u64, 200), stream.lost[1].start);
+    try testing.expectEqual(@as(u64, 300), stream.lost[1].end);
+
+    // Out-of-order ACK covering the entire second lost run removes it completely.
+    try stream.onAck(200, 100, false);
+    try testing.expectEqual(@as(usize, 1), stream.lost_len);
+    const seg = stream.nextSegment(300).?;
+    try testing.expect(seg.retransmit);
+    try testing.expectEqual(@as(u64, 0), seg.offset);
+    try testing.expectEqual(@as(usize, 100), seg.data.len);
+    try testing.expect(stream.nextSegment(300) == null);
 }

@@ -937,13 +937,16 @@ fn hasCongestionControlledWork(self: *const Driver, cc_cap: u32) bool {
     if (self.keepalive_owed and self.conn.app != null and self.sentHasRoom(.app) and cc_cap >= 1) {
         return true;
     }
-    for (self.conn.stream_table.iterator()) |slot| {
-        const send = slot.send orelse continue;
-        const seg = send.peekSegment(1) orelse continue;
-        const overhead = streamFrameOverhead(slot.id, seg.offset);
-        if (cc_cap <= overhead) continue;
-        if (seg.retransmit or seg.data.len == 0 or self.conn.send_window.available() > overhead) {
-            return true;
+    const stream_cap = self.streamPayloadCap();
+    if (stream_cap > 0) {
+        for (self.conn.stream_table.iterator()) |slot| {
+            const send = slot.send orelse continue;
+            const seg = send.peekSegment(1) orelse continue;
+            const overhead = streamFrameOverhead(slot.id, seg.offset);
+            if (stream_cap <= overhead) continue;
+            if (seg.retransmit or seg.data.len == 0 or self.conn.send_window.available() > overhead) {
+                return true;
+            }
         }
     }
     return false;
@@ -1277,10 +1280,13 @@ fn pollOnePacket(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) Fai
                 return len;
             }
         }
-        if (try self.pollStreamPacket(now, out, cc_cap, scratch)) |len| {
-            self.keepalive_owed = false;
-            self.keepalive_sent_at = now;
-            return len;
+        const stream_cap = self.streamPayloadCap();
+        if (stream_cap > 0) {
+            if (try self.pollStreamPacket(now, out, stream_cap, scratch)) |len| {
+                self.keepalive_owed = false;
+                self.keepalive_sent_at = now;
+                return len;
+            }
         }
         if (self.keepalive_owed and self.sentHasRoom(.app) and cc_cap >= 1) {
             const len = try self.conn.writeFrames(.app, &.{0x01}, out, .data(now));
@@ -2273,6 +2279,18 @@ pub fn payloadCap(self: *const Driver) u32 {
 pub fn congestionPayloadCap(self: *const Driver) u32 {
     const room = self.congestion.window -| self.congestion.bytes_in_flight;
     return @min(self.payloadCap(), capFor(room, self.storage.max_datagram));
+}
+
+/// Payload cap for STREAM frames. When bytes are already in flight, require a
+/// full datagram of congestion window headroom (SWS avoidance) so fractional
+/// cwnd growth under congestion avoidance does not emit sub-MSS runt packets.
+/// When nothing is in flight, allow whatever room fits so a small or
+/// minimum-window flight never stalls.
+pub fn streamPayloadCap(self: *const Driver) u32 {
+    const cc_cap = self.congestionPayloadCap();
+    if (self.congestion.bytes_in_flight == 0) return cc_cap;
+    const full = self.payloadCap();
+    return if (cc_cap >= full) full else 0;
 }
 
 fn spaceInFlightBytes(self: *const Driver, id: Conn.SpaceId) u64 {
@@ -3881,4 +3899,104 @@ test "Driver: keepalive suppressed while data in flight and cleared by incoming 
     const ping_len = try pair.server_driver.conn.writeFrames(.app, &.{0x01}, &out, .data(ka_at));
     pair.client_driver.feed(ka_at + Recovery.ms(1), TestPair.server_addr, out[0..ping_len], &sc);
     try testing.expect(!pair.client_driver.keepalive_owed);
+}
+
+// RFC 9002 §7.1 / SWS avoidance — when bytes are already in flight and
+// `cwnd - bytes_in_flight < max_datagram`, Driver withholds sub-MSS STREAM
+// runts rather than fragmenting into tiny packets, while still allowing
+// stream sends when nothing is in flight or a full datagram fits.
+test "Driver: SWS guard suppresses sub-MSS stream runts while bytes are in flight" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 150_000_000_000;
+    try pair.init(60_000, 2, t0);
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+
+    const h = try pair.client_driver.tryOpenStream(.bidi);
+    var payload: [2048]u8 = @splat(0x5a);
+    _ = try pair.client_driver.writeStream(h, &payload);
+
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+
+    // Set cwnd to 1.4x max_datagram so one full packet fits and ~537 B remain.
+    pair.client_driver.congestion.window = TestPair.max_dg + 500;
+    const first = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(40), &out, &sc)).?;
+    try testing.expect(first.len >= TestPair.max_dg - 64);
+    try testing.expectEqual(@as(u64, first.len), pair.client_driver.congestion.bytes_in_flight);
+
+    // Remaining cwnd room is 500 B (< max_datagram) with bytes in flight:
+    // congestionPayloadCap is non-zero for control frames, but streamPayloadCap
+    // is zero so no sub-MSS STREAM runt leaves and no pacing deadline arms.
+    try testing.expect(pair.client_driver.congestionPayloadCap() > 0);
+    try testing.expectEqual(@as(u32, 0), pair.client_driver.streamPayloadCap());
+    try testing.expect(!pair.client_driver.hasImmediateTransmit(t0 + Recovery.ms(40)));
+    try testing.expectEqual(@as(?Transmit, null), try pair.client_driver.pollTransmit(
+        t0 + Recovery.ms(40),
+        &out,
+        &sc,
+    ));
+
+    // Raising cwnd to fit a second full datagram immediately unlocks sending.
+    pair.client_driver.congestion.window = 2 * TestPair.max_dg;
+    try testing.expect(pair.client_driver.streamPayloadCap() > 0);
+    const second = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(41), &out, &sc)).?;
+    try testing.expect(second.len > 0);
+
+    // When nothing is in flight, even a sub-MSS cwnd allows sending so progress
+    // never stalls.
+    pair.client_driver.congestion.bytes_in_flight = 0;
+    pair.client_driver.congestion.window = 500;
+    try testing.expect(pair.client_driver.streamPayloadCap() > 0);
+}
+
+// RFC 9000 §13.2.1 — a new packet-number gap (`pn > app_last_pn + 1`) triggers
+// an immediate ACK for fast loss detection, whereas a late packet filling an
+// earlier gap (`pn < app_last_pn`) follows normal delayed-ACK cadence.
+test "Driver: gap-opening packet triggers immediate ACK but late hole-fill does not" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 160_000_000_000;
+    try pair.init(60_000, 2, t0);
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+
+    const h = try pair.client_driver.tryOpenStream(.bidi);
+    var sc = pair.scratch();
+    var p0: [TestPair.max_dg]u8 = undefined;
+    var p1: [TestPair.max_dg]u8 = undefined;
+    var p2: [TestPair.max_dg]u8 = undefined;
+
+    _ = try pair.client_driver.writeStream(h, "aaa");
+    const l0 = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(40), &p0, &sc)).?.len;
+    _ = try pair.client_driver.writeStream(h, "bbb");
+    const l1 = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(41), &p1, &sc)).?.len;
+    _ = try pair.client_driver.writeStream(h, "ccc");
+    const l2 = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(42), &p2, &sc)).?.len;
+
+    // Deliver p0 in order -> delayed ACK (1 ack-eliciting packet, not immediate).
+    pair.server_driver.feed(t0 + Recovery.ms(50), TestPair.client_addr, p0[0..l0], &sc);
+    try testing.expect(!pair.server_driver.app_ack_immediate);
+    try testing.expect(!pair.server_driver.appAckDue(t0 + Recovery.ms(50)));
+
+    // Skip p1 and deliver p2 -> gap opened (`pn > last + 1`) -> immediate ACK.
+    pair.server_driver.feed(t0 + Recovery.ms(51), TestPair.client_addr, p2[0..l2], &sc);
+    try testing.expect(pair.server_driver.app_ack_immediate);
+    try testing.expect(pair.server_driver.appAckDue(t0 + Recovery.ms(51)));
+
+    // Flush the server's immediate ACK.
+    var out: [TestPair.max_dg]u8 = undefined;
+    const ack_tx = (try pair.server_driver.pollTransmit(t0 + Recovery.ms(51), &out, &sc)).?;
+    try testing.expect(ack_tx.len > 0);
+    try testing.expect(!pair.server_driver.app_ack_immediate);
+    try testing.expectEqual(@as(u8, 0), pair.server_driver.app_ack_eliciting);
+
+    // Deliver late p1 (`pn < app_last_pn`) -> fills hole without setting
+    // `app_ack_immediate`; waits for normal threshold or max_ack_delay.
+    pair.server_driver.feed(t0 + Recovery.ms(52), TestPair.client_addr, p1[0..l1], &sc);
+    try testing.expect(!pair.server_driver.app_ack_immediate);
+    try testing.expectEqual(@as(u8, 1), pair.server_driver.app_ack_eliciting);
+    try testing.expect(!pair.server_driver.appAckDue(t0 + Recovery.ms(52)));
+    try testing.expect(pair.server_driver.appAckDue(t0 + Recovery.ms(52) + pair.server_driver.max_ack_delay));
 }
