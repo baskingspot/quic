@@ -128,10 +128,11 @@ const SpacesInstalled = packed struct(u8) {
     const none: SpacesInstalled = .{ .handshake = false, .app = false, ._pad = 0 };
 };
 
-/// How many separate received ranges a space tracks. Eight covers the
-/// reordering a handshake sees in practice; beyond it, the oldest range is
-/// forgotten, which §13.2.4 allows.
-pub const range_capacity = 32;
+/// How many separate received ranges a space tracks. 256 covers heavy burst
+/// reordering (such as 1 MiB flights under 2 ms jitter) without dropping
+/// received packets from ACK frames; beyond it, the oldest range is forgotten,
+/// which §13.2.4 allows.
+pub const range_capacity = 256;
 
 /// The widest encoding of one integer, from the codec that writes it.
 const max_varint_len = varint.size(@intCast(varint.max));
@@ -958,7 +959,7 @@ pub const Space = struct {
     acked_through: ?u64,
     /// Received packet numbers, descending and merged, for the ACK frame.
     ranges: [range_capacity]Range,
-    range_count: u8,
+    range_count: u16,
 
     pub fn ackOwed(self: *const Space) bool {
         return self.range_count != 0 and self.acked_through != self.largest_received;
@@ -996,38 +997,51 @@ pub const Space = struct {
             self.ranges[0].largest = pn;
             return;
         }
-        var buf: [range_capacity + 1]Range = undefined;
-        var count: usize = 0;
-        var inserted = false;
-        for (self.ranges[0..self.range_count]) |range| {
-            if (!inserted and range.largest < pn) {
-                buf[count] = .{ .smallest = pn, .largest = pn };
-                count += 1;
-                inserted = true;
+
+        // Binary search descending disjoint ranges for the first range with
+        // `range.largest <= pn`.
+        const n: usize = self.range_count;
+        var lo: usize = 0;
+        var hi: usize = n;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.ranges[mid].largest < pn) {
+                hi = mid;
+            } else if (self.ranges[mid].smallest > pn) {
+                lo = mid + 1;
+            } else {
+                // Already inside `ranges[mid]`.
+                return;
             }
-            buf[count] = range;
-            count += 1;
-        }
-        if (!inserted) {
-            buf[count] = .{ .smallest = pn, .largest = pn };
-            count += 1;
         }
 
-        var merged: usize = 0;
-        for (buf[0..count]) |range| {
-            if (merged > 0) {
-                const previous = &buf[merged - 1];
-                if (range.largest +% 1 >= previous.smallest) {
-                    previous.smallest = @min(previous.smallest, range.smallest);
-                    continue;
-                }
-            }
-            buf[merged] = range;
-            merged += 1;
+        // `lo` is the insertion index: all `ranges[0..lo]` have `smallest > pn`,
+        // all `ranges[lo..n]` have `largest < pn`.
+        const touches_prev = lo > 0 and self.ranges[lo - 1].smallest == pn + 1;
+        const touches_next = lo < n and self.ranges[lo].largest + 1 == pn;
+
+        if (touches_prev and touches_next) {
+            self.ranges[lo - 1].smallest = self.ranges[lo].smallest;
+            const tail = n - (lo + 1);
+            if (tail > 0) @memmove(self.ranges[lo .. lo + tail], self.ranges[lo + 1 .. n]);
+            self.range_count = @intCast(n - 1);
+            return;
+        }
+        if (touches_prev) {
+            self.ranges[lo - 1].smallest = pn;
+            return;
+        }
+        if (touches_next) {
+            self.ranges[lo].largest = pn;
+            return;
         }
 
-        const kept = @min(merged, range_capacity);
-        @memcpy(self.ranges[0..kept], buf[0..kept]);
+        // Disjoint new range at `lo`. If full, drop the oldest range (§13.2.4).
+        if (lo == range_capacity) return;
+        const kept = @min(n + 1, range_capacity);
+        const shift = kept - 1 - lo;
+        if (shift > 0) @memmove(self.ranges[lo + 1 .. kept], self.ranges[lo .. lo + shift]);
+        self.ranges[lo] = .{ .smallest = pn, .largest = pn };
         self.range_count = @intCast(kept);
     }
 };
@@ -4319,11 +4333,16 @@ pub fn writeAck(self: *Conn, id: SpaceId, out: []u8, max_payload: u32, now: Dura
     const space = try self.spaceFor(id);
 
     var payload: [ack_payload_len]u8 = undefined;
-    const bytes = try ackPayloadWithDelay(space, self.encodedAckDelay(id, now), &payload);
+    const bytes = try ackPayloadWithDelayLimit(
+        space,
+        self.encodedAckDelay(id, now),
+        &payload,
+        max_payload,
+    );
 
-    // An ACK is never retransmitted, so a cap that cannot hold it sends
-    // nothing: the ranges are recomputed by the next call, and `acked_through`
-    // moves only after a packet is sealed.
+    // An ACK is never retransmitted, so a cap that cannot hold even the first
+    // range sends nothing: the ranges are recomputed by the next call, and
+    // `acked_through` moves only after a packet is sealed.
     if (bytes.len > max_payload) return null;
 
     // §13.2.1 and §7.1 of RFC 9002: an acknowledgment on its own is neither
@@ -4387,9 +4406,16 @@ fn encodedAckDelay(self: *const Conn, id: SpaceId, now: Duration) u64 {
 /// Append an owed 1-RTT ACK frame to `writer` when it fits within `room`.
 fn appendAppAck(self: *const Conn, space: *const Space, writer: *Writer, room: u32, now: Duration) bool {
     if (!space.ackOwed()) return false;
+    if (writer.pos >= room) return false;
+    const budget: u32 = room - @as(u32, @intCast(writer.pos));
     var payload: [ack_payload_len]u8 = undefined;
-    const bytes = ackPayloadWithDelay(space, self.encodedAckDelay(.app, now), &payload) catch unreachable;
-    if (writer.pos + bytes.len > room) return false;
+    const bytes = ackPayloadWithDelayLimit(
+        space,
+        self.encodedAckDelay(.app, now),
+        &payload,
+        budget,
+    ) catch return false;
+    if (bytes.len > budget) return false;
     writer.put(bytes) catch unreachable;
     return true;
 }
@@ -4400,32 +4426,50 @@ fn appendAppAck(self: *const Conn, space: *const Space, writer: *Writer, room: u
 /// can be read back by a test without a peer: the scratch is sized from
 /// `range_capacity`, and this is where the two are held in step.
 fn ackPayload(space: *const Space, payload: []u8) Error![]const u8 {
-    return ackPayloadWithDelay(space, 0, payload);
+    return ackPayloadWithDelayLimit(space, 0, payload, @intCast(payload.len));
 }
 
-fn ackPayloadWithDelay(space: *const Space, delay: u64, payload: []u8) Error![]const u8 {
+fn ackPayloadWithDelayLimit(
+    space: *const Space,
+    delay: u64,
+    payload: []u8,
+    max_bytes: u32,
+) Error![]const u8 {
     if (space.range_count == 0) return error.NothingToAcknowledge;
 
     var scratch: [ack_range_scratch_len]u8 = undefined;
     var scratch_writer: Writer = .init(&scratch);
     const first = space.ranges[0];
+    const first_range = first.largest - first.smallest;
+    const fixed_header: usize = 1 +
+        varint.size(@intCast(first.largest)) +
+        varint.size(@intCast(delay)) +
+        varint.size(@intCast(first_range));
+    const limit = @min(@as(usize, max_bytes), payload.len);
+
     var previous_smallest = first.smallest;
+    var emitted_ranges: u64 = 0;
     var index: usize = 1;
     while (index < space.range_count) : (index += 1) {
         const range = space.ranges[index];
         assert(previous_smallest >= range.largest + 2);
-        // Each value is below 2^62, so eight bytes hold it and the scratch,
-        // sized for every pair at eight bytes, cannot run out.
-        varint.write(&scratch_writer, previous_smallest - range.largest - 2) catch unreachable;
-        varint.write(&scratch_writer, range.largest - range.smallest) catch unreachable;
+        const gap = previous_smallest - range.largest - 2;
+        const len = range.largest - range.smallest;
+        const next_count = emitted_ranges + 1;
+        const pair_bytes = varint.size(@intCast(gap)) + varint.size(@intCast(len));
+        const total_len = fixed_header + varint.size(@intCast(next_count)) + scratch_writer.pos + pair_bytes;
+        if (total_len > limit) break;
+        varint.write(&scratch_writer, gap) catch unreachable;
+        varint.write(&scratch_writer, len) catch unreachable;
         previous_smallest = range.smallest;
+        emitted_ranges = next_count;
     }
 
     const ack: frame.Ack = .{
         .largest = first.largest,
         .delay = delay,
-        .first_range = first.largest - first.smallest,
-        .range_count = space.range_count - 1,
+        .first_range = first_range,
+        .range_count = emitted_ranges,
         .bytes = scratch_writer.written(),
         .ecn = null,
     };
@@ -5668,7 +5712,7 @@ test "a full range table forgets the oldest range and only that" {
     var index: u64 = 0;
     while (index < range_capacity + 2) : (index += 1) conn.initial.?.record(index * 10);
 
-    try testing.expectEqual(@as(u8, range_capacity), conn.initial.?.range_count);
+    try testing.expectEqual(@as(u16, range_capacity), conn.initial.?.range_count);
     // §13.2.4 allows forgetting: the newest is kept and the oldest two are gone.
     try testing.expectEqual(@as(u64, (range_capacity + 1) * 10), conn.initial.?.ranges[0].largest);
     try testing.expectEqual(@as(u64, 20), conn.initial.?.ranges[range_capacity - 1].largest);
@@ -7153,7 +7197,7 @@ test "RFC 9000 §19.3, eight received ranges do not overflow the ACK path" {
 
     // Ranges wide enough that both the gap to the next one and the run length
     // need eight-byte varints: the widest ACK a full range table can produce.
-    const run: u64 = 1 << 56;
+    const run: u64 = 1 << 50;
     const spacing: u64 = 2 * run + 8;
     var index: usize = 0;
     while (index < range_capacity) : (index += 1) {
@@ -7191,6 +7235,17 @@ test "RFC 9000 §19.3, eight received ranges do not overflow the ACK path" {
     // And the same ACK still seals into a packet.
     var out: [ack_payload_len + 128]u8 = undefined;
     try testing.expect((try server.writeAck(.initial, &out, @intCast(out.len), 0)).? > 0);
+
+    // Under a tight max_payload cap, writeAck drops the oldest ACK ranges
+    // (§13.2.4) and still emits a valid ACK covering the newest ranges.
+    server.initial.?.acked_through = null;
+    var small_payload: [ack_payload_len]u8 = undefined;
+    const bounded = try ackPayloadWithDelayLimit(&server.initial.?, 0, &small_payload, 64);
+    try testing.expect(bounded.len <= 64);
+    var small_cursor: Cursor = .init(bounded);
+    const small_ack = (try frame.read(&small_cursor)).ack;
+    try testing.expectEqual(server.initial.?.ranges[0].largest, small_ack.largest);
+    try testing.expect(small_ack.range_count < range_capacity - 1);
 }
 
 test "RFC 9001 §4.9.2, a stub driver takes a client from Initial to 1-RTT" {

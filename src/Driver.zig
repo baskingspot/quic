@@ -1548,14 +1548,19 @@ fn onPacket(
     var is_highest_app_pn = false;
     if (opened.space == .app) {
         const pn = opened.packet_number;
-        const out_of_order = if (self.app_last_pn) |last| pn != last + 1 else false;
+        const forward_gap = if (self.app_last_pn) |last| pn > last + 1 else false;
         is_highest_app_pn = self.app_last_pn == null or pn > self.app_last_pn.?;
         if (is_highest_app_pn) {
             self.app_last_pn = pn;
         }
         if (opened.ack_eliciting) {
             self.app_ack_eliciting +|= 1;
-            if (out_of_order) self.app_ack_immediate = true;
+            // Send an immediate ACK on an isolated forward gap (single loss or
+            // PTO probe), but during sustained multi-gap reordering fall back
+            // to `ack_eliciting_threshold` to avoid an ACK-per-packet storm.
+            if (forward_gap and self.conn.app != null and self.conn.app.?.range_count <= 2) {
+                self.app_ack_immediate = true;
+            }
             if (self.app_ack_deadline == null) {
                 self.app_ack_deadline = now +| self.max_ack_delay;
             }
