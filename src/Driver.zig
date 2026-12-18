@@ -426,6 +426,8 @@ app_ack_eliciting: u8,
 ack_eliciting_threshold: u8,
 app_ack_immediate: bool,
 app_last_pn: ?u64,
+app_prev_rx_at: Duration,
+app_bulk_rx: u16,
 owe_control: u16,
 released_streams: u16,
 active_records: u16,
@@ -478,6 +480,8 @@ pub fn init(self: *Driver, options: Options) void {
         .ack_eliciting_threshold = options.ack_eliciting_threshold,
         .app_ack_immediate = false,
         .app_last_pn = null,
+        .app_prev_rx_at = 0,
+        .app_bulk_rx = 0,
         .owe_control = 0,
         .released_streams = 0,
         .active_records = 0,
@@ -540,6 +544,8 @@ pub fn reset(self: *Driver, loss: Conn.Loss) void {
     self.app_ack_eliciting = 0;
     self.app_ack_immediate = false;
     self.app_last_pn = null;
+    self.app_prev_rx_at = 0;
+    self.app_bulk_rx = 0;
     self.owe_control = 0;
     self.released_streams = 0;
     self.active_records = 0;
@@ -1561,9 +1567,16 @@ fn onPacket(
         }
         if (opened.ack_eliciting) {
             self.app_ack_eliciting +|= 1;
+            const burst_gap = @max(self.max_ack_delay *| 2, Recovery.ms(10));
+            if (self.app_prev_rx_at > 0 and now -| self.app_prev_rx_at <= burst_gap) {
+                self.app_bulk_rx +|= 1;
+            } else {
+                self.app_bulk_rx = 1;
+            }
+            self.app_prev_rx_at = now;
             // Send an immediate ACK on an isolated forward gap (single loss or
             // PTO probe), but during sustained multi-gap reordering fall back
-            // to `ack_eliciting_threshold` to avoid an ACK-per-packet storm.
+            // to `effectiveAckThreshold` to avoid an ACK-per-packet storm.
             if (forward_gap and self.conn.app != null and self.conn.app.?.range_count <= 2) {
                 self.app_ack_immediate = true;
             }
@@ -1955,9 +1968,20 @@ pub fn isEstablished(self: *const Driver) bool {
     };
 }
 
+/// Effective 1-RTT ACK packet threshold: keeps `ack_eliciting_threshold` (2)
+/// during startup and short request/response traffic, then steps up to 4
+/// during continuous bulk receives (matching `Pacer.min_burst_packets` so each
+/// 4-packet WAN micro-burst triggers an ACK without waiting for `max_ack_delay`).
+pub fn effectiveAckThreshold(self: *const Driver) u8 {
+    const base = self.ack_eliciting_threshold;
+    if (base > 2) return base;
+    if (self.app_bulk_rx >= 32) return 4;
+    return base;
+}
+
 pub fn appAckDue(self: *const Driver, now: Duration) bool {
     if (!self.conn.handshakeConfirmed()) return true;
-    if (self.app_ack_eliciting >= self.ack_eliciting_threshold) return true;
+    if (self.app_ack_eliciting >= self.effectiveAckThreshold()) return true;
     if (self.app_ack_immediate) return true;
     if (self.app_ack_deadline) |deadline| {
         if (now >= deadline) return true;
@@ -3999,4 +4023,37 @@ test "Driver: gap-opening packet triggers immediate ACK but late hole-fill does 
     try testing.expectEqual(@as(u8, 1), pair.server_driver.app_ack_eliciting);
     try testing.expect(!pair.server_driver.appAckDue(t0 + Recovery.ms(52)));
     try testing.expect(pair.server_driver.appAckDue(t0 + Recovery.ms(52) + pair.server_driver.max_ack_delay));
+}
+
+test "Driver: adaptive bulk ACK threshold stays 2 on startup and idle gaps, steps to 4 in bulk" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = Recovery.ms(1_000);
+    try pair.init(5_000, 2, t0);
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+
+    // Startup starts at threshold 2.
+    try testing.expectEqual(@as(u8, 2), pair.server_driver.effectiveAckThreshold());
+
+    // Simulate continuous bulk arrivals within 2 * max_ack_delay -> steps to 4 at 32.
+    var sc = pair.scratch();
+    var pkt: [TestPair.max_dg]u8 = undefined;
+    var ack_buf: [TestPair.max_dg]u8 = undefined;
+    var now = t0 + Recovery.ms(40);
+    for (0..32) |_| {
+        const len = try pair.client_driver.conn.writeFrames(.app, &.{0x01}, &pkt, .data(now));
+        pair.server_driver.feed(now, TestPair.client_addr, pkt[0..len], &sc);
+        while (try pair.server_driver.pollTransmit(now, &ack_buf, &sc)) |atx| {
+            pair.client_driver.feed(now, TestPair.server_addr, ack_buf[0..atx.len], &sc);
+        }
+        now += Recovery.ms(1);
+    }
+    try testing.expectEqual(@as(u8, 4), pair.server_driver.effectiveAckThreshold());
+
+    // After an idle gap (> max(2 * max_ack_delay, 10 ms)), threshold resets to 2.
+    now += Recovery.ms(100);
+    const len = try pair.client_driver.conn.writeFrames(.app, &.{0x01}, &pkt, .data(now));
+    pair.server_driver.feed(now, TestPair.client_addr, pkt[0..len], &sc);
+    try testing.expectEqual(@as(u8, 2), pair.server_driver.effectiveAckThreshold());
 }

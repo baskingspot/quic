@@ -38,8 +38,22 @@ pub const slow_start_gain_den: u64 = 1;
 /// loopback paths without throttling sub-millisecond LAN RTTs to 1 ms.
 pub const min_rtt: Duration = 10 * std.time.ns_per_us;
 
+/// Minimum packets accumulated before waking from an empty pacer on WAN paths
+/// (`srtt >= min_burst_rtt`), preserving GSO and receiver `recvmmsg` batching
+/// when congestion windows shrink under loss.
+pub const min_burst_packets: u64 = 4;
+
+/// Minimum per-packet pacing interval before micro-burst accumulation engages:
+/// fast lossless links (`< 100 us/pkt`) already drain back-to-back in full
+/// batches, while loss-shrunk windows (`>= 100 us/pkt`) group into 4-packet
+/// micro-bursts to preserve GSO and receiver `recvmmsg` batching.
+pub const min_burst_packet_interval: Duration = 100 * std.time.ns_per_us;
+
 max_datagram_size: u32,
 started: bool,
+/// True after a burst drains `tokens` below one datagram until `tokens`
+/// refills to `refillTarget`, creating bounded micro-bursts on WAN paths.
+refilling: bool,
 /// Upper bound on burst credit in bytes, matching RFC 9002 §7.2's initial
 /// window ceiling so a newly opened or newly woken sender never emits a
 /// giant burst.
@@ -64,6 +78,7 @@ pub fn init(max_datagram_size: u32) Pacer {
     return .{
         .max_datagram_size = max_datagram_size,
         .started = false,
+        .refilling = false,
         .max_burst = burst,
         .tokens = burst,
         .debt = 0,
@@ -133,6 +148,7 @@ pub fn refillWithGain(self: *Pacer, now: Duration, cwnd: u64, srtt: Duration, sl
     const rtt = effectiveRtt(srtt);
     if (self.debt == 0 and elapsed >= rtt) {
         self.tokens = cap;
+        self.refilling = false;
         self.last_send = now;
         return;
     }
@@ -155,6 +171,7 @@ pub fn refillWithGain(self: *Pacer, now: Duration, cwnd: u64, srtt: Duration, sl
         if (wide_earned >= @as(u128, self.debt) + @as(u128, cap)) {
             self.debt = 0;
             self.tokens = cap;
+            self.refilling = false;
             self.last_send = now;
             return;
         }
@@ -172,10 +189,14 @@ pub fn refillWithGain(self: *Pacer, now: Duration, cwnd: u64, srtt: Duration, sl
     self.debt = 0;
     if (self.tokens +| net >= cap) {
         self.tokens = cap;
+        self.refilling = false;
         self.last_send = now;
     } else {
         self.tokens += net;
         self.last_send += consumed_ns;
+        if (self.refilling and self.tokens >= self.refillTarget(cwnd, srtt, slow_start)) {
+            self.refilling = false;
+        }
     }
 }
 
@@ -194,9 +215,9 @@ pub fn nextSendAtWithGain(
 ) ?Duration {
     var probe = self.*;
     probe.refillWithGain(now, cwnd, srtt, slow_start);
-    const min_send = probe.minSendBytes(cwnd);
-    if (probe.tokens >= min_send) return null;
-    return probe.rawDeadline(cwnd, srtt, slow_start, min_send);
+    const threshold = probe.sendThreshold(cwnd, srtt, slow_start);
+    if (probe.tokens >= threshold) return null;
+    return probe.rawDeadline(cwnd, srtt, slow_start, threshold);
 }
 
 /// Pending pacing deadline without consulting a current timestamp, for
@@ -206,13 +227,28 @@ pub fn deadline(self: *const Pacer, cwnd: u64, srtt: Duration) ?Duration {
 }
 
 pub fn deadlineWithGain(self: *const Pacer, cwnd: u64, srtt: Duration, slow_start: bool) ?Duration {
-    const min_send = self.minSendBytes(cwnd);
-    if (self.tokens >= min_send) return null;
-    return self.rawDeadline(cwnd, srtt, slow_start, min_send);
+    const threshold = self.sendThreshold(cwnd, srtt, slow_start);
+    if (self.tokens >= threshold) return null;
+    return self.rawDeadline(cwnd, srtt, slow_start, threshold);
 }
 
 fn minSendBytes(self: *const Pacer, cwnd: u64) u64 {
     return @min(@as(u64, self.max_datagram_size), self.burstCap(cwnd));
+}
+
+fn refillTarget(self: *const Pacer, cwnd: u64, srtt: Duration, slow_start: bool) u64 {
+    const min_send = self.minSendBytes(cwnd);
+    if (slow_start or srtt < 2 * std.time.ns_per_ms) return min_send;
+    if (packetIntervalWithGain(min_send, cwnd, srtt, false) < min_burst_packet_interval) {
+        return min_send;
+    }
+    const target = min_burst_packets * @as(u64, self.max_datagram_size);
+    const cwnd_share = @max(cwnd / 4, min_send);
+    return @max(min_send, @min(target, @min(self.burstCap(cwnd), cwnd_share)));
+}
+
+fn sendThreshold(self: *const Pacer, cwnd: u64, srtt: Duration, slow_start: bool) u64 {
+    return if (self.refilling) self.refillTarget(cwnd, srtt, slow_start) else self.minSendBytes(cwnd);
 }
 
 fn rawDeadline(
@@ -257,6 +293,9 @@ pub fn onPacketSentWithGain(
         self.tokens = 0;
         self.debt +|= overspend;
         self.last_send = now;
+    }
+    if (self.tokens < self.minSendBytes(cwnd)) {
+        self.refilling = true;
     }
 }
 
@@ -329,9 +368,44 @@ test "RFC 9002 §7.7, overspend carries debt into next send interval" {
     try testing.expectEqual(@as(u64, 0), pacer.tokens);
     try testing.expectEqual(@as(u64, 780), pacer.debt);
 
+    // At 64 KB cwnd and 10 ms RTT (160 us/pkt >= 100 us), micro-burst refill
+    // accumulates 4 datagrams plus the carried 780-byte debt.
     const due = pacer.nextSendAt(t0, cwnd, srtt).?;
-    try testing.expectEqual(t0 + packetInterval(1280 + 780, cwnd, srtt), due);
+    try testing.expectEqual(t0 + packetInterval(4 * 1280 + 780, cwnd, srtt), due);
     try testing.expectEqual(@as(?Duration, null), pacer.nextSendAt(due, cwnd, srtt));
+}
+
+test "RFC 9002 §7.7, WAN micro-burst refill drains 4 packets and skips LAN/fast/slow-start paths" {
+    var pacer: Pacer = .init(1280);
+    const cwnd: u64 = 64_000;
+    const wan_rtt = Recovery.ms(20);
+    const t0: Duration = 2_000_000_000;
+
+    // Drain initial burst (10 packets) -> enters refilling hysteresis.
+    for (0..10) |_| pacer.onPacketSent(t0, 1280, cwnd, wan_rtt);
+    try testing.expect(pacer.refilling);
+
+    // Slow-start and sub-2ms LAN RTT still refill 1 packet at a time.
+    const ss_due = pacer.nextSendAtWithGain(t0, cwnd, wan_rtt, true).?;
+    try testing.expectEqual(t0 + packetIntervalWithGain(1280, cwnd, wan_rtt, true), ss_due);
+    const lan_due = pacer.nextSendAt(t0, cwnd, Recovery.ms(1)).?;
+    try testing.expectEqual(t0 + packetInterval(1280, cwnd, Recovery.ms(1)), lan_due);
+
+    // In WAN congestion avoidance (320 us/pkt >= 100 us), refills 4 datagrams.
+    const due = pacer.nextSendAt(t0, cwnd, wan_rtt).?;
+    try testing.expectEqual(t0 + packetInterval(4 * 1280, cwnd, wan_rtt), due);
+    try testing.expect(pacer.nextSendAt(due - 1, cwnd, wan_rtt) != null);
+    try testing.expectEqual(@as(?Duration, null), pacer.nextSendAt(due, cwnd, wan_rtt));
+
+    // All 4 packets drain back-to-back at `due`, then the 5th waits for the next 4-pkt burst.
+    pacer.refill(due, cwnd, wan_rtt);
+    try testing.expect(!pacer.refilling);
+    for (0..4) |_| {
+        try testing.expectEqual(@as(?Duration, null), pacer.nextSendAt(due, cwnd, wan_rtt));
+        pacer.onPacketSent(due, 1280, cwnd, wan_rtt);
+    }
+    try testing.expect(pacer.refilling);
+    try testing.expect(pacer.nextSendAt(due, cwnd, wan_rtt) != null);
 }
 
 // RFC 9002 §7.7 — sub-millisecond RTTs pace at the measured RTT (down to
