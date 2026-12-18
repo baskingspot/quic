@@ -753,14 +753,16 @@ fn feedDatagram(
         // loss cutback, the peer must have received the original flight
         // (reordered, not lost); undo the false cutback before 1-RTT starts.
         if (!prev_hs_done and self.conn.handshake_done and
-            self.congestion.undo.lost_packets > 0 and
-            self.recovery.shared.rtt.first and
-            now < self.congestion.undo.cutback_at +| self.recovery.shared.rtt.min_rtt)
+            self.recovery.shared.rtt.first)
         {
-            scratch.events.clear();
-            self.recovery.shared.resolveSpuriousHandshake(scratch.events);
-            for (scratch.events.spuriousLossTimes()) |sent_time| {
-                _ = self.congestion.onSpuriousLoss(sent_time);
+            if (self.congestion.pendingUndoAt()) |cutback_at| {
+                if (now < cutback_at +| self.recovery.shared.rtt.min_rtt) {
+                    scratch.events.clear();
+                    self.recovery.shared.resolveSpuriousHandshake(scratch.events);
+                    for (scratch.events.spuriousLosses()) |sp| {
+                        _ = self.congestion.onSpuriousLossEpisode(sp.episode_id, sp.time_sent, sp.count);
+                    }
+                }
             }
         }
         if (self.phase == .closing or self.phase == .closed) return;
@@ -1630,8 +1632,8 @@ fn onPacket(
     }
     try self.onAcked(opened.space, now, scratch.events.ackedPackets());
     self.onLost(opened.space, now, scratch.events);
-    for (scratch.events.spuriousLossTimes()) |sent_time| {
-        _ = self.congestion.onSpuriousLoss(sent_time);
+    for (scratch.events.spuriousLosses()) |sp| {
+        _ = self.congestion.onSpuriousLossEpisode(sp.episode_id, sp.time_sent, sp.count);
     }
     for (opened.streams) |event| self.onStreamEvent(event);
     for (opened.frames) |value| switch (value) {
@@ -1851,13 +1853,14 @@ fn onLost(self: *Driver, id: Conn.SpaceId, now: Duration, events: *const Recover
         }
     }
     if (lost_bytes > 0) {
-        _ = self.congestion.onPacketsLostCounted(
+        const loss = self.congestion.onPacketsLostCounted(
             lost_bytes,
             @max(lost_count, 1),
             events.largest_lost_sent_time,
             now,
             events.persistent_congestion,
         );
+        self.recovery.shared.tagLostEpisode(loss.episode_id);
     }
     if (id != .app) {
         self.queueReplay(id);

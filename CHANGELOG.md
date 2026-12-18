@@ -7,6 +7,19 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- Coalesced lost-packet range history and stacked congestion undo for large or
+  back-to-back spurious loss waves:
+  - `Recovery` tracks up to 64 coalesced `LostRange` intervals tagged by
+    congestion `episode_id` instead of 128 per-packet slots (reducing
+    `Recovery` memory by 512 B while tracking arbitrarily large >128-packet
+    false-loss waves and splitting cleanly when any single packet is genuinely
+    lost). `tagLostEpisode` coalesces single-packet loss-timer ticks across
+    calls inside the same recovery episode, and the `reordering_delay_floor`
+    cap uses `ptoBase() + max_ack_delay` so `loss_time <= PTO`.
+  - `Congestion` keeps a 4-deep `undo_stack` keyed by `episode_id` so
+    back-to-back spurious loss episodes within one RTT cascade-pop cleanly back
+    to the pre-cutback window and slow-start state once all episodes clear,
+    while any real loss blocks unwinding past it.
 - Raise WAN micro-burst pacing floor to 8 datagrams and retain an absolute
   reordering-delay floor on confirmed spurious losses: `Pacer.min_burst_packets`
   increases from 4 to 8 (still capped by `cwnd / 4` and `burstCap`, gated to

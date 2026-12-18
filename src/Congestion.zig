@@ -62,11 +62,20 @@ pub const Loss = struct {
     /// loss that began it. A packet whose send time is at or before it is inside
     /// the period. Null when no loss has been reported.
     recovery_start: ?Duration = null,
+    /// Identifier of the undoable cutback episode these lost packets belong to,
+    /// or `0` when the loss is not undoable (such as persistent congestion).
+    episode_id: u32,
 };
 
-/// Saved window state from the most recent loss cutback so spurious losses
-/// discovered later can restore the window and slow-start state.
+/// Depth of saved recent loss-cutback episodes so back-to-back spurious loss
+/// episodes within one RTT do not overwrite an earlier episode's undo state
+/// before its delayed ACKs arrive.
+const undo_capacity: usize = 4;
+
+/// Saved window state from a recent loss cutback so spurious losses discovered
+/// later can restore the window and slow-start state.
 const UndoState = struct {
+    episode_id: u32 = 0,
     window: u64 = 0,
     ssthresh: u64 = 0,
     residue: u64 = 0,
@@ -105,8 +114,11 @@ w_est_residue: u64,
 epoch_start: ?Duration,
 k_ns: Duration,
 last_active: Duration,
-/// Retained after recovery ends because spurious-loss ACKs may arrive later.
-undo: UndoState,
+/// Retained after recovery ends because spurious-loss ACKs may arrive later,
+/// and multiple episodes can overlap within one RTT under heavy reordering.
+undo_stack: [undo_capacity]UndoState,
+undo_len: u8,
+next_episode_id: u32,
 
 /// A NewReno controller for a path with this maximum datagram size.
 pub fn init(max_datagram_size: u32) Congestion {
@@ -141,8 +153,17 @@ pub fn initWith(max_datagram_size: u32, algorithm: Algorithm) Congestion {
         .epoch_start = null,
         .k_ns = 0,
         .last_active = 0,
-        .undo = .{},
+        .undo_stack = @splat(.{}),
+        .undo_len = 0,
+        .next_episode_id = 1,
     };
+}
+
+/// Detection time of the most recent pending undoable cutback, or null.
+pub fn pendingUndoAt(self: *const Congestion) ?Duration {
+    if (self.undo_len == 0) return null;
+    const top = self.undo_stack[self.undo_len - 1];
+    return if (top.lost_packets > 0) top.cutback_at else null;
 }
 
 /// §7.2: the floor the window may be reduced to.
@@ -322,21 +343,35 @@ pub fn onPacketsLostCounted(
 
     if (self.recovery_start) |start| {
         if (largest_lost_sent_time <= start) {
-            if (self.undo.lost_packets > 0) {
-                const after_prev = self.undo.prev_recovery_start == null or
-                    largest_lost_sent_time > self.undo.prev_recovery_start.?;
-                if (after_prev) self.undo.lost_packets +|= lost_packets;
+            var ep_id: u32 = 0;
+            if (self.undo_len > 0) {
+                const top = &self.undo_stack[self.undo_len - 1];
+                const after_prev = top.prev_recovery_start == null or
+                    largest_lost_sent_time > top.prev_recovery_start.?;
+                if (after_prev) {
+                    top.lost_packets +|= lost_packets;
+                    ep_id = top.episode_id;
+                }
             }
             // §7.3.2: during a recovery period the window does not change in
             // response to new losses.
-            return .{ .reduced = false, .recovery_start = start };
+            return .{ .reduced = false, .recovery_start = start, .episode_id = ep_id };
         }
     }
 
+    var ep_id: u32 = 0;
     if (persistent) {
-        self.undo = .{};
+        self.undo_len = 0;
     } else {
-        self.undo = .{
+        ep_id = self.next_episode_id;
+        self.next_episode_id +%= 1;
+        if (self.next_episode_id == 0) self.next_episode_id = 1;
+        if (self.undo_len == undo_capacity) {
+            @memmove(self.undo_stack[0 .. undo_capacity - 1], self.undo_stack[1..undo_capacity]);
+            self.undo_len = undo_capacity - 1;
+        }
+        self.undo_stack[self.undo_len] = .{
+            .episode_id = ep_id,
             .window = self.window,
             .ssthresh = self.ssthresh,
             .residue = self.residue,
@@ -350,6 +385,7 @@ pub fn onPacketsLostCounted(
             .cutback_at = now,
             .lost_packets = lost_packets,
         };
+        self.undo_len += 1;
     }
 
     switch (self.algorithm) {
@@ -397,35 +433,67 @@ pub fn onPacketsLostCounted(
         }
     }
 
-    return .{ .reduced = true, .recovery_start = self.recovery_start };
+    return .{ .reduced = true, .recovery_start = self.recovery_start, .episode_id = ep_id };
 }
 
 /// Report that a previously declared-lost packet was acknowledged late
 /// (reordered, not lost). Restores the pre-cutback window once every packet
 /// lost in that cutback episode has been accounted for as spurious.
 pub fn onSpuriousLoss(self: *Congestion, sent_time: Duration) bool {
-    if (self.undo.lost_packets == 0) return false;
-    if (sent_time > self.undo.cutback_at) return false;
-    if (self.undo.prev_recovery_start) |prev| {
-        if (sent_time <= prev) return false;
-    }
-    self.undo.lost_packets -= 1;
-    if (self.undo.lost_packets > 0) return false;
+    return self.onSpuriousLossEpisode(0, sent_time, 1);
+}
 
-    const saved = self.undo;
-    self.undo = .{};
-    if (self.window > saved.window) return false;
-    self.window = saved.window;
-    self.ssthresh = saved.ssthresh;
-    self.residue = saved.residue;
-    self.w_max = saved.w_max;
-    self.w_last_max = saved.w_last_max;
-    self.w_est = saved.w_est;
-    self.w_est_residue = saved.w_est_residue;
-    self.epoch_start = saved.epoch_start;
-    self.k_ns = saved.k_ns;
-    self.recovery_start = saved.prev_recovery_start;
-    return true;
+/// Like `onSpuriousLoss`, accounting for a coalesced batch of `count` spurious
+/// packets matched by exact `episode_id` (falling back to `sent_time` when
+/// `episode_id == 0`) and cascading undo across contiguous cleared episodes on
+/// top of `undo_stack`.
+pub fn onSpuriousLossEpisode(
+    self: *Congestion,
+    episode_id: u32,
+    sent_time: Duration,
+    count: u32,
+) bool {
+    if (self.undo_len == 0 or count == 0) return false;
+    var idx: usize = self.undo_len;
+    var matched = false;
+    while (idx > 0) {
+        idx -= 1;
+        const slot = &self.undo_stack[idx];
+        if (episode_id != 0) {
+            if (slot.episode_id != episode_id) continue;
+        } else {
+            if (sent_time > slot.cutback_at) break;
+            if (slot.prev_recovery_start) |prev| {
+                if (sent_time <= prev) continue;
+            }
+        }
+        slot.lost_packets -|= count;
+        matched = true;
+        break;
+    }
+    if (!matched) return false;
+
+    // Cascade-pop cleared episodes from the top of the stack. Any uncleared
+    // episode above an earlier cleared one blocks unwinding past a real loss.
+    var restored = false;
+    while (self.undo_len > 0 and self.undo_stack[self.undo_len - 1].lost_packets == 0) {
+        self.undo_len -= 1;
+        const saved = self.undo_stack[self.undo_len];
+        if (self.window <= saved.window or self.ssthresh < saved.ssthresh) {
+            if (self.window < saved.window) self.window = saved.window;
+            self.ssthresh = saved.ssthresh;
+            self.residue = saved.residue;
+            self.w_max = saved.w_max;
+            self.w_last_max = saved.w_last_max;
+            self.w_est = saved.w_est;
+            self.w_est_residue = saved.w_est_residue;
+            self.epoch_start = saved.epoch_start;
+            self.k_ns = saved.k_ns;
+            self.recovery_start = saved.prev_recovery_start;
+            restored = true;
+        }
+    }
+    return restored;
 }
 
 test "RFC 9002 §7.2, the initial window and the floor" {
@@ -711,4 +779,44 @@ test "RFC 9438 CUBIC, 0.7x decrease, fast convergence, cubic/Reno growth, idle s
     _ = cc.onPacketsLostCounted(1200, 1, t + ms(200), t + ms(300), true);
     try testing.expectEqual(cc.minimumWindow(), cc.window);
     try testing.expectEqual(@as(u64, 0), cc.w_max);
+}
+
+test "Congestion: stacked undo restores slow start across back-to-back spurious episodes" {
+    const ms = Recovery.ms;
+    var cc: Congestion = .initCubic(1200);
+    cc.window = 20_000;
+
+    // Episode 1 at t=126 cuts cwnd 20_000 -> 14_000 and exits slow start.
+    const ep1 = cc.onPacketsLostCounted(5 * 1200, 5, ms(110), ms(126), false);
+    try testing.expect(ep1.reduced);
+    try testing.expect(ep1.episode_id != 0);
+    try testing.expect(!cc.inSlowStart());
+
+    // Episode 2 at t=144 (before ep1's delayed ACKs arrive) cuts 14_000 -> 9_800.
+    const ep2 = cc.onPacketsLostCounted(3 * 1200, 3, ms(130), ms(144), false);
+    try testing.expect(ep2.reduced);
+    try testing.expect(ep2.episode_id != ep1.episode_id);
+    const ep2_more = cc.onPacketsLostCounted(2 * 1200, 2, ms(131), ms(145), false);
+    try testing.expect(!ep2_more.reduced);
+    try testing.expectEqual(ep2.episode_id, ep2_more.episode_id);
+    try testing.expectEqual(@as(u8, 2), cc.undo_len);
+
+    // If ep1 clears first while ep2 is still pending, ep1 stays stacked and
+    // does not unwind past ep2.
+    try testing.expect(!cc.onSpuriousLossEpisode(ep1.episode_id, ms(110), 5));
+    try testing.expectEqual(@as(u64, 9_800), cc.window);
+    try testing.expectEqual(@as(u8, 2), cc.undo_len);
+
+    // Once ep2 clears, both episodes cascade-pop and slow start restores fully.
+    try testing.expect(cc.onSpuriousLossEpisode(ep2.episode_id, ms(131), 5));
+    try testing.expectEqual(@as(u64, 20_000), cc.window);
+    try testing.expect(cc.inSlowStart());
+    try testing.expectEqual(@as(u8, 0), cc.undo_len);
+
+    // Verify a real loss in a newer episode blocks unwinding an earlier spurious one.
+    const e_a = cc.onPacketsLostCounted(1200, 1, ms(200), ms(220), false);
+    const e_b = cc.onPacketsLostCounted(2400, 2, ms(230), ms(250), false);
+    try testing.expect(!cc.onSpuriousLossEpisode(e_a.episode_id, ms(200), 1));
+    try testing.expect(!cc.onSpuriousLossEpisode(e_b.episode_id, ms(230), 1)); // 1 real loss remains
+    try testing.expect(!cc.inSlowStart());
 }
