@@ -71,11 +71,7 @@ last_send: Duration,
 pub fn init(max_datagram_size: u32) Pacer {
     assert(max_datagram_size > 0);
     assert(max_datagram_size <= Congestion.max_datagram_size_limit);
-    const mds: u64 = max_datagram_size;
-    const burst = @min(
-        max_burst_packets * mds,
-        @max(Congestion.initial_window_bytes, Congestion.minimum_window_packets * mds),
-    );
+    const burst = initialBurst(max_datagram_size);
     return .{
         .max_datagram_size = max_datagram_size,
         .started = false,
@@ -85,6 +81,24 @@ pub fn init(max_datagram_size: u32) Pacer {
         .debt = 0,
         .last_send = 0,
     };
+}
+
+fn initialBurst(max_datagram_size: u32) u64 {
+    const mds: u64 = max_datagram_size;
+    return @min(
+        max_burst_packets * mds,
+        @max(Congestion.initial_window_bytes, Congestion.minimum_window_packets * mds),
+    );
+}
+
+/// Follow a lowered maximum datagram size (RFC 9000 §18.2): the burst ceiling is
+/// recomputed for it and any tokens above the new ceiling are dropped.
+pub fn setMaxDatagramSize(self: *Pacer, max_datagram_size: u32) void {
+    assert(max_datagram_size > 0);
+    assert(max_datagram_size <= Congestion.max_datagram_size_limit);
+    self.max_datagram_size = max_datagram_size;
+    self.max_burst = initialBurst(max_datagram_size);
+    self.tokens = @min(self.tokens, self.max_burst);
 }
 
 /// Effective burst ceiling for the current congestion window and path regime.
@@ -478,4 +492,15 @@ test "RFC 9002 §7.7, sub-millisecond RTT and slow-start gain pace faster withou
     try testing.expectEqual(t0 + ss_interval, due);
     try testing.expect(pacer.nextSendAtWithGain(due - 1, cwnd, lan_rtt, true) != null);
     try testing.expectEqual(@as(?Duration, null), pacer.nextSendAtWithGain(due, cwnd, lan_rtt, true));
+}
+
+// RFC 9000 §18.2: a lowered datagram size lowers the burst ceiling, and tokens
+// above it are dropped.
+test "RFC 9002 §7.7, a lowered datagram size shrinks the burst ceiling and tokens" {
+    var pacer = Pacer.init(1452);
+    try testing.expectEqual(@as(u64, 10 * 1452), pacer.max_burst);
+    pacer.setMaxDatagramSize(1280);
+    try testing.expectEqual(@as(u32, 1280), pacer.max_datagram_size);
+    try testing.expectEqual(@as(u64, 10 * 1280), pacer.max_burst);
+    try testing.expectEqual(@as(u64, 10 * 1280), pacer.tokens);
 }

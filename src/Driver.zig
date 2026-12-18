@@ -53,6 +53,10 @@ pub const Duration = Conn.Duration;
 /// overhead.
 pub const id_len = 8;
 
+/// The most bytes of a caller-chosen prefix `Options.cid_prefix` can put at the
+/// front of each connection ID this driver issues.
+pub const max_cid_prefix: usize = 4;
+
 /// §17.2: the widest connection ID a peer may ask this endpoint to send back.
 const max_peer_id_len = 20;
 
@@ -293,12 +297,17 @@ pub const Scratch = struct {
 };
 
 /// Per-connection storage owned by the caller.
+// ast-grep-ignore: public-struct-field-default -- `events` is optional: empty keeps the inline queue
 pub const Storage = struct {
     streams: []Conn.Stream,
     stream_slots: []StreamTable.Slot,
     slots: []Slot,
     records: []Record,
     max_datagram: u32,
+    /// Optional caller-owned queue behind `pollEvent`. Empty keeps the inline
+    /// `event_queue_capacity` entries; a longer slice absorbs a larger burst of
+    /// events between polls before `takeEventsOverflowed` reports a drop.
+    events: []Event = &.{},
 };
 
 // ast-grep-ignore: public-struct-field-default -- options bag: callers override individual knobs
@@ -321,37 +330,58 @@ pub const Options = struct {
     congestion: Congestion.Algorithm = .cubic,
     pool: ?Pool,
     peer_streams: Conn.StreamLimits,
+    /// Bytes every connection ID this driver issues via `NEW_CONNECTION_ID`
+    /// begins with, so a router in front of many endpoints can pick the owner
+    /// from the first bytes of a short header (RFC 9000 §5.1). Only the first
+    /// `cid_prefix_len` bytes count; the rest of the ID stays keyed and
+    /// unpredictable. The connection ID from the handshake (sequence 0) is the
+    /// caller's and is not rewritten.
+    cid_prefix: [max_cid_prefix]u8 = @splat(0),
+    cid_prefix_len: u8 = 0,
 };
 
-const event_queue_capacity = 16;
+/// Events the driver queues inline when `Storage.events` is empty.
+const event_queue_capacity = 64;
 
 const EventQueue = struct {
-    items: [event_queue_capacity]Event,
-    head: u8,
-    len: u8,
+    /// The caller's queue, or empty to use `inline_items`.
+    external: []Event,
+    inline_items: [event_queue_capacity]Event,
+    head: u32,
+    len: u32,
     overflowed: bool,
 
-    const empty: EventQueue = .{
-        .items = undefined,
-        .head = 0,
-        .len = 0,
-        .overflowed = false,
-    };
+    fn init(external: []Event) EventQueue {
+        assert(external.len <= math.maxInt(u32));
+        return .{
+            .external = external,
+            .inline_items = undefined,
+            .head = 0,
+            .len = 0,
+            .overflowed = false,
+        };
+    }
+
+    fn items(self: *EventQueue) []Event {
+        return if (self.external.len > 0) self.external else &self.inline_items;
+    }
 
     fn push(self: *EventQueue, event: Event) void {
-        if (self.len == event_queue_capacity) {
+        const buffer = self.items();
+        if (self.len == buffer.len) {
             self.overflowed = true;
             return;
         }
-        const tail = (@as(usize, self.head) + self.len) % event_queue_capacity;
-        self.items[tail] = event;
+        const tail = (@as(usize, self.head) + self.len) % buffer.len;
+        buffer[tail] = event;
         self.len += 1;
     }
 
     fn pop(self: *EventQueue) ?Event {
         if (self.len == 0) return null;
-        const item = self.items[self.head];
-        self.head = @intCast((@as(usize, self.head) + 1) % event_queue_capacity);
+        const buffer = self.items();
+        const item = buffer[self.head];
+        self.head = @intCast((@as(usize, self.head) + 1) % buffer.len);
         self.len -= 1;
         return item;
     }
@@ -450,6 +480,13 @@ early_hs_buf: [max_early_hs_packets][max_early_hs_bytes]u8,
 early_hs_lens: [max_early_hs_packets]u16,
 early_hs_count: u8,
 events: EventQueue,
+/// RFC 9000 §18.2: the datagram size this driver sends, `storage.max_datagram`
+/// until the peer's `max_udp_payload_size` says less.
+effective_max_datagram: u32,
+/// Where the next packet's stream scan starts, so no stream is always first.
+send_rr_cursor: usize,
+cid_prefix: [max_cid_prefix]u8,
+cid_prefix_len: u8,
 
 /// Initialize in place. `recovery` borrows `self.recovery_spaces`, so `Driver`
 /// must not be moved after `init` or `begin`.
@@ -458,6 +495,7 @@ pub fn init(self: *Driver, options: Options) void {
     assert(storage.records.len > 0);
     assert(storage.max_datagram > packet_overhead);
     assert(storage.streams.len == storage.slots.len);
+    assert(options.cid_prefix_len <= max_cid_prefix);
     for (storage.slots) |*slot| slot.* = Slot.empty;
     for (storage.records) |*record| record.* = Record.empty;
     self.* = .{
@@ -504,7 +542,11 @@ pub fn init(self: *Driver, options: Options) void {
         .early_hs_buf = undefined,
         .early_hs_lens = @splat(0),
         .early_hs_count = 0,
-        .events = EventQueue.empty,
+        .events = .init(storage.events),
+        .effective_max_datagram = storage.max_datagram,
+        .send_rr_cursor = 0,
+        .cid_prefix = options.cid_prefix,
+        .cid_prefix_len = options.cid_prefix_len,
     };
     self.recovery = .init(options.loss.shared, &self.recovery_spaces);
 }
@@ -570,6 +612,8 @@ pub fn reset(self: *Driver, loss: Conn.Loss) void {
     self.recovery = .init(loss.shared, &self.recovery_spaces);
     self.congestion = .initWith(self.storage.max_datagram, self.congestion.algorithm);
     self.pacer = .init(self.storage.max_datagram);
+    self.effective_max_datagram = self.storage.max_datagram;
+    self.send_rr_cursor = 0;
 }
 
 /// Start a connection at monotonic time `now`. For a server, `first` is the
@@ -583,8 +627,11 @@ pub fn begin(
 ) void {
     assert(self.phase == .idle);
     assert(scratch.scratch.len >= initial_payload_floor);
+    assert(self.cid_prefix_len == 0 or self.cid_prefix_len < config.source_connection_id.len);
     self.conn.* = .init(config);
     self.phase = .handshaking;
+    self.effective_max_datagram = self.storage.max_datagram;
+    self.send_rr_cursor = 0;
     self.received_at = now;
     self.keepalive_sent_at = 0;
     self.keepalive_owed = false;
@@ -691,6 +738,7 @@ pub fn feed(
         }
     }
 
+    self.syncPeerDatagramLimit();
     if (self.conn.peer_max_streams.bidi > prev_bidi_credit) {
         self.events.push(.{ .stream_credit = .bidi });
     }
@@ -704,6 +752,23 @@ pub fn feed(
         self.congestion.inSlowStart(),
     );
     self.settle(prev_streams);
+}
+
+/// RFC 9000 §18.2: "max_udp_payload_size ... limits the size of UDP payloads
+/// that the endpoint is willing to receive", so no datagram this driver sends
+/// may exceed the peer's value. §14.1's 1,200-byte floor still applies, and
+/// `storage.max_datagram` still caps it from above. The congestion window and
+/// pacer follow, because both are sized in datagrams.
+fn syncPeerDatagramLimit(self: *Driver) void {
+    const peer = self.conn.peer orelse return;
+    const advertised: u32 = @intCast(@min(peer.max_udp_payload_size, math.maxInt(u32)));
+    // A caller whose own buffer is under the floor keeps it: the floor is for
+    // the peer's advertisement, not a licence to outgrow `max_datagram`.
+    const clamped = @min(self.storage.max_datagram, @max(Conn.min_initial_datagram, advertised));
+    if (clamped == self.effective_max_datagram) return;
+    self.effective_max_datagram = clamped;
+    self.congestion.setMaxDatagramSize(clamped);
+    self.pacer.setMaxDatagramSize(clamped);
 }
 
 fn feedDatagram(
@@ -812,7 +877,7 @@ pub fn pollTransmit(
     scratch: *Scratch,
 ) TransmitError!?Transmit {
     if (out.len < self.storage.max_datagram) return error.BufferTooSmall;
-    const buf = out[0..self.storage.max_datagram];
+    const buf = out[0..self.effective_max_datagram];
 
     if (self.phase == .idle or self.phase == .closed) return null;
     if (self.phase == .closing) return self.emitPendingClose(now, buf, scratch);
@@ -1348,9 +1413,15 @@ fn checkPacerReady(
     }
 }
 
+/// Whether any stream has something to send, looking from the round-robin
+/// cursor so a busy connection answers at the first stream it asks.
 fn hasStreamOffer(self: *const Driver, out_len: usize) bool {
     if (!self.sentHasRoom(.app)) return false;
-    for (self.conn.stream_table.iterator()) |slot| {
+    const active = self.conn.stream_table.iterator();
+    if (active.len == 0) return false;
+    const start = self.send_rr_cursor % active.len;
+    for (0..active.len) |step| {
+        const slot = &active[(start + step) % active.len];
         const send = slot.send orelse continue;
         if (send.peekSegment(@intCast(out_len)) != null) return true;
     }
@@ -1533,11 +1604,20 @@ fn pollStreamPacket(
     scratch: *Scratch,
 ) Failure!?u32 {
     if (!self.sentHasRoom(.app)) return null;
+    // RFC 9000 §2.3 leaves stream scheduling to the sender but asks that it
+    // not starve one stream for another. Offer streams in a ring from the
+    // cursor, and stop once a packet could not use more: each offer asks for a
+    // whole packet, so the first one usually fills it alone.
+    const active = self.conn.stream_table.iterator();
+    if (active.len == 0) return null;
+    const wanted = @min(scratch.offers.len, Conn.stream_frames_per_packet * 2);
+    const start = self.send_rr_cursor % active.len;
     var count: usize = 0;
-    for (self.conn.stream_table.iterator()) |slot| {
+    for (0..active.len) |step| {
+        if (count == wanted) break;
+        const slot = &active[(start + step) % active.len];
         const send = slot.send orelse continue;
         if (send.peekSegment(@intCast(out.len)) == null) continue;
-        if (count >= scratch.offers.len) break;
         scratch.offers[count] = .{ .stream_id = slot.id, .length = @intCast(out.len) };
         count += 1;
     }
@@ -1551,6 +1631,13 @@ fn pollStreamPacket(
         .now = now,
     })) orelse return null;
     self.notePacedSend(now, pkt.length);
+
+    // Resume just past the last stream the packet touched. Frames are written
+    // in offer order, so that is the last frame's stream.
+    assert(pkt.frames.len > 0);
+    const last = self.conn.stream_table.get(pkt.frames[pkt.frames.len - 1].stream_id).?;
+    const last_index = (@intFromPtr(last) - @intFromPtr(active.ptr)) / @sizeOf(StreamTable.Slot);
+    self.send_rr_cursor = last_index + 1;
     return pkt.length;
 }
 
@@ -1689,8 +1776,8 @@ fn onPeerAddressChange(
     // RFC 9000 §9.3.3: retain cwnd/RTT on NAT port rebinding (same IP); reset
     // congestion state when the IP address changes.
     if (!same_ip) {
-        self.congestion = .initWith(self.storage.max_datagram, self.congestion.algorithm);
-        self.pacer = .init(self.storage.max_datagram);
+        self.congestion = .initWith(self.effective_max_datagram, self.congestion.algorithm);
+        self.pacer = .init(self.effective_max_datagram);
     }
 
     // Returning to the already-validated previous peer completes validation.
@@ -1743,7 +1830,7 @@ fn shortHeaderOverhead(self: *const Driver) u32 {
 
 fn pathFrameCap(self: *const Driver, budget: ?u64) u32 {
     const overhead: u64 = self.shortHeaderOverhead();
-    const packet_room: u64 = @as(u64, self.storage.max_datagram) -| overhead;
+    const packet_room: u64 = @as(u64, self.effective_max_datagram) -| overhead;
     const limit = if (budget) |remaining| @min(remaining -| overhead, packet_room) else packet_room;
     return @intCast(@min(limit, math.maxInt(u32)));
 }
@@ -1998,6 +2085,11 @@ fn deriveLocalCid(self: *const Driver, sequence: u64, cid_out: []u8, token_out: 
         const take = @min(digest.len, cid_out.len - offset);
         @memcpy(cid_out[offset..][0..take], digest[0..take]);
         offset += take;
+    }
+    if (self.cid_prefix_len > 0) {
+        assert(self.cid_prefix_len <= max_cid_prefix);
+        assert(self.cid_prefix_len < cid_out.len);
+        @memcpy(cid_out[0..self.cid_prefix_len], self.cid_prefix[0..self.cid_prefix_len]);
     }
     inline for (0..2) |half| {
         var mac = std.crypto.auth.siphash.SipHash64(2, 4).init(&key);
@@ -2342,7 +2434,7 @@ pub fn effectiveAmplificationBudget(self: *const Driver) ?u64 {
 }
 
 pub fn payloadCap(self: *const Driver) u32 {
-    return capFor(self.effectiveAmplificationBudget(), self.storage.max_datagram);
+    return capFor(self.effectiveAmplificationBudget(), self.effective_max_datagram);
 }
 
 /// Payload cap for congestion-controlled packets: the smaller of the
@@ -2350,7 +2442,7 @@ pub fn payloadCap(self: *const Driver) u32 {
 /// (RFC 9002 §7.1). Zero means the congestion window is currently full.
 pub fn congestionPayloadCap(self: *const Driver) u32 {
     const room = self.congestion.window -| self.congestion.bytes_in_flight;
-    return @min(self.payloadCap(), capFor(room, self.storage.max_datagram));
+    return @min(self.payloadCap(), capFor(room, self.effective_max_datagram));
 }
 
 /// Payload cap for STREAM frames. When bytes are already in flight, require a
@@ -2398,7 +2490,7 @@ pub fn capFor(budget: ?u64, datagram: usize) u32 {
 fn recoveryAffordable(self: *const Driver, due: RecoveryDriver.Deadline) bool {
     return recoveryFits(
         self.effectiveAmplificationBudget(),
-        self.storage.max_datagram,
+        self.effective_max_datagram,
         @fromBackingInt(@intCast(due.space)),
     );
 }
@@ -2475,8 +2567,9 @@ fn idOf(entry: *const Conn.Stream) u64 {
 // -- Tests -----------------------------------------------------------------
 
 const TestPair = struct {
-    const max_dg = 1280;
-    const stream_cap = 4;
+    const max_dg = 1452;
+    // Eight streams to open plus the entry the client keeps for the peer.
+    const stream_cap = 9;
 
     client_conn: Conn = undefined,
     server_conn: Conn = undefined,
@@ -2533,6 +2626,15 @@ const TestPair = struct {
     lost_buf: [256]Recovery.SentPacket = undefined,
     events_rep: Recovery.Events = undefined,
 
+    /// Set before `init`: the `max_udp_payload_size` the client advertises, §18.2.
+    client_max_udp_payload: ?u64 = null,
+    /// Set before `init`: connection ID prefix for the server's issued IDs.
+    server_cid_prefix: [max_cid_prefix]u8 = @splat(0),
+    server_cid_prefix_len: u8 = 0,
+    /// Set before `init`: use `server_event_buf` as the server's event queue.
+    server_events_external: bool = false,
+    server_event_buf: [128]Event = undefined,
+
     const client_addr: Address = .ip4(.{ 127, 0, 0, 1 }, 40001);
     const server_addr: Address = .ip4(.{ 127, 0, 0, 1 }, 40002);
 
@@ -2585,6 +2687,7 @@ const TestPair = struct {
         c_tp.initial_max_stream_data_bidi_local = 4096;
         c_tp.initial_max_stream_data_bidi_remote = 4096;
         c_tp.initial_max_streams_bidi = 1;
+        c_tp.max_udp_payload_size = self.client_max_udp_payload;
         c_tp.max_idle_timeout = idle_ms;
         var cw: Writer = .init(&self.client_param_bytes);
         try TransportParameters.encode(&cw, c_tp, .client);
@@ -2635,12 +2738,15 @@ const TestPair = struct {
                 .slots = &self.server_slots,
                 .records = &self.server_records,
                 .max_datagram = max_dg,
+                .events = if (self.server_events_external) &self.server_event_buf else &.{},
             },
             .loss = s_loss,
             .idle_timeout_ms = idle_ms,
             .max_ack_delay_ms = TransportParameters.default_max_ack_delay,
             .pool = null,
             .peer_streams = .{ .bidi = @intCast(peer_bidi), .uni = 0 },
+            .cid_prefix = self.server_cid_prefix,
+            .cid_prefix_len = self.server_cid_prefix_len,
         });
 
         var c_cfg = Conn.clientConfig(&self.orig_dcid, &self.client_cid, c_loss);
@@ -3814,7 +3920,8 @@ test "Driver: NAT rebinding with peer switching to spare local CID and retiring 
 }
 
 test "Driver: client buffers early Handshake datagrams arriving before Initial" {
-    var pair: TestPair = undefined;
+    const pair = &test_pair;
+    pair.* = .{};
     try pair.init(5_000, 1, 0);
     var sc = pair.scratch();
 
@@ -4204,4 +4311,251 @@ test "Driver: >128 packet false-loss wave coalesces, arms the floor, and undoes 
     try testing.expect(pair.client_driver.congestion.inSlowStart());
     try testing.expect(pair.client_driver.recovery.shared.reordering_delay_floor > 0);
     try testing.expectEqual(@as(u64, 0), pair.client_driver.congestion.bytes_in_flight);
+}
+
+// RFC 9000 §2.3: an endpoint "SHOULD ... not starve" one stream for another.
+// Eight backlogged streams and eight packets: every stream must get a frame,
+// not just the first few in ID order.
+test "Driver: round-robin stream scheduling serves every backlogged stream" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 20_000_000_000;
+    try pair.init(5_000, 8, t0);
+    try pair.pump(t0);
+    try testing.expectEqual(Phase.established, pair.client_driver.phase);
+
+    // Each stream holds more than one packet of payload, so a packet is filled
+    // by the first stream offered and the rest wait their turn.
+    var payload: [2000]u8 = undefined;
+    @memset(&payload, 0xab);
+    var held: [8]Held = undefined;
+    for (&held) |*h| {
+        h.* = try pair.client_driver.tryOpenStream(.bidi);
+        try testing.expectEqual(payload.len, try pair.client_driver.writeStream(h.*, &payload));
+    }
+
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    for (0..held.len) |i| {
+        const tx = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(i), &out, &sc)) orelse
+            return error.TestUnexpectedResult;
+        pair.server_driver.feed(t0 + Recovery.ms(i), TestPair.client_addr, out[0..tx.len], &sc);
+    }
+
+    var served: usize = 0;
+    var buf: [payload.len]u8 = undefined;
+    while (try pair.server_driver.acceptStream()) |sh| {
+        try testing.expect(try pair.server_driver.readStream(sh, &buf) > 0);
+        served += 1;
+    }
+    try testing.expectEqual(held.len, served);
+}
+
+// RFC 9000 §18.2: max_udp_payload_size is "the maximum size of UDP payloads that
+// the endpoint is willing to receive". A server whose buffers hold 1,452 bytes
+// must still never send the client one longer than the 1,280 it advertised.
+test "Driver: peer max_udp_payload_size clamps every datagram" {
+    const pair = &test_pair;
+    pair.* = .{};
+    pair.client_max_udp_payload = 1280;
+    const t0: Duration = 21_000_000_000;
+    try pair.init(5_000, 2, t0);
+    try testing.expectEqual(@as(u32, 1452), pair.server_driver.maxTransmit());
+    try pair.pump(t0);
+    try testing.expectEqual(@as(u32, 1280), pair.server_driver.effective_max_datagram);
+    try testing.expectEqual(@as(u32, 1280), pair.server_driver.congestion.max_datagram_size);
+    try testing.expectEqual(@as(u32, 1280), pair.server_driver.pacer.max_datagram_size);
+    // The client advertised nothing about the server, so its own side is whole.
+    try testing.expectEqual(@as(u32, 1452), pair.client_driver.effective_max_datagram);
+
+    const ch = try pair.client_driver.tryOpenStream(.bidi);
+    _ = try pair.client_driver.writeStream(ch, "go");
+    try pair.pump(t0 + Recovery.ms(1));
+    const sh = (try pair.server_driver.acceptStream()) orelse return error.TestUnexpectedResult;
+
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    var data: [4096]u8 = undefined;
+    @memset(&data, 0x5a);
+    var sent_bytes: usize = 0;
+    var read_bytes: usize = 0;
+    var longest: u32 = 0;
+    var now = t0 + Recovery.ms(2);
+    var rounds: usize = 0;
+    while (read_bytes < 8192) : (rounds += 1) {
+        try testing.expect(rounds < 200);
+        now += Recovery.ms(1);
+        if (sent_bytes < 8192) {
+            const chunk = data[0..@min(data.len, 8192 - sent_bytes)];
+            sent_bytes += pair.server_driver.writeStream(sh, chunk) catch |err| switch (err) {
+                error.WouldBlock => 0,
+                else => return err,
+            };
+        }
+        pair.client_driver.advance(now, &sc);
+        pair.server_driver.advance(now, &sc);
+        while (try pair.server_driver.pollTransmit(now, &out, &sc)) |tx| {
+            longest = @max(longest, tx.len);
+            try testing.expect(tx.len <= 1280);
+            pair.client_driver.feed(now, TestPair.server_addr, out[0..tx.len], &sc);
+        }
+        while (try pair.client_driver.pollTransmit(now, &out, &sc)) |tx| {
+            pair.server_driver.feed(now, TestPair.client_addr, out[0..tx.len], &sc);
+        }
+        read_bytes += pair.client_driver.readStream(ch, &data) catch |err| switch (err) {
+            error.WouldBlock => 0,
+            else => return err,
+        };
+    }
+    // The clamp is the limit in use, not a smaller one by accident: a full
+    // packet is a little under the datagram size, never past it.
+    try testing.expect(longest > 1200);
+}
+
+// RFC 9000 §5.1: connection IDs are the endpoint's to choose, so a router can
+// be told which endpoint owns one by the first bytes. Every spare ID the driver
+// issues carries the caller's prefix, and the rest stays keyed.
+test "Driver: issued connection IDs begin with the configured prefix" {
+    const pair = &test_pair;
+    pair.* = .{};
+    pair.server_cid_prefix = .{ 0xfe, 0xed, 0xbe, 0xef };
+    pair.server_cid_prefix_len = 3;
+    const t0: Duration = 22_000_000_000;
+    try pair.init(5_000, 2, t0);
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+
+    var spares: usize = 0;
+    for (pair.server_driver.local_cids[1..]) |cid| {
+        if (!cid.active) continue;
+        spares += 1;
+        try testing.expectEqual(pair.server_cid.len, cid.len);
+        try testing.expectEqualSlices(u8, &.{ 0xfe, 0xed, 0xbe }, cid.slice()[0..3]);
+        // Past the prefix the bytes are the keyed derivation, not the caller's.
+        try testing.expect(!mem.eql(u8, cid.slice()[3..], pair.server_cid[3..]));
+    }
+    try testing.expect(spares > 0);
+}
+
+// The queue behind `pollEvent` is the caller's when it supplies one: pushing
+// past the inline 64 entries must not overflow, and order is preserved.
+test "Driver: caller-supplied event queue absorbs more than the inline capacity" {
+    const pair = &test_pair;
+    pair.* = .{};
+    pair.server_events_external = true;
+    const t0: Duration = 23_000_000_000;
+    try pair.init(5_000, 2, t0);
+
+    const driver = &pair.server_driver;
+    try testing.expectEqual(@as(usize, 128), driver.events.items().len);
+    for (0..100) |i| driver.events.push(.{ .stream_readable = i });
+    try testing.expect(!driver.takeEventsOverflowed());
+    for (0..100) |i| {
+        const event = driver.pollEvent() orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(u64, i), event.stream_readable);
+    }
+    try testing.expectEqual(@as(?Event, null), driver.pollEvent());
+
+    // Past 128 it still reports the drop rather than growing.
+    for (0..129) |i| driver.events.push(.{ .stream_readable = i });
+    try testing.expect(driver.takeEventsOverflowed());
+}
+
+test "Driver: inline event queue holds 64 and reports the 65th as overflow" {
+    var queue: EventQueue = .init(&.{});
+    for (0..event_queue_capacity) |i| queue.push(.{ .stream_readable = i });
+    try testing.expect(!queue.overflowed);
+    queue.push(.established);
+    try testing.expect(queue.overflowed);
+    try testing.expectEqual(@as(u32, event_queue_capacity), queue.len);
+}
+
+// RFC 9000 §2.1 & Driver.Pool: `Driver.arm(count)` places buffers on the lowest
+// free entries; `Conn.freeStream` must therefore always pick the lowest free
+// index across open/close churn so a peer-opened stream never lands on an
+// unarmed entry.
+test "Driver: pooled server keeps freeStream aligned with lowest-index arm across churn" {
+    const FixedPool = struct {
+        const Self = @This();
+        const capacity = TestPair.stream_cap;
+        const ring = 4096;
+        sends: [capacity][ring]u8 = undefined,
+        recvs: [capacity][ring]u8 = undefined,
+        used: [capacity]bool = @splat(false),
+
+        fn create(ctx: *anyopaque) error{OutOfMemory}!Buffers {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            for (&self.used, 0..) |*slot, i| {
+                if (!slot.*) {
+                    slot.* = true;
+                    return .{ .send = &self.sends[i], .recv = &self.recvs[i], .recv_limit = 0 };
+                }
+            }
+            return error.OutOfMemory;
+        }
+
+        fn destroy(ctx: *anyopaque, buffers: Buffers) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            for (&self.sends, 0..) |*buf, i| {
+                if (buffers.send.ptr == buf) {
+                    self.used[i] = false;
+                    return;
+                }
+            }
+            unreachable;
+        }
+    };
+
+    const pair = &test_pair;
+    pair.* = .{};
+    var pool: FixedPool = .{};
+    const t0: Duration = 24_000_000_000;
+
+    // Set up a pooled server that initially arms only 1 peer stream slot.
+    try pair.init(5_000, 1, t0);
+    // Replace server streams with pool-managed empty entries and re-arm 1.
+    for (&pair.server_streams) |*entry| entry.* = Conn.Stream.empty;
+    pair.server_driver.pool = .{
+        .context = &pool,
+        .create = FixedPool.create,
+        .destroy = FixedPool.destroy,
+    };
+    try pair.server_driver.arm(1);
+    try pair.pump(t0);
+
+    // Open 5 streams (one at a time as MAX_STREAMS replenishes), close the first
+    // two on both sides, then open 3 more — reproducing the exact churn where a
+    // non-lowest-index hint would skip armed entry 0 and hit an unarmed entry.
+    var client_handles: [5]Held = undefined;
+    var server_handles: [5]Held = undefined;
+    for (0..5) |i| {
+        client_handles[i] = try pair.client_driver.tryOpenStream(.bidi);
+        _ = try pair.client_driver.writeStream(client_handles[i], "hi");
+        try pair.pump(t0 + @as(Duration, i + 1) * Recovery.ms(5));
+        server_handles[i] = (try pair.server_driver.acceptStream()) orelse
+            return error.TestUnexpectedResult;
+        try pair.pump(t0 + @as(Duration, i + 1) * Recovery.ms(5) + Recovery.ms(1));
+    }
+
+    // Close and reclaim the first two streams on both sides.
+    for (0..2) |i| {
+        try pair.client_driver.finishSending(client_handles[i]);
+        try pair.server_driver.finishSending(server_handles[i]);
+        pair.client_driver.releaseStream(client_handles[i]);
+        pair.server_driver.releaseStream(server_handles[i]);
+    }
+    try pair.pump(t0 + Recovery.ms(60));
+    try pair.pump(t0 + Recovery.ms(80));
+
+    // Open 3 more streams: every one must land on an armed entry without panic.
+    for (0..3) |i| {
+        const ch = try pair.client_driver.tryOpenStream(.bidi);
+        _ = try pair.client_driver.writeStream(ch, "ok");
+        try pair.pump(t0 + Recovery.ms(100 + @as(u64, i) * 10));
+        const sh = (try pair.server_driver.acceptStream()) orelse
+            return error.TestUnexpectedResult;
+        var buf: [8]u8 = undefined;
+        const n = try pair.server_driver.readStream(sh, &buf);
+        try testing.expectEqualStrings("ok", buf[0..n]);
+    }
 }
