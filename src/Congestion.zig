@@ -70,7 +70,7 @@ pub const Loss = struct {
 /// Depth of saved recent loss-cutback episodes so back-to-back spurious loss
 /// episodes within one RTT do not overwrite an earlier episode's undo state
 /// before its delayed ACKs arrive.
-const undo_capacity: usize = 4;
+const undo_capacity: usize = 5;
 
 /// Saved window state from a recent loss cutback so spurious losses discovered
 /// later can restore the window and slow-start state.
