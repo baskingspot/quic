@@ -1101,6 +1101,13 @@ confirmation: Latest,
 /// of each direction.
 max_data_latest: Latest,
 max_streams_latest: struct { bidi: Latest, uni: Latest },
+/// Number of open streams whose `max_stream_data` is currently `.sent`. Lets
+/// `onPacketAcked` and `onPacketLost` skip scanning `stream_table` when zero.
+inflight_max_stream_data: u16,
+/// Number of occupied entries in `loss.sent_streams`, and how many of them
+/// were placed outside their preferred `number % len` slot due to collision.
+sent_stream_count: u16,
+sent_stream_overflow: u16,
 /// §6.2 and §17.2.5.2: the client's memory of what the server has said, which
 /// is what decides whether a Version Negotiation or a Retry still counts. Absent
 /// on a server, which never has to remember either.
@@ -1282,6 +1289,9 @@ pub fn init(config: Config) Conn {
         .confirmation = .idle,
         .max_data_latest = .idle,
         .max_streams_latest = .{ .bidi = .idle, .uni = .idle },
+        .inflight_max_stream_data = 0,
+        .sent_stream_count = 0,
+        .sent_stream_overflow = 0,
         .peer_address_validated = config.peer_address_validated,
         .peer_completed_address_validation = config.role == .server,
         .retry_source_connection_id = "",
@@ -1419,9 +1429,12 @@ fn clear(self: *Conn, id: SpaceId) void {
 /// Drop every 1-RTT sent record: the STREAM ranges and the newest-copy stamps.
 fn forgetSent(self: *Conn) void {
     for (self.loss.sent_streams) |*record| record.len = 0;
+    self.sent_stream_count = 0;
+    self.sent_stream_overflow = 0;
     self.confirmation = .idle;
     self.max_data_latest = .idle;
     self.max_streams_latest = .{ .bidi = .idle, .uni = .idle };
+    self.inflight_max_stream_data = 0;
     for (self.streams) |*entry| entry.max_stream_data = .idle;
 }
 
@@ -1967,12 +1980,19 @@ fn onPacketAcked(self: *Conn, number: u64) Error!void {
     self.max_data_latest.onAcked(number);
     self.max_streams_latest.bidi.onAcked(number);
     self.max_streams_latest.uni.onAcked(number);
-    for (self.stream_table.iterator()) |*slot| {
-        streamOf(slot).max_stream_data.onAcked(number);
+    if (self.inflight_max_stream_data > 0) {
+        for (self.stream_table.iterator()) |*slot| {
+            const entry = streamOf(slot);
+            if (entry.max_stream_data.isIn(number)) {
+                entry.max_stream_data.onAcked(number);
+                self.inflight_max_stream_data -= 1;
+                if (self.inflight_max_stream_data == 0) break;
+            }
+        }
     }
 
     const record = self.sentRecord(number) orelse return;
-    defer record.len = 0;
+    defer self.releaseSentRecord(record);
     for (record.written()) |written| {
         // A closed stream was terminal, so everything on it was delivered.
         const entry = self.stream(written.stream_id) orelse continue;
@@ -2008,12 +2028,19 @@ fn onPacketLost(self: *Conn, number: u64) void {
     self.max_data_latest.onLost(number);
     self.max_streams_latest.bidi.onLost(number);
     self.max_streams_latest.uni.onLost(number);
-    for (self.stream_table.iterator()) |*slot| {
-        streamOf(slot).max_stream_data.onLost(number);
+    if (self.inflight_max_stream_data > 0) {
+        for (self.stream_table.iterator()) |*slot| {
+            const entry = streamOf(slot);
+            if (entry.max_stream_data.isIn(number)) {
+                entry.max_stream_data.onLost(number);
+                self.inflight_max_stream_data -= 1;
+                if (self.inflight_max_stream_data == 0) break;
+            }
+        }
     }
 
     const record = self.sentRecord(number) orelse return;
-    defer record.len = 0;
+    defer self.releaseSentRecord(record);
     for (record.written()) |written| {
         const entry = self.stream(written.stream_id) orelse continue;
         if (!entry.canSend()) continue;
@@ -2023,12 +2050,14 @@ fn onPacketLost(self: *Conn, number: u64) void {
 
 /// The STREAM record of 1-RTT packet `number`, or null when it carried none.
 fn sentRecord(self: *Conn, number: u64) ?*SentStreams {
+    if (self.sent_stream_count == 0) return null;
     const records = self.loss.sent_streams;
     if (records.len == 0) return null;
     const preferred: usize = @intCast(number % records.len);
     if (records[preferred].len != 0 and records[preferred].packet_number == number) {
         return &records[preferred];
     }
+    if (self.sent_stream_overflow == 0) return null;
     for (records, 0..) |*record, index| {
         if (index == preferred) continue;
         if (record.len != 0 and record.packet_number == number) return record;
@@ -2047,6 +2076,28 @@ fn freeRecord(self: *Conn, number: u64) ?*SentStreams {
         if (record.len == 0) return record;
     }
     return null;
+}
+
+fn claimSentRecord(self: *Conn, record: *SentStreams, number: u64, frames: []const Written) void {
+    record.* = .{ .packet_number = number, .len = @intCast(frames.len), .frames = undefined };
+    @memcpy(record.frames[0..frames.len], frames);
+    self.sent_stream_count += 1;
+    const index = (@intFromPtr(record) - @intFromPtr(self.loss.sent_streams.ptr)) / @sizeOf(SentStreams);
+    const preferred: usize = @intCast(number % self.loss.sent_streams.len);
+    if (index != preferred) self.sent_stream_overflow += 1;
+}
+
+fn releaseSentRecord(self: *Conn, record: *SentStreams) void {
+    const number = record.packet_number;
+    record.len = 0;
+    assert(self.sent_stream_count > 0);
+    self.sent_stream_count -= 1;
+    const index = (@intFromPtr(record) - @intFromPtr(self.loss.sent_streams.ptr)) / @sizeOf(SentStreams);
+    const preferred: usize = @intCast(number % self.loss.sent_streams.len);
+    if (index != preferred) {
+        assert(self.sent_stream_overflow > 0);
+        self.sent_stream_overflow -= 1;
+    }
 }
 
 /// §19.3: the wire's ACK Delay is microseconds scaled down by the sender's
@@ -3028,6 +3079,11 @@ pub fn closeStream(self: *Conn, id: u64) Error!void {
         self.closed_consumed += entry.recv.highest;
         entry.recv.releasePool();
     }
+    if (entry.max_stream_data == .sent) {
+        assert(self.inflight_max_stream_data > 0);
+        self.inflight_max_stream_data -= 1;
+        entry.max_stream_data = .idle;
+    }
     if (entry.canSend()) {
         entry.send.releasePool();
     }
@@ -3591,8 +3647,7 @@ pub fn writeStreams(self: *Conn, packing: Packing) Error!?Packet {
     const length = try self.writeFrames(.app, packer.writer.written(), packing.out, .data(packing.now));
     if (piggybacked_ack) space.acked_through = space.largest_received;
     const frames = packing.written[0..packer.count];
-    record.* = .{ .packet_number = number, .len = @intCast(frames.len), .frames = undefined };
-    @memcpy(record.frames[0..frames.len], frames);
+    self.claimSentRecord(record, number, frames);
     return .{
         .length = length,
         .number = number,
@@ -3921,6 +3976,9 @@ fn onFlowControlSent(self: *Conn, number: u64, frames: []const frame.Frame, now:
                     self.receive_window.ensureWindowLowerBound(
                         entry.recv.window_size + entry.recv.window_size / 2,
                     );
+                }
+                if (entry.max_stream_data != .sent) {
+                    self.inflight_max_stream_data += 1;
                 }
                 entry.max_stream_data.onSent(number);
             },
@@ -12598,4 +12656,95 @@ test "RFC 9001 §6, 1-RTT key update rotates phases, handles reordered packets, 
     try testing.expect(!client.app_keys.has_secrets);
     try testing.expectEqualSlices(u8, &@as([protection.secret_length]u8, @splat(0)), &client.app_keys.send_secret);
     try testing.expectEqualSlices(u8, &@as([protection.secret_length]u8, @splat(0)), &client.app_keys.receive_secret);
+}
+
+test "Conn tracks inflight_max_stream_data and sent_stream_overflow across ack, loss, and overflow" {
+    var f: ResendFixture = .{};
+    f.init(8);
+
+    // Open stream 0 on client, send 40 bytes to server, consume them, and send
+    // MAX_STREAM_DATA -> inflight_max_stream_data == 1.
+    var stream_events: [4]StreamEvent = undefined;
+    var parsed: [8]frame.Frame = undefined;
+    var plaintext: [256]u8 = undefined;
+    var frame_bytes: [64]u8 = undefined;
+    var written: [4]Written = undefined;
+    const cli_stream = try f.client.openStream(0);
+    try cli_stream.send.write(&@as([40]u8, @splat(0x41)));
+    const init_pkt = (try f.client.writeStreams(.{
+        .offers = &.{.{ .stream_id = 0, .length = 40 }},
+        .frames = &frame_bytes,
+        .out = &f.datagram,
+        .written = &written,
+        .max_payload = 64,
+        .now = 0,
+    })).?;
+    _ = try f.server.feed(f.datagram[0..init_pkt.length], &plaintext, &parsed, &stream_events, &f.report, 0);
+    const srv_stream = f.server.stream(0) orelse return error.TestUnexpectedResult;
+    var read_buf: [64]u8 = undefined;
+    _ = try srv_stream.recv.readInto(&read_buf);
+
+    var owed: [8]frame.Frame = undefined;
+    var ctrl: [128]u8 = undefined;
+    try testing.expectEqual(@as(u16, 0), f.server.inflight_max_stream_data);
+    const fc_len = (try f.server.writeFlowControl(&owed, &ctrl, &f.datagram, @intCast(f.datagram.len), 0)).?;
+    try testing.expectEqual(@as(u16, 1), f.server.inflight_max_stream_data);
+    // Non-stream flow-control packet did not touch sent_stream_count or overflow.
+    try testing.expectEqual(@as(u16, 0), f.server.sent_stream_count);
+    try testing.expectEqual(@as(u16, 0), f.server.sent_stream_overflow);
+
+    // Losing that packet decrements inflight_max_stream_data back to 0.
+    try loseOldest(&f.server, &f.client, &f.report);
+    try testing.expectEqual(@as(u16, 0), f.server.inflight_max_stream_data);
+
+    // Re-send and ACK -> inflight_max_stream_data rises to 1 and returns to 0.
+    const fc2_len = (try f.server.writeFlowControl(&owed, &ctrl, &f.datagram, @intCast(f.datagram.len), 1)).?;
+    try testing.expectEqual(@as(u16, 1), f.server.inflight_max_stream_data);
+    _ = try f.client.feed(f.datagram[0..fc2_len], &plaintext, &parsed, &stream_events, &f.report, 1);
+    const ack_len = (try f.client.writeAck(.app, &f.datagram, @intCast(f.datagram.len), 1)).?;
+    _ = try f.server.feed(f.datagram[0..ack_len], &plaintext, &parsed, &stream_events, &f.report, 1);
+    try testing.expectEqual(@as(u16, 0), f.server.inflight_max_stream_data);
+    _ = fc_len;
+
+    // Clear initial client stream record, then exercise sent_stream_overflow by
+    // holding packet N in slot N % len while sending packet N + records.len.
+    f.client.onPacketLost(init_pkt.number);
+    try testing.expectEqual(@as(u16, 0), f.client.sent_stream_count);
+    try testing.expectEqual(@as(u16, 0), f.client.sent_stream_overflow);
+    const rec_len = f.client.loss.sent_streams.len;
+    try cli_stream.send.write("a");
+    const first_pkt = (try f.client.writeStreams(.{
+        .offers = &.{.{ .stream_id = 0, .length = 1 }},
+        .frames = &frame_bytes,
+        .out = &f.datagram,
+        .written = &written,
+        .max_payload = 64,
+        .now = 10,
+    })).?;
+    try testing.expectEqual(@as(u16, 1), f.client.sent_stream_count);
+    try testing.expectEqual(@as(u16, 0), f.client.sent_stream_overflow);
+
+    // Advance next_packet_number by rec_len so the next STREAM packet collides
+    // on the same preferred slot and spills into an overflow slot.
+    f.client.app.?.next_packet_number = first_pkt.number + rec_len;
+    try cli_stream.send.write("b");
+    const second_pkt = (try f.client.writeStreams(.{
+        .offers = &.{.{ .stream_id = 0, .length = 1 }},
+        .frames = &frame_bytes,
+        .out = &f.datagram,
+        .written = &written,
+        .max_payload = 64,
+        .now = 11,
+    })).?;
+    try testing.expectEqual(@as(u16, 2), f.client.sent_stream_count);
+    try testing.expectEqual(@as(u16, 1), f.client.sent_stream_overflow);
+    try testing.expect(f.client.sentRecord(second_pkt.number) != null);
+
+    // Releasing both records returns both counters to zero cleanly.
+    f.client.onPacketLost(second_pkt.number);
+    try testing.expectEqual(@as(u16, 1), f.client.sent_stream_count);
+    try testing.expectEqual(@as(u16, 0), f.client.sent_stream_overflow);
+    f.client.onPacketLost(first_pkt.number);
+    try testing.expectEqual(@as(u16, 0), f.client.sent_stream_count);
+    try testing.expectEqual(@as(u16, 0), f.client.sent_stream_overflow);
 }
