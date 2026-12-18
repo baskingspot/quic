@@ -756,7 +756,8 @@ fn feedDatagram(
             self.recovery.shared.rtt.first)
         {
             if (self.congestion.pendingUndoAt()) |cutback_at| {
-                if (now < cutback_at +| self.recovery.shared.rtt.min_rtt) {
+                const rtt_bound = @max(self.recovery.shared.rtt.min_rtt, self.recovery.shared.rtt.smoothed);
+                if (now < cutback_at +| rtt_bound) {
                     scratch.events.clear();
                     self.recovery.shared.resolveSpuriousHandshake(scratch.events);
                     for (scratch.events.spuriousLosses()) |sp| {

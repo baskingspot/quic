@@ -803,7 +803,10 @@ pub const Space = struct {
             self.shared.rtt.lossDelayWith(self.shared.time_threshold_eighths),
             @min(self.shared.reordering_delay_floor, pto_cap),
         );
-        const prune_age = @max(self.shared.rtt.ptoBase() *| 3, self.shared.rtt.smoothed *| 4);
+        const prune_age = @max(
+            @max(self.shared.rtt.ptoBase() *| 3, self.shared.rtt.smoothed *| 4),
+            @max(self.shared.reordering_delay_floor *| 4, initial_rtt),
+        );
         const single_ack_range = [1]AckRange{.{
             .smallest = ack.largest - ack.first_range,
             .largest = ack.largest,
@@ -901,13 +904,13 @@ pub const Space = struct {
         @memcpy(self.shared.lost_history[0..next_len], next_buf[0..next_len]);
         self.shared.lost_history_len = @intCast(next_len);
 
-        if (max_reordering_delay > current_delay) {
-            if (self.shared.rtt.first) {
-                const floored = @min(max_reordering_delay +| granularity, pto_cap);
-                if (floored > self.shared.reordering_delay_floor) {
-                    self.shared.reordering_delay_floor = floored;
-                }
+        if (max_reordering_delay > 0 and self.shared.rtt.first) {
+            const floored = max_reordering_delay +| granularity;
+            if (floored > self.shared.reordering_delay_floor) {
+                self.shared.reordering_delay_floor = floored;
             }
+        }
+        if (max_reordering_delay > current_delay) {
             if (self.shared.time_threshold_eighths < max_time_threshold_eighths) {
                 const base = @max(self.shared.rtt.smoothed, self.shared.rtt.latest);
                 const needed: u8 = if (base > 0) blk: {
@@ -2100,6 +2103,65 @@ test "Recovery: 200 single-packet loss ticks in one episode coalesce via tagLost
     try testing.expectEqual(@as(u16, 1), conn.lost_history_len);
     try testing.expectEqual(@as(u64, 0), conn.lost_history[0].first_pn);
     try testing.expectEqual(@as(u64, 199), conn.lost_history[0].last_pn);
+}
+
+test "Recovery: collapsed shortcut RTT does not prune lost_history before normal-path packets arrive" {
+    var conn = Recovery.init();
+    var sent_buf: [64]SentPacket = undefined;
+    var sp = conn.space(&sent_buf);
+    sp.adapt_reordering = true;
+    sp.space_tag = 2;
+
+    // Shortcut packet collapses srtt to 1.5 ms (3 * ptoBase = 13.5 ms < 20 ms path RTT).
+    conn.rtt.onSample(ms(40), ms(1) + 500_000, 0, .{});
+
+    for (0..12) |i| try sp.onPacketSent(i, ms(50), true, true, 1200);
+
+    var acked_buf: [64]SentPacket = undefined;
+    var lost_buf: [64]SentPacket = undefined;
+    var events: Events = .init(&acked_buf, &lost_buf);
+
+    // Shortcut pn 10 arrives at t=50.2ms, declaring pn 0..7 lost by packet threshold.
+    const ack_10: frame.Ack = .{
+        .largest = 10,
+        .delay = 0,
+        .first_range = 0,
+        .range_count = 0,
+        .bytes = &.{},
+        .ecn = null,
+    };
+    try sp.onAckReceived(&ack_10, ms(50) + 200_000, .{}, &events);
+    try testing.expectEqual(@as(usize, 8), events.lostPackets().len);
+    conn.tagLostEpisode(1);
+    try testing.expectEqual(@as(u16, 1), conn.lost_history_len);
+
+    // Another shortcut ACK arrives at t=68ms (18ms after send, > 3 * ptoBase = 13.5ms)
+    // without covering pn 0..7 yet. lost_history MUST NOT prune pn 0..7 prematurely.
+    const ack_11: frame.Ack = .{
+        .largest = 11,
+        .delay = 0,
+        .first_range = 1,
+        .range_count = 0,
+        .bytes = &.{},
+        .ecn = null,
+    };
+    try sp.onAckReceived(&ack_11, ms(68), .{}, &events);
+    try testing.expect(conn.lost_history_len >= 1);
+    try testing.expectEqual(@as(u64, 0), conn.lost_history[0].first_pn);
+
+    // Normal 20ms packets arrive at t=70ms -> all 9 spurious losses (0..7 + 8) clear and floor latches >= 20ms.
+    const ack_all: frame.Ack = .{
+        .largest = 11,
+        .delay = 0,
+        .first_range = 11,
+        .range_count = 0,
+        .bytes = &.{},
+        .ecn = null,
+    };
+    try sp.onAckReceived(&ack_all, ms(70), .{}, &events);
+    try testing.expectEqual(@as(u32, 9), events.spuriousLossCount());
+    try testing.expectEqual(@as(u16, 0), conn.lost_history_len);
+    try testing.expect(conn.reordering_delay_floor >= ms(20));
 }
 
 test "Recovery: multi-range ACK decodes once and matches all ranges in O(log R)" {
