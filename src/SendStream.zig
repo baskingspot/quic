@@ -257,6 +257,69 @@ pub fn peekSegment(self: *const SendStream, max_len: u32) ?Segment {
     };
 }
 
+/// Oldest unacknowledged in-flight run starting at or after `from` (bounded by
+/// `sent`, the next pending out-of-order ACK run, and `max_len`), or an
+/// unacknowledged FIN at `final_size`. Used by RFC 9002 §6.2.4 PTO probes to
+/// retransmit tail STREAM data directly without advancing `sent` or consuming
+/// flow-control credit.
+pub fn peekUnackedFrom(self: *const SendStream, from: u64, max_len: u32) ?Segment {
+    if (self.reset_code != null or self.isTerminal()) return null;
+    var start = @max(from, self.acked);
+
+    // Skip pending out-of-order ACK runs covering `start`, then stop at the
+    // next one past it. Pending runs can spill into the shared RangePool, so
+    // walk them through `pendingRun` rather than indexing `pending` directly.
+    var pending_index: usize = 0;
+    while (pending_index < self.pending_len) : (pending_index += 1) {
+        const run = self.pendingRun(pending_index);
+        if (run.end <= start) continue;
+        if (run.start > start) break;
+        start = run.end;
+    }
+
+    if (start < self.sent and max_len > 0) {
+        const stop = if (pending_index < self.pending_len)
+            @min(self.sent, self.pendingRun(pending_index).start)
+        else
+            self.sent;
+        if (start < stop) {
+            const length: u64 = @min(stop - start, max_len);
+            const bytes = self.slice(start, @intCast(length));
+            const fin = self.state == .data_sent and !self.fin_acked and
+                start + bytes.len == self.final_size.?;
+            return .{
+                .offset = start,
+                .data = bytes,
+                .fin = fin,
+                .retransmit = true,
+            };
+        }
+    }
+    if (self.state == .data_sent and !self.fin_acked) {
+        const size = self.final_size.?;
+        if (start <= size) {
+            return .{ .offset = size, .data = &.{}, .fin = true, .retransmit = true };
+        }
+    }
+    return null;
+}
+
+/// The `index`th pending acknowledged run, inline storage first and then the
+/// shared RangePool overflow chain in ascending offset order.
+fn pendingRun(self: *const SendStream, index: usize) Range {
+    assert(index < self.pending_len);
+    if (index < pending_capacity) return self.pending[index];
+    const pool = self.range_pool.?;
+    var node = self.overflow_head;
+    var remaining = index - pending_capacity;
+    while (remaining > 0) : (remaining -= 1) {
+        assert(node != RangePool.none);
+        node = pool.next[node];
+    }
+    assert(node != RangePool.none);
+    return .{ .start = pool.starts[node], .end = pool.ends[node] };
+}
+
 /// The front of the first lost run, or the lost FIN on its own.
 fn peekLost(self: *const SendStream, max_len: u32) ?Segment {
     if (self.lost_len == 0) {
@@ -1151,4 +1214,97 @@ test "RFC 9000 §13.3, out-of-order ACK subtracts covered bytes from lost runs" 
     try testing.expectEqual(@as(u64, 0), seg.offset);
     try testing.expectEqual(@as(usize, 100), seg.data.len);
     try testing.expect(stream.nextSegment(300) == null);
+}
+
+test "RFC 9002 §6.2.4, peekUnackedFrom returns oldest unacked run across ring wrap and FIN" {
+    var buffer: [16]u8 = undefined;
+    var stream: SendStream = .init(0, &buffer, 64);
+
+    // Advance ring to offset 12 so the next 8 bytes wrap [12..16) + [0..4).
+    try stream.write("0123456789ab");
+    _ = stream.nextSegment(12).?;
+    try stream.onAck(0, 12, false);
+    try testing.expectEqual(@as(u64, 12), stream.acked);
+
+    try stream.write("CDEFghij");
+    try stream.finish();
+    const s1 = stream.nextSegment(16).?;
+    const s2 = stream.nextSegment(16).?;
+    try testing.expectEqualStrings("CDEF", s1.data);
+    try testing.expectEqualStrings("ghij", s2.data);
+    try testing.expect(s2.fin);
+    try testing.expectEqual(@as(u64, 20), stream.sent);
+
+    // First slice stops at ring wrap [12..16), second covers [16..20) with FIN.
+    const seg1 = stream.peekUnackedFrom(stream.acked, 64).?;
+    try testing.expectEqual(@as(u64, 12), seg1.offset);
+    try testing.expectEqualStrings("CDEF", seg1.data);
+    try testing.expect(!seg1.fin);
+    try testing.expect(seg1.retransmit);
+
+    const seg2 = stream.peekUnackedFrom(seg1.offset + seg1.data.len, 64).?;
+    try testing.expectEqual(@as(u64, 16), seg2.offset);
+    try testing.expectEqualStrings("ghij", seg2.data);
+    try testing.expect(seg2.fin);
+
+    // Out-of-order ACK for [16..20) leaves [12..16) bounded by pending[0].start.
+    try stream.onAck(16, 4, true);
+    const u_gap = stream.peekUnackedFrom(stream.acked, 64).?;
+    try testing.expectEqual(@as(u64, 12), u_gap.offset);
+    try testing.expectEqualStrings("CDEF", u_gap.data);
+    try testing.expect(!u_gap.fin);
+
+    // Once [12..16) is acked, everything including FIN is acknowledged -> null.
+    try stream.onAck(12, 4, false);
+    try testing.expect(stream.peekUnackedFrom(stream.acked, 64) == null);
+
+    // An unacknowledged FIN on its own is offered at the final size.
+    var fin_buffer: [8]u8 = undefined;
+    var fin_stream: SendStream = .init(4, &fin_buffer, 64);
+    try fin_stream.write("ab");
+    _ = fin_stream.nextSegment(2).?;
+    try fin_stream.finish();
+    const fin_sent = fin_stream.nextSegment(1).?;
+    try testing.expectEqual(@as(u64, 2), fin_sent.offset);
+    try testing.expect(fin_sent.fin);
+    try fin_stream.onAck(0, 2, false);
+    const fin_probe = fin_stream.peekUnackedFrom(fin_stream.acked, 16).?;
+    try testing.expectEqual(@as(u64, 2), fin_probe.offset);
+    try testing.expectEqual(@as(usize, 0), fin_probe.data.len);
+    try testing.expect(fin_probe.fin);
+}
+
+test "RFC 9002 §6.2.4, peekUnackedFrom skips pending runs that spill into RangePool" {
+    var pool: RangePool = .init();
+    var buffer: [256]u8 = undefined;
+    var stream: SendStream = .init(0, &buffer, 256);
+    stream.attachPool(&pool);
+    try stream.write(&@as([200]u8, @splat('p')));
+    _ = stream.nextSegment(200).?;
+
+    // 12 disjoint out-of-order ACK runs: 8 inline plus 4 in the shared pool.
+    var i: u64 = 0;
+    while (i < 12) : (i += 1) {
+        try stream.onAck(4 + i * 4, 2, false);
+    }
+    try testing.expectEqual(@as(usize, 12), stream.pending_len);
+
+    // Oldest unacked run stops at the first pending range [4,6).
+    const first = stream.peekUnackedFrom(0, 64).?;
+    try testing.expectEqual(@as(u64, 0), first.offset);
+    try testing.expectEqual(@as(usize, 4), first.data.len);
+
+    // A `from` inside a pending range skips it and the next one to [6,8).
+    const skipped = stream.peekUnackedFrom(4, 64).?;
+    try testing.expectEqual(@as(u64, 6), skipped.offset);
+    try testing.expectEqual(@as(usize, 2), skipped.data.len);
+
+    // Past every pending run but below `sent`, the remainder is contiguous.
+    try stream.onAck(199, 1, false);
+    const tail = stream.peekUnackedFrom(198, 64).?;
+    try testing.expectEqual(@as(u64, 198), tail.offset);
+    try testing.expectEqual(@as(usize, 1), tail.data.len);
+
+    stream.releasePool();
+    try testing.expectEqual(@as(u16, RangePool.capacity), pool.free_count);
 }
