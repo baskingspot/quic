@@ -28,16 +28,16 @@ const TransportParameters = quic.TransportParameters;
 const Stream = @import("../io.zig").Stream;
 const Socket = @import("Socket.zig");
 
-const Core = @This();
-
+pub const Buffers = Driver.Buffers;
+pub const Entry = Driver.Entry;
+pub const Handle = Driver.Handle;
+pub const Held = Driver.Held;
 pub const id_len = Driver.id_len;
 pub const initial_payload_floor = Driver.initial_payload_floor;
-pub const Handle = Driver.Handle;
-pub const Entry = Driver.Entry;
-pub const Record = Driver.Record;
-pub const Buffers = Driver.Buffers;
 pub const Pool = Driver.Pool;
-pub const Held = Driver.Held;
+pub const Record = Driver.Record;
+
+const Core = @This();
 
 /// Where a connection is in its life. `listening` is a server that has not
 /// met its client, so there is no machine yet; `closed` holds `failure`.
@@ -261,7 +261,7 @@ pub fn close(self: *Core, io: Io, code: u64, generation: u64) void {
     if (self.generation != generation) return;
     if (self.phase == .listening or self.phase == .closed) return;
     const now = self.clock();
-    self.flushAt(now) catch unreachable;
+    _ = self.flushAt(now) catch unreachable;
     if (self.phase == .closed) return;
     self.driver.close(code);
     self.flushPendingClose(now);
@@ -348,7 +348,10 @@ pub fn arm(self: *Core, count: usize) error{OutOfMemory}!void {
 
 // -- The sender ------------------------------------------------------------
 
-/// One pass of the sender: advance timers, then drain all due packets.
+/// One pass of the sender: advance timers, then drain due packets up to the
+/// per-turn flush budget. If the budget stops the pass with work still owed,
+/// return an already-due deadline so the sender task yields the reactor and
+/// resumes without sleeping.
 pub fn turn(self: *Core) Io.Cancelable!?Io.Timeout {
     const now = self.clock();
     self.syncDriverPhase();
@@ -356,8 +359,9 @@ pub fn turn(self: *Core) Io.Cancelable!?Io.Timeout {
     self.driver.advance(now, &sc);
     self.syncAfterDriver(now, null);
     if (self.phase == .closed) return null;
-    try self.flushAt(now);
+    const budget_hit = try self.flushAt(now);
     if (self.phase == .closed) return null;
+    if (budget_hit) return self.timeoutAt(now);
     return self.nextTimeout();
 }
 
@@ -468,6 +472,7 @@ pub fn flushDirect(self: *Core) void {
     const now = self.clock();
     const out = self.socket.storage.datagram_out;
     var sc = self.driverScratch();
+    var sent: u32 = 0;
     if (out.len > flush_batch_datagram) {
         while (true) {
             const tx = (self.driver.pollTransmit(now, out, &sc) catch unreachable) orelse break;
@@ -476,8 +481,13 @@ pub fn flushDirect(self: *Core) void {
                 self.socket.wakeSender();
                 return;
             };
+            sent += 1;
+            if (self.driver.phase == .closed or sent >= flush_turn_datagrams) break;
         }
         self.syncAfterDriver(now, null);
+        if (self.driver.phase != .closed and sent >= flush_turn_datagrams) {
+            self.socket.wakeSender();
+        }
         return;
     }
 
@@ -521,13 +531,19 @@ pub fn flushDirect(self: *Core) void {
             self.socket.wakeSender();
             return;
         };
+        sent += @intCast(count);
         used = 0;
         count = 0;
         if (self.driver.phase == .closed) break;
+        if (sent >= flush_turn_datagrams) break;
         if (!full_batch and !self.driver.isPacerBlocked()) break;
         cur_now = self.clock();
     }
     self.syncAfterDriver(cur_now, null);
+    if (self.driver.phase != .closed and sent >= flush_turn_datagrams) {
+        self.socket.wakeSender();
+        return;
+    }
     if (self.phase != .closed and self.socket.send_sleeping) {
         if (self.socket.takeDeadlineWake(self.nextTimeout())) {
             self.socket.wake.signal(self.socket.io);
@@ -567,24 +583,33 @@ pub fn fail(self: *Core, err: Failure) void {
 
 const flush_batch_len = 16;
 const flush_batch_datagram = 1500;
+/// Datagrams one `turn` or direct flush may send before yielding the reactor.
+/// A large sent table or congestion window must not let one fiber encrypt and
+/// send a multi-megabyte burst while the receive task and stream copy fibers
+/// wait behind the socket mutex.
+const flush_turn_datagrams: u32 = 64;
 
 const FlushPacket = struct {
     off: usize,
     len: usize,
 };
 
-fn flushAt(self: *Core, now: Conn.Duration) Io.Cancelable!void {
+/// Drain due packets up to `flush_turn_datagrams`. Returns true when the
+/// budget stopped the drain while more packets may be waiting.
+fn flushAt(self: *Core, now: Conn.Duration) Io.Cancelable!bool {
     self.syncCidRoutes();
     const out = self.socket.storage.datagram_out;
     var sc = self.driverScratch();
+    var sent: u32 = 0;
     if (out.len > flush_batch_datagram) {
         while (true) {
             const tx = (self.driver.pollTransmit(now, out, &sc) catch unreachable) orelse break;
             try self.transmit(tx.len);
-            if (self.driver.phase == .closed) break;
+            sent += 1;
+            if (self.driver.phase == .closed or sent >= flush_turn_datagrams) break;
         }
         self.syncAfterDriver(now, null);
-        return;
+        return self.driver.phase != .closed and sent >= flush_turn_datagrams;
     }
 
     // Poll up to a batch of datagrams and hand them to the Io in one
@@ -621,13 +646,19 @@ fn flushAt(self: *Core, now: Conn.Duration) Io.Cancelable!void {
         if (count == 0) break;
         const full_batch = count == flush_batch_len;
         try self.sendBatch(flat[0..used], packets[0..count]);
+        sent += @intCast(count);
         used = 0;
         count = 0;
         if (self.driver.phase == .closed) break;
+        if (sent >= flush_turn_datagrams) {
+            self.syncAfterDriver(cur_now, null);
+            return true;
+        }
         if (!full_batch and !self.driver.isPacerBlocked()) break;
         cur_now = self.clock();
     }
     self.syncAfterDriver(cur_now, null);
+    return false;
 }
 
 fn sendBatch(
@@ -909,13 +940,17 @@ fn driverScratch(self: *Core) Driver.Scratch {
     };
 }
 
-/// When the sender next has work to do, or `.none` when nothing is armed.
-pub fn nextTimeout(self: *const Core) Io.Timeout {
-    const at = self.driver.nextDeadline() orelse return .none;
+fn timeoutAt(self: *const Core, at: Conn.Duration) Io.Timeout {
     return .{ .deadline = .{
         .raw = Io.Timestamp.addDuration(self.socket.origin, .fromNanoseconds(@intCast(at))),
         .clock = .awake,
     } };
+}
+
+/// When the sender next has work to do, or `.none` when nothing is armed.
+pub fn nextTimeout(self: *const Core) Io.Timeout {
+    const at = self.driver.nextDeadline() orelse return .none;
+    return self.timeoutAt(at);
 }
 
 fn clock(self: *const Core) Conn.Duration {
@@ -994,10 +1029,10 @@ const LossFixture = struct {
     client_loss: Recovery = Recovery.init(),
     server_loss: Recovery = Recovery.init(),
     spaces: [2][3]Recovery.Space = undefined,
-    sent: [2][3][8]Recovery.SentPacket = undefined,
-    sent_streams: [2][8]Conn.SentStreams = @splat(@splat(Conn.SentStreams.empty)),
-    acked: [8]Recovery.SentPacket = undefined,
-    lost: [8]Recovery.SentPacket = undefined,
+    sent: [2][3][128]Recovery.SentPacket = undefined,
+    sent_streams: [2][128]Conn.SentStreams = @splat(@splat(Conn.SentStreams.empty)),
+    acked: [128]Recovery.SentPacket = undefined,
+    lost: [128]Recovery.SentPacket = undefined,
     send_buffer: [64]u8 = undefined,
     recv_buffer: [64]u8 = undefined,
     server_send_buffer: [64]u8 = undefined,
@@ -1020,7 +1055,7 @@ const LossFixture = struct {
     written: [Conn.stream_frames_per_packet]Conn.Written = undefined,
     slots: [1]Slot = undefined,
     driver_slots: [1]Driver.Slot = undefined,
-    records: [8]Record = undefined,
+    records: [128]Record = undefined,
     parameter_bytes: [2][64]u8 = undefined,
 
     client_id: [1]u8 = undefined,
@@ -1731,4 +1766,34 @@ test "RFC 9001 §4.1.1, a client establishes after sending Finished without wait
     _ = try f.core.turn();
     try testing.expect(f.core.conn.app != null);
     try testing.expectEqual(Phase.established, f.core.phase);
+}
+
+test "Core.turn yields after the flush budget with stream data still queued" {
+    const f = &loss_fixture;
+    f.* = .{};
+    try f.init();
+    defer f.deinit();
+
+    var big: [96 * 1024]u8 = undefined;
+    var chunk: [4096]u8 = undefined;
+    for (&chunk, 0..) |*byte, i| byte.* = @intCast(i % 251);
+    f.core.conn.streams[0].send_buffer = &big;
+    f.core.conn.send_window.limit = big.len * 2;
+    f.core.driver.congestion.window = big.len * 2;
+    f.core.driver.pacer.started = true;
+    f.core.driver.pacer.max_burst = big.len * 2;
+    f.core.driver.pacer.tokens = big.len * 2;
+    const entry = try f.core.conn.openStream(0);
+    entry.send.limit = big.len;
+    for (0..big.len / chunk.len) |_| try entry.send.write(&chunk);
+
+    const first = (try f.core.turn()) orelse return error.TestUnexpectedResult;
+    const now = Io.Timestamp.now(f.threaded.io(), .awake);
+    try testing.expect(first == .deadline);
+    try testing.expect(first.deadline.raw.nanoseconds <= now.nanoseconds);
+    try testing.expect(entry.send.sent < big.len);
+    try testing.expect(entry.send.sent > 0);
+
+    _ = try f.core.turn();
+    try testing.expectEqual(@as(u64, big.len), entry.send.sent);
 }
