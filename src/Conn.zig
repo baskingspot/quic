@@ -3823,7 +3823,8 @@ pub fn writeStreamProbe(
             count += 1;
             if (seg.fin or seg.data.len == 0) break;
             cursor = seg.offset + seg.data.len;
-            // Only pack a second slice if the first stopped early on a ring wrap.
+            // Pack a second slice only if the first did not fill its share:
+            // it stopped at a ring wrap, a pending ACK gap, or the sent end.
             if (seg.data.len == capacity) break;
         }
         if (count > 0) break;
