@@ -298,6 +298,7 @@ fn sampleMask(keys: *const Keys, packet: []const u8, pn_offset: u32) Error![mask
 
 /// §5.3, sending side: seal `plaintext` into `out`, which must hold it plus
 /// the tag. `header` is the associated data, through the packet number.
+/// `plaintext` may alias `out[0..plaintext.len]` for in-place encryption.
 pub fn seal(
     keys: *const Keys,
     pn: u64,
@@ -813,6 +814,46 @@ test "a sealed packet opens back to what it held" {
         try testing.expectEqual(pn, opened.packet_number);
         try testing.expectEqual(@as(u32, 20), opened.header_len);
         try testing.expectEqualStrings(payload, opened.payload);
+    }
+}
+
+test "RFC 9001 §5.3, sealPacket in-place matches out-of-place across suites" {
+    const secret: [secret_length]u8 = @splat(0x5a);
+    const pn_offset: u32 = 9;
+    const pn_len: u3 = 4;
+    const header_len: usize = pn_offset + pn_len;
+    const pn: u64 = 0x010203;
+    var payload_buf: [1400]u8 = undefined;
+    for (&payload_buf, 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
+
+    inline for (.{ Suite.aes_128_gcm, Suite.chacha20_poly1305 }) |suite| {
+        const keys = try deriveKeys(&secret, suite, .v1);
+        for ([_]usize{ 1, 16, 135, 1400 }) |plen| {
+            const payload = payload_buf[0..plen];
+            var separate: [1500]u8 = @splat(0);
+            separate[0] = @as(u8, 0x40) | (pn_len - 1);
+            @memcpy(separate[1..9], "12345678");
+            separate[9..13].* = .{ 0x00, 0x01, 0x02, 0x03 };
+            var inplace = separate;
+            @memcpy(inplace[header_len..][0..plen], payload);
+
+            const len_sep = try sealPacket(&keys, pn, pn_offset, pn_len, payload, &separate);
+            const len_in = try sealPacket(
+                &keys,
+                pn,
+                pn_offset,
+                pn_len,
+                inplace[header_len..][0..plen],
+                &inplace,
+            );
+            try testing.expectEqual(len_sep, len_in);
+            try testing.expectEqualSlices(u8, separate[0..len_sep], inplace[0..len_in]);
+
+            var opened_buf: [1500]u8 = undefined;
+            const opened = try openPacket(&keys, inplace[0..len_in], pn_offset, 0, &opened_buf);
+            try testing.expectEqual(pn, opened.packet_number);
+            try testing.expectEqualSlices(u8, payload, opened.payload);
+        }
     }
 }
 

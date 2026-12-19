@@ -3660,7 +3660,9 @@ pub const Packing = struct {
     /// caller's policy, like congestion control. Within one offer, the
     /// stream's lost ranges go before its new bytes (§13.3).
     offers: []const Offer,
-    /// The caller's scratch for the encoded frames, as in `writeHandshake`.
+    /// The caller's frame buffer, as in `writeHandshake`. `writeStreams`
+    /// encodes directly into `out` and seals in place, so the buffer is not
+    /// written and only its length caps the payload room.
     frames: []u8,
     /// Where the packet is sealed.
     out: []u8,
@@ -3721,6 +3723,7 @@ pub fn writeStreams(self: *Conn, packing: Packing) Error!?Packet {
     // output buffer can carry after the header, the packet number, and the tag.
     // The peer's connection-wide credit (§4.1) bounds only new bytes, in
     // `Packer.bound`, because a retransmission spent its credit the first time.
+    const header_len: usize = 1 + self.destination_connection_id.len + @as(usize, self.packet_number_len);
     const room: u32 = @intCast(@min(
         @as(u64, packing.max_payload),
         @min(@as(u64, packing.frames.len), payloadRoom(self, .app, packing.out)),
@@ -3732,8 +3735,11 @@ pub fn writeStreams(self: *Conn, packing: Packing) Error!?Packet {
     if (!space.recovery.hasRoom()) return error.NoSpace;
     const number = space.next_packet_number;
     const record = self.freeRecord(number) orelse return error.NoSpace;
+    // Pack frames directly at the 1-RTT payload offset in `packing.out` so
+    // `writeFrames` seals in place without a separate frame scratch buffer.
+    const payload_buf = packing.out[header_len..][0..room];
     var packer: Packer = .{
-        .writer = .init(packing.frames),
+        .writer = .init(payload_buf),
         .room = room,
         .credit = self.send_window.available(),
         .frames_max = @min(stream_frames_per_packet, packing.written.len),
@@ -11830,6 +11836,30 @@ const ResendFixture = struct {
         };
     }
 };
+
+test "RFC 9001 §5.3, writeStreams encodes into out and seals in place" {
+    var f: ResendFixture = .{};
+    f.init(16);
+    const entry = try f.client.openStream(0);
+    try entry.send.write("in place");
+
+    // The scratch buffer is not the encode target anymore: prefilling it pins
+    // that the packer writes straight into the packet's payload region before
+    // sealing over it.
+    @memset(&f.frame_bytes, 0xa5);
+    const first = (try f.client.writeStreams(f.packing(512))) orelse return error.TestUnexpectedResult;
+    for (f.frame_bytes) |byte| try testing.expectEqual(@as(u8, 0xa5), byte);
+
+    // The peer opens the in-place sealed packet and reads the STREAM bytes, so
+    // the header stayed the AEAD's associated data and the tag survived.
+    var plaintext: [1400]u8 = undefined;
+    var frames: [8]frame.Frame = undefined;
+    var stream_events: [4]StreamEvent = undefined;
+    _ = try f.server.feed(f.datagram[0..first.length], &plaintext, &frames, &stream_events, &f.report, 0);
+    var read: [16]u8 = undefined;
+    const count = try f.server.stream(0).?.recv.readInto(&read);
+    try testing.expectEqualStrings("in place", read[0..count]);
+}
 
 test "RFC 9000 §13.3, lost STREAM data is sent again at the same offset" {
     var f: ResendFixture = .{};

@@ -565,13 +565,43 @@ pub fn fail(self: *Core, err: Failure) void {
     }
 }
 
-const flush_batch_len = 16;
+const flush_batch_len = 44;
 const flush_batch_datagram = 1500;
+/// Maximum IPv4 UDP payload (65,535 - 20 IPv4 - 8 UDP) for a single Linux
+/// `UDP_SEGMENT` message, avoiding `EMSGSIZE` when full-size batches reach the
+/// 64 KiB datagram ceiling.
+const max_udp_gso_bytes = 65_507;
 
 const FlushPacket = struct {
     off: usize,
     len: usize,
 };
+
+const GsoGroup = struct {
+    end: usize,
+    total: usize,
+};
+
+fn nextGsoGroup(packets: []const FlushPacket, start: usize) GsoGroup {
+    const segment_len = packets[start].len;
+    var total: usize = 0;
+    var group_end = start;
+    while (group_end < packets.len) {
+        const len = packets[group_end].len;
+        if (group_end > start and total + len > max_udp_gso_bytes) break;
+        if (len == segment_len) {
+            total += len;
+            group_end += 1;
+            continue;
+        }
+        if (len < segment_len) {
+            total += len;
+            group_end += 1;
+        }
+        break;
+    }
+    return .{ .end = group_end, .total = total };
+}
 
 fn flushAt(self: *Core, now: Conn.Duration) Io.Cancelable!void {
     self.syncCidRoutes();
@@ -643,21 +673,9 @@ fn sendBatch(
         var index: usize = 0;
         while (index < packets.len) {
             const segment_len = packets[index].len;
-            var total: usize = 0;
-            var group_end = index;
-            while (group_end < packets.len) {
-                const len = packets[group_end].len;
-                if (len == segment_len) {
-                    total += len;
-                    group_end += 1;
-                    continue;
-                }
-                if (len < segment_len and group_end == packets.len - 1) {
-                    total += len;
-                    group_end += 1;
-                }
-                break;
-            }
+            const group = nextGsoGroup(packets, index);
+            const group_end = group.end;
+            const total = group.total;
             const message = &messages[message_count];
             message.* = .{
                 .address = &self.peer,
@@ -1731,4 +1749,51 @@ test "RFC 9001 §4.1.1, a client establishes after sending Finished without wait
     _ = try f.core.turn();
     try testing.expect(f.core.conn.app != null);
     try testing.expectEqual(Phase.established, f.core.phase);
+}
+
+test "nextGsoGroup caps UDP_SEGMENT payload at 65507 bytes and trails shorter tail" {
+    var pkts_1452: [flush_batch_len]FlushPacket = undefined;
+    for (&pkts_1452, 0..) |*p, i| p.* = .{ .off = i * 1452, .len = 1452 };
+    const full = nextGsoGroup(&pkts_1452, 0);
+    try testing.expectEqual(@as(usize, 44), full.end);
+    try testing.expectEqual(@as(usize, 44 * 1452), full.total);
+
+    var pkts_1500: [flush_batch_len]FlushPacket = undefined;
+    for (&pkts_1500, 0..) |*p, i| p.* = .{ .off = i * 1500, .len = 1500 };
+    const first = nextGsoGroup(&pkts_1500, 0);
+    try testing.expectEqual(@as(usize, 43), first.end);
+    try testing.expectEqual(@as(usize, 43 * 1500), first.total);
+    const second = nextGsoGroup(&pkts_1500, first.end);
+    try testing.expectEqual(@as(usize, 44), second.end);
+    try testing.expectEqual(@as(usize, 1500), second.total);
+
+    // A shorter packet mid-batch closes the current GSO group as its final segment.
+    const mixed = [_]FlushPacket{
+        .{ .off = 0, .len = 1200 },
+        .{ .off = 1200, .len = 1200 },
+        .{ .off = 2400, .len = 400 },
+        .{ .off = 2800, .len = 1200 },
+    };
+    const g1 = nextGsoGroup(&mixed, 0);
+    try testing.expectEqual(@as(usize, 3), g1.end);
+    try testing.expectEqual(@as(usize, 2800), g1.total);
+    const g2 = nextGsoGroup(&mixed, g1.end);
+    try testing.expectEqual(@as(usize, 4), g2.end);
+    try testing.expectEqual(@as(usize, 1200), g2.total);
+
+    // The cap counts the shorter tail: a tail that would push the group past
+    // 65,507 bytes starts the next group instead, and the exact cap fits.
+    var capped: [flush_batch_len]FlushPacket = undefined;
+    for (&capped, 0..) |*p, i| p.* = .{ .off = i * 1500, .len = if (i == 43) 1008 else 1500 };
+    const over = nextGsoGroup(&capped, 0);
+    try testing.expectEqual(@as(usize, 43), over.end);
+    try testing.expectEqual(@as(usize, 43 * 1500), over.total);
+    const tail = nextGsoGroup(&capped, over.end);
+    try testing.expectEqual(@as(usize, 44), tail.end);
+    try testing.expectEqual(@as(usize, 1008), tail.total);
+
+    capped[43].len = 1007;
+    const exact = nextGsoGroup(&capped, 0);
+    try testing.expectEqual(@as(usize, 44), exact.end);
+    try testing.expectEqual(@as(usize, 65507), exact.total);
 }
