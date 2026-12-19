@@ -45,9 +45,9 @@ const TransportParameters = @import("TransportParameters.zig");
 const varint = @import("varint.zig");
 const Writer = @import("Writer.zig");
 
-const Driver = @This();
-
 pub const Duration = Conn.Duration;
+
+const Driver = @This();
 
 /// The width of the connection IDs this driver assumes when sizing framing
 /// overhead.
@@ -1436,6 +1436,17 @@ fn pollProbePacket(
         return null;
     }
     if (!self.sentHasRoom(id)) return null;
+    // RFC 9002 §6.2.4: on 1-RTT PTO expiration, prefer sending new/lost STREAM
+    // data or retransmitting oldest unacknowledged STREAM data directly so a
+    // tail loss recovers in one PTO without an extra PING round trip.
+    if (id == .app) {
+        if (try self.pollAppStreamProbe(now, out, scratch)) |length| {
+            self.congestion.onPacketSentAt(length, true, now);
+            probe_state.remaining -= 1;
+            if (probe_state.remaining == 0) self.pending_probe = null;
+            return length;
+        }
+    }
     var writer: Writer = .init(scratch.scratch);
     try frame.write(&writer, .ping);
     const payload = self.padded(id, &writer, scratch.scratch, self.payloadCap()) orelse return null;
@@ -1444,6 +1455,44 @@ fn pollProbePacket(
     probe_state.remaining -= 1;
     if (probe_state.remaining == 0) self.pending_probe = null;
     return length;
+}
+
+fn pollAppStreamProbe(
+    self: *Driver,
+    now: Duration,
+    out: []u8,
+    scratch: *Scratch,
+) Failure!?u32 {
+    const cap = self.payloadCap();
+    if (cap == 0) return null;
+    // 1. Prefer unsent or already-declared-lost STREAM data (bypassing cwnd/pacer).
+    var count: usize = 0;
+    for (self.conn.stream_table.iterator()) |slot| {
+        const send = slot.send orelse continue;
+        if (send.peekSegment(@intCast(out.len)) == null) continue;
+        if (count >= scratch.offers.len) break;
+        scratch.offers[count] = .{ .stream_id = slot.id, .length = @intCast(out.len) };
+        count += 1;
+    }
+    if (count > 0) {
+        const pkt = self.conn.writeStreams(.{
+            .offers = scratch.offers[0..count],
+            .frames = scratch.scratch,
+            .out = out,
+            .written = scratch.written,
+            .max_payload = cap,
+            .now = now,
+        }) catch |err| switch (err) {
+            error.NoSpace => null,
+            else => return err,
+        };
+        if (pkt) |sent| return sent.length;
+    }
+    // 2. Otherwise retransmit oldest unacknowledged in-flight STREAM bytes.
+    return self.conn.writeStreamProbe(scratch.scratch, out, cap, now) catch |err| switch (err) {
+        error.NoSpace => null,
+        else => return err,
+    };
 }
 
 fn pollControl(
@@ -4205,4 +4254,60 @@ test "Driver: >128 packet false-loss wave coalesces, arms the floor, and undoes 
     try testing.expect(pair.client_driver.congestion.inSlowStart());
     try testing.expect(pair.client_driver.recovery.shared.reordering_delay_floor > 0);
     try testing.expectEqual(@as(u64, 0), pair.client_driver.congestion.bytes_in_flight);
+}
+
+test "RFC 9002 §6.2.4, 1-RTT PTO probe retransmits unacked tail STREAM data directly" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 90_000_000_000;
+    try pair.init(60_000, 2, t0);
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+
+    const h = try pair.client_driver.tryOpenStream(.bidi);
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+
+    // Send first packet and deliver it cleanly so server opens the stream.
+    _ = try pair.client_driver.writeStream(h, "head-");
+    const head_tx = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(40), &out, &sc)).?;
+    pair.server_driver.feed(t0 + Recovery.ms(50), TestPair.client_addr, out[0..head_tx.len], &sc);
+    const sh = (try pair.server_driver.acceptStream()).?;
+
+    // ACK the head packet so only the tail packet is unacknowledged in flight.
+    const head_ack_at = t0 + Recovery.ms(80);
+    pair.server_driver.advance(head_ack_at, &sc);
+    const head_ack = (try pair.server_driver.pollTransmit(head_ack_at, &out, &sc)).?;
+    pair.client_driver.feed(head_ack_at + Recovery.ms(10), TestPair.server_addr, out[0..head_ack.len], &sc);
+    try testing.expectEqual(@as(u64, 5), pair.client_conn.streams[h.index].send.acked);
+    var got: [64]u8 = undefined;
+    const head_n = try pair.server_driver.readStream(sh, &got);
+    try testing.expectEqualStrings("head-", got[0..head_n]);
+
+    // Send tail packet (with FIN) and DROP it on the wire — no further data follows.
+    _ = try pair.client_driver.writeStream(h, "tail-payload");
+    try pair.client_driver.finishSending(h);
+    const tail_tx = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(100), &out, &sc)).?;
+    try testing.expect(tail_tx.len > 0);
+    const sent_window_before = pair.client_conn.send_window.sent;
+
+    // Advance directly to PTO deadline: PTO #1 must retransmit the actual
+    // unacked tail STREAM frame (not just a 1-byte PING), so the server reads
+    // the full payload immediately upon receiving PTO #1 without an extra RTT.
+    const pto_at = pair.client_driver.nextDeadline().?;
+    pair.client_driver.advance(pto_at, &sc);
+    const probe_tx = (try pair.client_driver.pollTransmit(pto_at, &out, &sc)).?;
+    try testing.expect(probe_tx.len > 0);
+    // Retransmitting unacked STREAM data must not consume flow-control credit twice.
+    try testing.expectEqual(sent_window_before, pair.client_conn.send_window.sent);
+    try testing.expectEqual(@as(u64, 17), pair.client_conn.streams[h.index].send.sent);
+
+    pair.server_driver.feed(pto_at + Recovery.ms(10), TestPair.client_addr, out[0..probe_tx.len], &sc);
+    const n = try pair.server_driver.readStream(sh, &got);
+    try testing.expectEqualStrings("tail-payload", got[0..n]);
+
+    // Server ACKs the PTO probe; client acknowledges the stream cleanly.
+    const ack_tx = (try pair.server_driver.pollTransmit(pto_at + Recovery.ms(20), &out, &sc)).?;
+    pair.client_driver.feed(pto_at + Recovery.ms(30), TestPair.server_addr, out[0..ack_tx.len], &sc);
+    try testing.expectEqual(.data_recvd, pair.client_conn.streams[h.index].send.state);
 }

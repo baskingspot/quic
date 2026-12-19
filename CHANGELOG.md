@@ -7,6 +7,18 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- Retransmit unacknowledged 1-RTT `STREAM` data on PTO expiration instead of
+  sending an empty `PING` (RFC 9002 §6.2.4):
+  - `SendStream.peekUnackedFrom` exposes the oldest unacknowledged in-flight
+    byte run (or unacknowledged `FIN`) without advancing `sent` or consuming
+    flow-control credit.
+  - `Conn.writeStreamProbe` packs unacknowledged `STREAM` bytes (handling ring
+    wrap and piggybacking owed 1-RTT ACKs) and tracks them in `sent_streams` so
+    acknowledgment or loss updates the stream cleanly.
+  - `Driver.pollProbePacket` prefers unsent/lost `STREAM` data or
+    `Conn.writeStreamProbe` on 1-RTT PTO expiration, falling back to `PING`
+    when no stream has unacknowledged data, eliminating an extra round trip on
+    tail packet loss.
 - Scale WAN congestion-avoidance pacing micro-bursts with `cwnd / 2` up to 32
   datagrams: `Pacer.min_burst_packets` rises from 8 to 32, `Pacer.refillTarget`
   rounds `cwnd / 2` up to whole datagrams (capped by `min_burst_packets * mds`

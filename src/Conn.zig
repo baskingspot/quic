@@ -3770,6 +3770,77 @@ pub fn writeStreams(self: *Conn, packing: Packing) Error!?Packet {
     };
 }
 
+/// RFC 9002 §6.2.4: seal one 1-RTT PTO probe carrying unacknowledged in-flight
+/// STREAM data from an open send stream (retransmitting across a ring wrap when
+/// room allows) without advancing `sent` or consuming connection flow-control
+/// credit. Returns `null` when no stream has unacknowledged data or when the
+/// sent-stream tracking table has no free slot (caller falls back to PING).
+pub fn writeStreamProbe(
+    self: *Conn,
+    frames: []u8,
+    out: []u8,
+    max_payload: u32,
+    now: Duration,
+) Error!?u32 {
+    self.pin();
+    const space = try self.spaceFor(.app);
+    const room: u32 = @intCast(@min(
+        @as(u64, max_payload),
+        @min(@as(u64, frames.len), payloadRoom(self, .app, out)),
+    ));
+    if (room == 0) return null;
+    if (!space.recovery.hasRoom()) return null;
+    const number = space.next_packet_number;
+    const record = self.freeRecord(number) orelse return null;
+
+    var writer: Writer = .init(frames);
+    var written: [2]Written = undefined;
+    var count: usize = 0;
+
+    for (self.stream_table.iterator()) |slot| {
+        const send = slot.send orelse continue;
+        var cursor = send.acked;
+        while (count < written.len) {
+            const probe_peek = send.peekUnackedFrom(cursor, room) orelse break;
+            const overhead = streamFrameOverhead(slot.id, probe_peek.offset);
+            if (room <= writer.pos + overhead) break;
+            const capacity: u32 = @intCast(room - writer.pos - overhead);
+            const seg = send.peekUnackedFrom(cursor, capacity) orelse break;
+            if (seg.data.len == 0 and !seg.fin) break;
+            frame.write(&writer, .{ .stream = .{
+                .id = slot.id,
+                .offset = seg.offset,
+                .data = seg.data,
+                .fin = seg.fin,
+                .length_present = true,
+            } }) catch unreachable;
+            written[count] = .{
+                .stream_id = slot.id,
+                .offset = seg.offset,
+                .length = @intCast(seg.data.len),
+                .fin = seg.fin,
+            };
+            count += 1;
+            if (seg.fin or seg.data.len == 0) break;
+            cursor = seg.offset + seg.data.len;
+            // Only pack a second slice if the first stopped early on a ring wrap.
+            if (seg.data.len == capacity) break;
+        }
+        if (count > 0) break;
+    }
+
+    if (count == 0) return null;
+
+    const piggybacked_ack = self.appendAppAck(space, &writer, room, now);
+    const length = try self.writeFrames(.app, writer.written(), out, .data(now));
+    if (piggybacked_ack) {
+        space.acked_through = space.largest_received;
+        self.recordSentAck(number, space.ranges[0].largest);
+    }
+    self.claimSentRecord(record, number, written[0..count]);
+    return length;
+}
+
 /// One packing call in progress: the frames written so far, and how far into
 /// the caller's list it got.
 const Packer = struct {
