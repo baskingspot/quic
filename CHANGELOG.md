@@ -7,6 +7,12 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- Bound the sender task's work per turn in `quic-io`: `Core.turn` and
+  `flushDirect` stop after 64 datagrams and yield the reactor, so a large sent
+  table or congestion window cannot let one fiber encrypt and send a
+  multi-megabyte burst while receive and stream-copy tasks wait behind the
+  socket mutex. `Core.turn` returns an already-due timeout when the budget
+  stops a pass with work queued.
 - Retransmit unacknowledged 1-RTT `STREAM` data on PTO expiration instead of
   sending an empty `PING` (RFC 9002 §6.2.4):
   - `SendStream.peekUnackedFrom` exposes the oldest unacknowledged in-flight
