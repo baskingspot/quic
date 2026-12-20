@@ -85,6 +85,12 @@ All notable changes to quic are recorded here. The format follows
     `error.TooManyGaps`.
   - Hardening and RFC compliance fixes across stream scheduling, flow control,
     DPLPMTUD, recovery, and UDP offload:
+    - Directional AEAD contexts and clean key teardown: `protection.SendKeys`
+      and `protection.ReceiveKeys` wrap `crypto.aead.EncryptContext` and
+      `DecryptContext` (halving OpenSSL `EVP_CIPHER_CTX` allocations per
+      epoch), and `Conn.Space.discard`, key updates, Retry rekeys,
+      `Conn.Opening.authenticate`, `Conn.deinit`, and `Driver.reset`/`deinit`
+      explicitly deinit AEAD contexts instead of zeroing live handles.
     - `Conn.refuseInitial(datagram, code, out)` builds a stateless Initial
       `CONNECTION_CLOSE` packet (RFC 9000 §10.2.2) so servers draining or at
       connection capacity can reject client Initials immediately instead of

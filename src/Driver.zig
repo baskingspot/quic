@@ -578,6 +578,9 @@ stash_is_probe: bool,
 /// True when the most recent `pollTransmit` returned a DPLPMTUD probe so
 /// `pollTransmitBatch` emits it solo without coalescing data into the same GSO.
 last_tx_was_probe: bool,
+/// True after `begin` initialized `self.conn` and before `reset`/`deinit`
+/// releases its AEAD contexts.
+conn_initialized: bool,
 pmtud: Pmtud,
 
 /// Initialize in place. `recovery` borrows `self.recovery_spaces`, so `Driver`
@@ -648,6 +651,7 @@ pub fn init(self: *Driver, options: Options) void {
         .stash_dest = Address.unspecified,
         .stash_is_probe = false,
         .last_tx_was_probe = false,
+        .conn_initialized = false,
         .pmtud = Pmtud.init(options.enable_pmtud, storage.max_datagram),
     };
     self.recovery = .init(options.loss.shared, &self.recovery_spaces);
@@ -666,6 +670,10 @@ pub fn attach(self: *Driver, streams: []Conn.Stream, slots: []Slot) void {
 /// Reset a closed driver for reuse on a new connection.
 pub fn reset(self: *Driver, loss: Conn.Loss) void {
     assert(self.phase == .closed);
+    if (self.conn_initialized) {
+        self.conn.deinit();
+        self.conn_initialized = false;
+    }
     for (self.storage.streams) |*entry| {
         if (entry.send_buffer.len > 0) {
             if (self.pool) |pool| {
@@ -729,6 +737,16 @@ pub fn reset(self: *Driver, loss: Conn.Loss) void {
     self.pmtud = Pmtud.init(self.pmtud.enabled, self.storage.max_datagram);
 }
 
+/// Release any live `Conn` AEAD contexts held by this driver. Call when
+/// tearing down a driver without calling `reset`.
+pub fn deinit(self: *Driver) void {
+    if (self.conn_initialized) {
+        self.conn.deinit();
+        self.conn_initialized = false;
+    }
+    self.* = undefined;
+}
+
 /// Start a connection at monotonic time `now`. For a server, `first` is the
 /// client's opening Initial datagram.
 pub fn begin(
@@ -742,6 +760,7 @@ pub fn begin(
     assert(scratch.scratch.len >= initial_payload_floor);
     assert(self.cid_prefix_len == 0 or self.cid_prefix_len < config.source_connection_id.len);
     self.conn.* = .init(config);
+    self.conn_initialized = true;
     self.phase = .handshaking;
     const initial_dg: u32 = if (self.pmtud.enabled)
         @min(self.storage.max_datagram, Defaults.standard_datagram)

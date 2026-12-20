@@ -92,7 +92,7 @@ const AppKeyState = struct {
     /// Previous generation receive keys for reordered packets with
     /// `pn < receive_first_pn` (RFC 9001 §6.5) or in-flight packets during a
     /// locally initiated update.
-    prev_receive_keys: ?protection.Keys,
+    prev_receive_keys: ?protection.ReceiveKeys,
     /// Lowest packet number received under the current `key_phase`.
     receive_first_pn: ?u64,
     /// Lowest packet number sent under the current `key_phase`.
@@ -715,8 +715,9 @@ pub const Opening = struct {
 
         // The same keys `init` gives a server to receive with.
         const secrets = protection.initialSecrets(self.version, self.destination_connection_id);
-        const keys = protection.deriveKeys(&secrets.client, .aes_128_gcm, self.version) catch unreachable;
-        _ = try protection.openPacket(&keys, first, long.body_offset, null, plaintext);
+        var keys = protection.deriveReceiveKeys(&secrets.client, .aes_128_gcm, self.version) catch unreachable;
+        defer keys.deinit();
+        _ = try protection.openPacketWith(&keys, first, long.body_offset, null, plaintext);
     }
 
     /// The configuration a server starts from, with this endpoint's own
@@ -953,8 +954,8 @@ const sent_ack_capacity = 16;
 /// traffic secrets, and any of them can be discarded. Absent is the only way
 /// this type says "no keys"; there is no flag next to it.
 pub const Space = struct {
-    send_keys: protection.Keys,
-    receive_keys: protection.Keys,
+    send_keys: protection.SendKeys,
+    receive_keys: protection.ReceiveKeys,
     /// RFC 9002 §6.4: the loss state shares the keys' lifetime, so a packet sent
     /// under them is accounted for here and nowhere else. It lives in the
     /// caller's `Loss.spaces`, not in this value: a discard empties it where it
@@ -989,6 +990,8 @@ pub const Space = struct {
     /// path, not to the space (RFC 9002 A.2).
     pub fn discard(self: *Space) void {
         self.recovery.discard();
+        self.send_keys.deinit();
+        self.receive_keys.deinit();
         std.crypto.secureZero(u8, mem.asBytes(&self.send_keys));
         std.crypto.secureZero(u8, mem.asBytes(&self.receive_keys));
         self.next_packet_number = 0;
@@ -1305,8 +1308,10 @@ pub fn init(config: Config) Conn {
 
     const secrets = protection.initialSecrets(config.version, config.original_destination_connection_id);
     const suite = protection.Suite.aes_128_gcm;
-    const client = protection.deriveKeys(&secrets.client, suite, config.version) catch unreachable;
-    const server = protection.deriveKeys(&secrets.server, suite, config.version) catch unreachable;
+    const send_secret = if (config.role == .client) &secrets.client else &secrets.server;
+    const recv_secret = if (config.role == .client) &secrets.server else &secrets.client;
+    const send_keys = protection.deriveSendKeys(send_secret, suite, config.version) catch unreachable;
+    const recv_keys = protection.deriveReceiveKeys(recv_secret, suite, config.version) catch unreachable;
 
     var conn: Conn = .{
         .role = config.role,
@@ -1389,8 +1394,8 @@ pub fn init(config: Config) Conn {
         .opened_local = StreamLimits.empty,
         .peer_max_streams = StreamLimits.empty,
         .initial = .{
-            .send_keys = if (config.role == .client) client else server,
-            .receive_keys = if (config.role == .client) server else client,
+            .send_keys = send_keys,
+            .receive_keys = recv_keys,
             // The handle points at the caller's `Recovery`, never at `Conn`, so
             // returning this value is safe. That is the whole reason `Loss`
             // exists.
@@ -1405,6 +1410,22 @@ pub fn init(config: Config) Conn {
     };
     if (config.peer) |peer| conn.adopt(peer);
     return conn;
+}
+
+/// Release all live packet-protection AEAD contexts and wipe cached 1-RTT
+/// secrets. Safe to call on a connection whose spaces were already discarded.
+pub fn deinit(self: *Conn) void {
+    self.discardIfPresent(.initial);
+    self.discardIfPresent(.handshake);
+    self.discardIfPresent(.app);
+    if (self.app_keys.prev_receive_keys) |*prev| {
+        prev.deinit();
+        self.app_keys.prev_receive_keys = null;
+    }
+    std.crypto.secureZero(u8, &self.app_keys.send_secret);
+    std.crypto.secureZero(u8, &self.app_keys.receive_secret);
+    self.app_keys.has_secrets = false;
+    self.* = undefined;
 }
 
 /// The space for `id` with traffic keys installed, or `error.NoKeys` when there
@@ -1642,7 +1663,7 @@ fn open(self: *Conn, at: Located, plaintext: []u8) Error!Raw {
     const opened = if (at.id == .app and (at.bytes[0] & 0x80) == 0)
         try self.openShortHeader(space, at.bytes, at.pn_offset, plaintext)
     else blk: {
-        const dec = try protection.openPacket(
+        const dec = try protection.openPacketWith(
             &space.receive_keys,
             at.bytes,
             at.pn_offset,
@@ -1691,7 +1712,7 @@ fn openShortHeader(
     pn_offset: u32,
     plaintext: []u8,
 ) Error!protection.Opened {
-    const hdr = try protection.unprotectHeader(
+    const hdr = try protection.unprotectHeaderWith(
         &space.receive_keys,
         bytes,
         pn_offset,
@@ -1699,7 +1720,7 @@ fn openShortHeader(
     );
 
     if (hdr.key_phase == self.app_keys.key_phase) {
-        const opened = try protection.decryptPayload(&space.receive_keys, bytes, hdr, plaintext);
+        const opened = try protection.decryptPayloadWith(&space.receive_keys, bytes, hdr, plaintext);
         if (packet.reservedBitsSet(bytes[0])) return error.ProtocolViolation;
         if (self.app_keys.awaiting_peer_update) {
             self.app_keys.receive_first_pn = hdr.packet_number;
@@ -1716,7 +1737,7 @@ fn openShortHeader(
             hdr.packet_number < self.app_keys.receive_first_pn.?);
     if (use_prev) {
         if (self.app_keys.prev_receive_keys) |*prev| {
-            const opened = try protection.decryptPayload(prev, bytes, hdr, plaintext);
+            const opened = try protection.decryptPayloadWith(prev, bytes, hdr, plaintext);
             if (packet.reservedBitsSet(bytes[0])) return error.ProtocolViolation;
             return opened;
         }
@@ -1729,15 +1750,15 @@ fn openShortHeader(
     if (!self.app_keys.has_secrets) return error.AuthenticationFailed;
     var next_recv_secret = protection.updateSecret(self.app_keys.receive_secret, self.version);
     defer std.crypto.secureZero(u8, &next_recv_secret);
-    var next_recv_keys = protection.updateKeys(
+    var next_recv_keys = protection.updateReceiveKeys(
         next_recv_secret,
         space.receive_keys.hp,
         space.receive_keys.suite,
         self.version,
     );
-    errdefer std.crypto.secureZero(u8, mem.asBytes(&next_recv_keys));
+    errdefer next_recv_keys.deinit();
 
-    const opened = try protection.decryptPayload(&next_recv_keys, bytes, hdr, plaintext);
+    const opened = try protection.decryptPayloadWith(&next_recv_keys, bytes, hdr, plaintext);
     // RFC 9001 §6.2: an endpoint MUST NOT initiate a key update prior to
     // handshake confirmation. Checked after AEAD succeeds so an unauthenticated
     // bit flip cannot close the connection.
@@ -1747,7 +1768,7 @@ fn openShortHeader(
     // Commit receive key rotation and retain the previous generation for
     // reordered packets.
     if (self.app_keys.prev_receive_keys) |*old_prev| {
-        std.crypto.secureZero(u8, mem.asBytes(old_prev));
+        old_prev.deinit();
     }
     self.app_keys.prev_receive_keys = space.receive_keys;
     space.receive_keys = next_recv_keys;
@@ -1760,13 +1781,13 @@ fn openShortHeader(
     // key phase.
     var next_send_secret = protection.updateSecret(self.app_keys.send_secret, self.version);
     defer std.crypto.secureZero(u8, &next_send_secret);
-    const next_send_keys = protection.updateKeys(
+    const next_send_keys = protection.updateSendKeys(
         next_send_secret,
         space.send_keys.hp,
         space.send_keys.suite,
         self.version,
     );
-    std.crypto.secureZero(u8, mem.asBytes(&space.send_keys));
+    space.send_keys.deinit();
     space.send_keys = next_send_keys;
     self.app_keys.send_secret = next_send_secret;
     self.app_keys.send_first_pn = null;
@@ -1791,7 +1812,7 @@ pub fn initiateKeyUpdate(self: *Conn) Error!void {
 
     var next_send_secret = protection.updateSecret(self.app_keys.send_secret, self.version);
     defer std.crypto.secureZero(u8, &next_send_secret);
-    const next_send_keys = protection.updateKeys(
+    const next_send_keys = protection.updateSendKeys(
         next_send_secret,
         space.send_keys.hp,
         space.send_keys.suite,
@@ -1800,21 +1821,21 @@ pub fn initiateKeyUpdate(self: *Conn) Error!void {
 
     var next_recv_secret = protection.updateSecret(self.app_keys.receive_secret, self.version);
     defer std.crypto.secureZero(u8, &next_recv_secret);
-    const next_recv_keys = protection.updateKeys(
+    const next_recv_keys = protection.updateReceiveKeys(
         next_recv_secret,
         space.receive_keys.hp,
         space.receive_keys.suite,
         self.version,
     );
 
-    std.crypto.secureZero(u8, mem.asBytes(&space.send_keys));
+    space.send_keys.deinit();
     space.send_keys = next_send_keys;
     self.app_keys.send_secret = next_send_secret;
     self.app_keys.send_first_pn = null;
     self.app_keys.send_acked = false;
 
     if (self.app_keys.prev_receive_keys) |*old_prev| {
-        std.crypto.secureZero(u8, mem.asBytes(old_prev));
+        old_prev.deinit();
     }
     self.app_keys.prev_receive_keys = space.receive_keys;
     space.receive_keys = next_recv_keys;
@@ -2899,11 +2920,14 @@ fn installSpace(
     suite: protection.Suite,
 ) Error!void {
     assert(id != .initial);
-    const client = try protection.deriveKeys(secrets.client, suite, self.version);
-    const server = try protection.deriveKeys(secrets.server, suite, self.version);
+    const send_secret = if (self.role == .client) secrets.client else secrets.server;
+    const recv_secret = if (self.role == .client) secrets.server else secrets.client;
+    var send_keys = try protection.deriveSendKeys(send_secret, suite, self.version);
+    errdefer send_keys.deinit();
+    const recv_keys = try protection.deriveReceiveKeys(recv_secret, suite, self.version);
     const space: Space = .{
-        .send_keys = if (self.role == .client) client else server,
-        .receive_keys = if (self.role == .client) server else client,
+        .send_keys = send_keys,
+        .receive_keys = recv_keys,
         .recovery = placeRecovery(self.loss, id),
         .next_packet_number = 0,
         .largest_received = null,
@@ -2917,15 +2941,16 @@ fn installSpace(
         // driver never has them (§5.2).
         .initial => unreachable,
         .handshake => {
+            if (self.handshake) |*old| old.discard();
             self.handshake = space;
             self.spaces_installed.handshake = true;
         },
         .app => {
+            if (self.app) |*old| old.discard();
+            if (self.app_keys.prev_receive_keys) |*old_prev| old_prev.deinit();
             self.app = space;
             self.spaces_installed.app = true;
             self.app_keys = AppKeyState.empty;
-            const send_secret = if (self.role == .client) secrets.client else secrets.server;
-            const recv_secret = if (self.role == .client) secrets.server else secrets.client;
             self.app_keys.send_secret = send_secret[0..protection.secret_length].*;
             self.app_keys.receive_secret = recv_secret[0..protection.secret_length].*;
             self.app_keys.has_secrets = true;
@@ -4474,8 +4499,10 @@ pub fn onRetry(self: *Conn, retry: *const packet.Retry, raw: []const u8) Error!s
 fn rekeyInitial(self: *Conn, destination_connection_id: []const u8) void {
     const secrets = protection.initialSecrets(self.version, destination_connection_id);
     const suite = protection.Suite.aes_128_gcm;
-    const client = protection.deriveKeys(&secrets.client, suite, self.version) catch unreachable;
-    const server = protection.deriveKeys(&secrets.server, suite, self.version) catch unreachable;
+    const send_secret = if (self.role == .client) &secrets.client else &secrets.server;
+    const recv_secret = if (self.role == .client) &secrets.server else &secrets.client;
+    const send_keys = protection.deriveSendKeys(send_secret, suite, self.version) catch unreachable;
+    const recv_keys = protection.deriveReceiveKeys(recv_secret, suite, self.version) catch unreachable;
 
     // §17.2.5.2 lets a client accept a Retry only before anything arrived from
     // the server, and its Initial keys only go once it has sent a Handshake
@@ -4487,6 +4514,7 @@ fn rekeyInitial(self: *Conn, destination_connection_id: []const u8) void {
     // number space after processing a Retry packet." The counter is the one
     // thing the old space keeps.
     const next_packet_number = self.initial.?.next_packet_number;
+    self.initial.?.discard();
 
     // A live space over the caller's table again: the packets sent under the old
     // keys were never seen by the server, so they are dropped rather than
@@ -4495,8 +4523,8 @@ fn rekeyInitial(self: *Conn, destination_connection_id: []const u8) void {
     // ranges are empty because a Retry is only accepted before anything arrived
     // (§17.2.5.2).
     self.initial = .{
-        .send_keys = if (self.role == .client) client else server,
-        .receive_keys = if (self.role == .client) server else client,
+        .send_keys = send_keys,
+        .receive_keys = recv_keys,
         .recovery = placeRecovery(self.loss, .initial),
         .next_packet_number = next_packet_number,
         .largest_received = null,
@@ -4688,7 +4716,7 @@ fn sealFrames(self: *Conn, id: SpaceId, frames: []const u8, out: []u8, write: Wr
     if (out.len < total) return error.NoSpace;
     if (tracked and !space.recovery.hasRoom()) return error.NoSpace;
 
-    const sealed = try protection.sealPacket(&space.send_keys, pn, pn_offset, pn_len, frames, out);
+    const sealed = try protection.sealPacketWith(&space.send_keys, pn, pn_offset, pn_len, frames, out);
     assert(sealed == total);
     self.bytes_sent += total;
 
@@ -4741,7 +4769,7 @@ fn sealAppFrames2(
     if (out.len < total) return error.NoSpace;
     if (tracked and !space.recovery.hasRoom()) return error.NoSpace;
 
-    const sealed = try protection.sealPacket2(
+    const sealed = try protection.sealPacket2With(
         &space.send_keys,
         pn,
         pn_offset,
@@ -5040,10 +5068,10 @@ pub fn refuseInitial(
     if (out.len < total) return error.NoSpace;
 
     const secrets = protection.initialSecrets(long.version, long.destination_connection_id);
-    var send_keys = protection.deriveKeys(&secrets.server, .aes_128_gcm, long.version) catch unreachable;
+    var send_keys = protection.deriveSendKeys(&secrets.server, .aes_128_gcm, long.version) catch unreachable;
     defer send_keys.deinit();
 
-    const sealed = protection.sealPacket(
+    const sealed = protection.sealPacketWith(
         &send_keys,
         0,
         offsets.packet_number,
@@ -5282,7 +5310,8 @@ test "RFC 9000 §8.1, the sending budget is a server's until the peer proves it 
     const dcid = [_]u8{ 0xe1, 0xe2 };
     const peer_cid = [_]u8{0xe3};
     const secret: [protection.secret_length]u8 = @splat(0x29);
-    const keys = protection.deriveKeys(&secret, .aes_128_gcm, .v1) catch unreachable;
+    const send_keys = protection.deriveSendKeys(&secret, .aes_128_gcm, .v1) catch unreachable;
+    const recv_keys = protection.deriveReceiveKeys(&secret, .aes_128_gcm, .v1) catch unreachable;
 
     var server_loss: LossTables = .{};
     var server: Conn = .init(.{
@@ -5294,7 +5323,7 @@ test "RFC 9000 §8.1, the sending budget is a server's until the peer proves it 
         // What `serverConfig` gives a server: §8.1 has validated nothing yet.
         .peer_address_validated = false,
     });
-    plantSpace(&server, .handshake, keys, keys);
+    plantSpace(&server, .handshake, send_keys, recv_keys);
 
     // Nothing received, nothing may be sent. This is the reflection case the
     // budget exists to close.
@@ -5793,8 +5822,9 @@ test "RFC 9000 §8.1.2, every Initial a client sends carries the token" {
     // §17.2.2: no other packet type has a token field, and `writeLong` refuses
     // one, so a machine that ever set this for another space would fail loudly.
     const secret: [protection.secret_length]u8 = @splat(0x55);
-    const keys = protection.deriveKeys(&secret, .aes_128_gcm, .v1) catch unreachable;
-    plantSpace(&client, .handshake, keys, keys);
+    const send_keys = protection.deriveSendKeys(&secret, .aes_128_gcm, .v1) catch unreachable;
+    const recv_keys = protection.deriveReceiveKeys(&secret, .aes_128_gcm, .v1) catch unreachable;
+    plantSpace(&client, .handshake, send_keys, recv_keys);
     var other: [256]u8 = undefined;
     const handshake = try client.writeFrames(.handshake, &pings(1), &other, .data(0));
     try testing.expectEqualStrings("", (try packet.parseLong(other[0..handshake])).token);
@@ -8643,7 +8673,8 @@ test "RFC 9287 §3.1, the gate holds on the wire in both spaces and both roles" 
     const dcid = [_]u8{ 0xd1, 0xd2 };
     const peer_cid = [_]u8{0xd3};
     const secret: [protection.secret_length]u8 = @splat(0x17);
-    const keys = protection.deriveKeys(&secret, .aes_128_gcm, .v1) catch unreachable;
+    const send_keys = protection.deriveSendKeys(&secret, .aes_128_gcm, .v1) catch unreachable;
+    const recv_keys = protection.deriveReceiveKeys(&secret, .aes_128_gcm, .v1) catch unreachable;
     var stub: seam.Stub = .{};
 
     var payload: [16]u8 = undefined;
@@ -8676,7 +8707,7 @@ test "RFC 9287 §3.1, the gate holds on the wire in both spaces and both roles" 
         .tls = stub.driver(),
         .grease_outbound = true,
     });
-    plantSpace(&client, .handshake, keys, keys);
+    plantSpace(&client, .handshake, send_keys, recv_keys);
     try testing.expect(try BitProbe.send(&client));
 
     // The peer did not advertise it, so it is still set.
@@ -8694,7 +8725,7 @@ test "RFC 9287 §3.1, the gate holds on the wire in both spaces and both roles" 
         .tls = stub.driver(),
         .grease_outbound = true,
     });
-    plantSpace(&greasing, .handshake, keys, keys);
+    plantSpace(&greasing, .handshake, send_keys, recv_keys);
     greasing.adopt(.{ .grease_quic_bit = true });
     try testing.expect(!try BitProbe.send(&greasing));
 
@@ -8710,7 +8741,7 @@ test "RFC 9287 §3.1, the gate holds on the wire in both spaces and both roles" 
         .tls = stub.driver(),
         .grease_outbound = true,
     });
-    plantSpace(&server, .handshake, keys, keys);
+    plantSpace(&server, .handshake, send_keys, recv_keys);
     try testing.expect(try BitProbe.send(&server));
     server.adopt(.{ .grease_quic_bit = true });
     try testing.expect(!try BitProbe.send(&server));
@@ -11957,7 +11988,7 @@ fn encodeParameters(
 /// Stand in for the TLS driver: hand an endpoint a space directly, with the
 /// keys crossed the way its role needs them. Tests that run the seam use
 /// `handshake.Stub` instead and let the machine install the space.
-fn plantSpace(conn: *Conn, id: SpaceId, send: protection.Keys, receive: protection.Keys) void {
+fn plantSpace(conn: *Conn, id: SpaceId, send: protection.SendKeys, receive: protection.ReceiveKeys) void {
     assert(id != .initial);
     // What a driver fills in: the keys for the level, and nothing else. The
     // counters, the ranges, and the loss handle start where the connection
@@ -12020,7 +12051,7 @@ fn sealWithReservedBit(sender: *Conn, id: SpaceId, payload: []const u8, out: []u
     out[0] |= if (out[0] & 0x80 != 0) 0x04 else 0x08;
 
     const space = try sender.spaceFor(id);
-    return protection.sealPacket(&space.send_keys, pn, pn_offset, pn_len, payload, out);
+    return protection.sealPacketWith(&space.send_keys, pn, pn_offset, pn_len, payload, out);
 }
 
 fn installApp(
@@ -12039,10 +12070,12 @@ fn installPaired(
     client_secret: [protection.secret_length]u8,
     server_secret: [protection.secret_length]u8,
 ) void {
-    const client_keys = protection.deriveKeys(&client_secret, .aes_128_gcm, .v1) catch unreachable;
-    const server_keys = protection.deriveKeys(&server_secret, .aes_128_gcm, .v1) catch unreachable;
-    plantSpace(client, id, client_keys, server_keys);
-    plantSpace(server, id, server_keys, client_keys);
+    const client_send = protection.deriveSendKeys(&client_secret, .aes_128_gcm, .v1) catch unreachable;
+    const server_recv = protection.deriveReceiveKeys(&client_secret, .aes_128_gcm, .v1) catch unreachable;
+    const server_send = protection.deriveSendKeys(&server_secret, .aes_128_gcm, .v1) catch unreachable;
+    const client_recv = protection.deriveReceiveKeys(&server_secret, .aes_128_gcm, .v1) catch unreachable;
+    plantSpace(client, id, client_send, client_recv);
+    plantSpace(server, id, server_send, server_recv);
 }
 
 /// Declare `sender`'s oldest unacknowledged 1-RTT packet lost the way the wire

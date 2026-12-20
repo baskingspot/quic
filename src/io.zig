@@ -758,6 +758,7 @@ pub fn Endpoint(comptime S: type) type {
             self.socket.close(io);
             self.pool.deinit(self.allocator);
             for (&self.cores) |*core| {
+                core.driver.deinit();
                 self.allocator.free(core.storage.driver_slots);
                 self.allocator.free(core.storage.slots);
                 self.allocator.free(core.storage.streams);

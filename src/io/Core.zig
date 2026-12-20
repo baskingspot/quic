@@ -1672,7 +1672,12 @@ test "RFC 9000 §13.3, a replay larger than a datagram leaves in packets that fi
 
     try f.core.replayCrypto(id, 0);
 
-    const keys = f.core.conn.handshake.?.send_keys;
+    var keys = quic.protection.deriveReceiveKeys(
+        f.client_stub.handshake_secrets.?.client,
+        .aes_128_gcm,
+        .v1,
+    ) catch unreachable;
+    defer keys.deinit();
     const io = f.threaded.io();
     var datagram: [1500]u8 = undefined;
     var plaintext: [1500]u8 = undefined;
@@ -1684,7 +1689,7 @@ test "RFC 9000 §13.3, a replay larger than a datagram leaves in packets that fi
         packets += 1;
         try testing.expect(message.data.len <= f.datagram_out.len);
         const long = try quic.packet.parseLong(message.data);
-        const opened = try quic.protection.openPacket(&keys, message.data, long.body_offset, null, &plaintext);
+        const opened = try quic.protection.openPacketWith(&keys, message.data, long.body_offset, null, &plaintext);
         try testing.expectEqual(@as(u8, 0x06), opened.payload[0]);
         var cursor: quic.Cursor = .init(opened.payload[1..]);
         const at = try quic.varint.decode(&cursor);

@@ -89,32 +89,50 @@ pub const Error = error{
 
 /// The three keys one direction uses (§5.1). `key` and `hp` are used up to
 /// `suite.keyLength()` bytes; the rest is zero.
-pub const Keys = struct {
-    suite: Suite,
-    key: [32]u8,
-    iv: [nonce_length]u8,
-    hp: [32]u8,
-    /// Reusable AEAD context for this key epoch. Native crypto backends cache
-    /// the AES-GCM schedule and GHASH tables here instead of rebuilding them
-    /// for every packet.
-    aead_ctx: backend.aead.Context,
-    /// Cached AES schedule for header-protection sampling.
-    hp_ctx: crypto.core.aes.AesEncryptCtx(Aes128),
+pub const Keys = KeysOf(backend.aead.Context);
 
-    pub fn keyBytes(self: *const Keys) []const u8 {
-        return self.key[0..self.suite.keyLength()];
-    }
+/// Directional sending keys backed by `crypto.aead.EncryptContext` (allocates
+/// a single `EVP_CIPHER_CTX` on OpenSSL instead of two).
+pub const SendKeys = KeysOf(backend.aead.EncryptContext);
 
-    pub fn headerKeyBytes(self: *const Keys) []const u8 {
-        return self.hp[0..self.suite.keyLength()];
-    }
+/// Directional receiving keys backed by `crypto.aead.DecryptContext` (allocates
+/// a single `EVP_CIPHER_CTX` on OpenSSL instead of two).
+pub const ReceiveKeys = KeysOf(backend.aead.DecryptContext);
 
-    pub fn deinit(self: *Keys) void {
-        backend.aead.deinit(&self.aead_ctx);
-        crypto.secureZero(u8, mem.asBytes(self));
-        self.* = undefined;
-    }
-};
+fn KeysOf(comptime AeadCtx: type) type {
+    return struct {
+        const Self = @This();
+
+        suite: Suite,
+        key: [32]u8,
+        iv: [nonce_length]u8,
+        hp: [32]u8,
+        /// Reusable AEAD context for this key epoch. Native crypto backends cache
+        /// the AES-GCM schedule and GHASH tables here instead of rebuilding them
+        /// for every packet.
+        aead_ctx: AeadCtx,
+        /// Cached AES schedule for header-protection sampling.
+        hp_ctx: crypto.core.aes.AesEncryptCtx(Aes128),
+
+        pub fn keyBytes(self: *const Self) []const u8 {
+            return self.key[0..self.suite.keyLength()];
+        }
+
+        pub fn headerKeyBytes(self: *const Self) []const u8 {
+            return self.hp[0..self.suite.keyLength()];
+        }
+
+        pub fn deinit(self: *Self) void {
+            if (AeadCtx == backend.aead.Context) {
+                backend.aead.deinit(&self.aead_ctx);
+            } else {
+                self.aead_ctx.deinit();
+            }
+            crypto.secureZero(u8, mem.asBytes(self));
+            self.* = undefined;
+        }
+    };
+}
 
 fn backendSuite(suite: Suite) backend.AeadAlgorithm {
     return switch (suite) {
@@ -123,17 +141,75 @@ fn backendSuite(suite: Suite) backend.AeadAlgorithm {
     };
 }
 
-fn initKeys(suite: Suite, key: [32]u8, iv: [nonce_length]u8, hp: [32]u8) Keys {
-    var out: Keys = .{
+const RawMaterial = struct {
+    key: [32]u8,
+    iv: [nonce_length]u8,
+    hp: [32]u8,
+};
+
+fn initKeysOf(comptime K: type, suite: Suite, raw: RawMaterial) K {
+    var out: K = .{
         .suite = suite,
-        .key = key,
-        .iv = iv,
-        .hp = hp,
+        .key = raw.key,
+        .iv = raw.iv,
+        .hp = raw.hp,
         .aead_ctx = undefined,
-        .hp_ctx = Aes128.initEnc(hp[0..16].*),
+        .hp_ctx = Aes128.initEnc(raw.hp[0..16].*),
     };
-    backend.aead.initInto(&out.aead_ctx, backendSuite(suite), out.keyBytes()) catch unreachable;
+    if (K == Keys) {
+        backend.aead.initInto(&out.aead_ctx, backendSuite(suite), out.keyBytes()) catch unreachable;
+    } else {
+        out.aead_ctx.initInto(backendSuite(suite), out.keyBytes()) catch unreachable;
+    }
     return out;
+}
+
+fn deriveMaterial(
+    secret: []const u8,
+    suite: Suite,
+    wire_version: version.Version,
+) Error!RawMaterial {
+    if (secret.len != suite.secretLength()) return error.SecretLengthMismatch;
+
+    var key: [32]u8 = @splat(0);
+    var hp: [32]u8 = @splat(0);
+    const labels = version.properties(wire_version);
+    const sha256_secret: [secret_length]u8 = secret[0..secret_length].*;
+    const iv = hkdf.expandLabel(nonce_length, sha256_secret, labels.iv_label, "");
+    switch (suite) {
+        .aes_128_gcm => {
+            const raw_key = hkdf.expandLabel(16, sha256_secret, labels.key_label, "");
+            const raw_hp = hkdf.expandLabel(16, sha256_secret, labels.hp_label, "");
+            @memcpy(key[0..16], &raw_key);
+            @memcpy(hp[0..16], &raw_hp);
+        },
+        .chacha20_poly1305 => {
+            key = hkdf.expandLabel(32, sha256_secret, labels.key_label, "");
+            hp = hkdf.expandLabel(32, sha256_secret, labels.hp_label, "");
+        },
+    }
+    return .{ .key = key, .iv = iv, .hp = hp };
+}
+
+fn updateMaterial(
+    secret: [secret_length]u8,
+    hp: [32]u8,
+    suite: Suite,
+    wire_version: version.Version,
+) RawMaterial {
+    var key: [32]u8 = @splat(0);
+    const labels = version.properties(wire_version);
+    const iv = hkdf.expandLabel(nonce_length, secret, labels.iv_label, "");
+    switch (suite) {
+        .aes_128_gcm => {
+            const raw_key = hkdf.expandLabel(16, secret, labels.key_label, "");
+            @memcpy(key[0..16], &raw_key);
+        },
+        .chacha20_poly1305 => {
+            key = hkdf.expandLabel(32, secret, labels.key_label, "");
+        },
+    }
+    return .{ .key = key, .iv = iv, .hp = hp };
 }
 
 pub const InitialSecrets = struct {
@@ -166,27 +242,17 @@ pub fn initialSecrets(wire_version: version.Version, destination_connection_id: 
 /// 1, "quicv2 key" for version 2. A key derived for the wrong version is a
 /// packet nobody can open, so the version is a parameter and not a default.
 pub fn deriveKeys(secret: []const u8, suite: Suite, wire_version: version.Version) Error!Keys {
-    if (secret.len != suite.secretLength()) return error.SecretLengthMismatch;
+    return initKeysOf(Keys, suite, try deriveMaterial(secret, suite, wire_version));
+}
 
-    var key: [32]u8 = @splat(0);
-    var iv: [nonce_length]u8 = @splat(0);
-    var hp: [32]u8 = @splat(0);
-    const labels = version.properties(wire_version);
-    const sha256_secret: [secret_length]u8 = secret[0..secret_length].*;
-    iv = hkdf.expandLabel(nonce_length, sha256_secret, labels.iv_label, "");
-    switch (suite) {
-        .aes_128_gcm => {
-            const raw_key = hkdf.expandLabel(16, sha256_secret, labels.key_label, "");
-            const raw_hp = hkdf.expandLabel(16, sha256_secret, labels.hp_label, "");
-            @memcpy(key[0..16], &raw_key);
-            @memcpy(hp[0..16], &raw_hp);
-        },
-        .chacha20_poly1305 => {
-            key = hkdf.expandLabel(32, sha256_secret, labels.key_label, "");
-            hp = hkdf.expandLabel(32, sha256_secret, labels.hp_label, "");
-        },
-    }
-    return initKeys(suite, key, iv, hp);
+/// Derive directional sending keys (`SendKeys`) from a traffic secret.
+pub fn deriveSendKeys(secret: []const u8, suite: Suite, wire_version: version.Version) Error!SendKeys {
+    return initKeysOf(SendKeys, suite, try deriveMaterial(secret, suite, wire_version));
+}
+
+/// Derive directional receiving keys (`ReceiveKeys`) from a traffic secret.
+pub fn deriveReceiveKeys(secret: []const u8, suite: Suite, wire_version: version.Version) Error!ReceiveKeys {
+    return initKeysOf(ReceiveKeys, suite, try deriveMaterial(secret, suite, wire_version));
 }
 
 /// RFC 9001 §6.1, RFC 9369 §3.3.2: derive the next 1-RTT traffic secret from
@@ -204,25 +270,31 @@ pub fn updateKeys(
     suite: Suite,
     wire_version: version.Version,
 ) Keys {
-    var key: [32]u8 = @splat(0);
-    var iv: [nonce_length]u8 = @splat(0);
-    const labels = version.properties(wire_version);
-    iv = hkdf.expandLabel(nonce_length, secret, labels.iv_label, "");
-    switch (suite) {
-        .aes_128_gcm => {
-            const raw_key = hkdf.expandLabel(16, secret, labels.key_label, "");
-            @memcpy(key[0..16], &raw_key);
-        },
-        .chacha20_poly1305 => {
-            key = hkdf.expandLabel(32, secret, labels.key_label, "");
-        },
-    }
-    return initKeys(suite, key, iv, hp);
+    return initKeysOf(Keys, suite, updateMaterial(secret, hp, suite, wire_version));
 }
 
-/// §5.3: the IV with the packet number exclusive-ored into its low bytes.
-pub fn nonce(keys: *const Keys, pn: u64) [nonce_length]u8 {
-    var npub = keys.iv;
+/// Derive updated directional 1-RTT sending keys (`SendKeys`).
+pub fn updateSendKeys(
+    secret: [secret_length]u8,
+    hp: [32]u8,
+    suite: Suite,
+    wire_version: version.Version,
+) SendKeys {
+    return initKeysOf(SendKeys, suite, updateMaterial(secret, hp, suite, wire_version));
+}
+
+/// Derive updated directional 1-RTT receiving keys (`ReceiveKeys`).
+pub fn updateReceiveKeys(
+    secret: [secret_length]u8,
+    hp: [32]u8,
+    suite: Suite,
+    wire_version: version.Version,
+) ReceiveKeys {
+    return initKeysOf(ReceiveKeys, suite, updateMaterial(secret, hp, suite, wire_version));
+}
+
+fn nonceFromIv(iv: [nonce_length]u8, pn: u64) [nonce_length]u8 {
+    var npub = iv;
     var i: usize = 0;
     while (i < 8) : (i += 1) {
         const shift: u6 = @intCast(i * 8);
@@ -231,8 +303,12 @@ pub fn nonce(keys: *const Keys, pn: u64) [nonce_length]u8 {
     return npub;
 }
 
-/// §5.4.1: the five-byte mask a 16-byte ciphertext sample produces.
-pub fn mask(keys: *const Keys, sample: [sample_length]u8) [mask_length]u8 {
+/// §5.3: the IV with the packet number exclusive-ored into its low bytes.
+pub fn nonce(keys: *const Keys, pn: u64) [nonce_length]u8 {
+    return nonceFromIv(keys.iv, pn);
+}
+
+fn maskImpl(keys: anytype, sample: [sample_length]u8) [mask_length]u8 {
     var out: [mask_length]u8 = undefined;
     switch (keys.suite) {
         .aes_128_gcm => {
@@ -282,13 +358,14 @@ pub fn mask(keys: *const Keys, sample: [sample_length]u8) [mask_length]u8 {
     return out;
 }
 
-/// §5.4.1, sending side: mask the first byte and the packet number in place.
-///
-/// The caller has already sealed the payload, because the sample comes from the
-/// ciphertext.
-pub fn applyHeaderProtection(keys: *const Keys, packet: []u8, pn_offset: u32) Error!void {
+/// §5.4.1: the five-byte mask a 16-byte ciphertext sample produces.
+pub fn mask(keys: *const Keys, sample: [sample_length]u8) [mask_length]u8 {
+    return maskImpl(keys, sample);
+}
+
+fn applyHeaderProtectionImpl(keys: anytype, packet: []u8, pn_offset: u32) Error!void {
     const pn_len: u3 = @truncate((packet[0] & 0x03) + 1);
-    const bytes = try sampleMask(keys, packet, pn_offset);
+    const bytes = try sampleMaskImpl(keys, packet, pn_offset);
     maskFirstByte(packet, bytes[0]);
     var i: usize = 0;
     while (i < pn_len) : (i += 1) {
@@ -296,12 +373,16 @@ pub fn applyHeaderProtection(keys: *const Keys, packet: []u8, pn_offset: u32) Er
     }
 }
 
-/// §5.4.1, receiving side: unmask in place and report the packet number length.
+/// §5.4.1, sending side: mask the first byte and the packet number in place.
 ///
-/// The length comes out of the byte this removes protection from, which is why
-/// this direction cannot read it first.
-pub fn removeHeaderProtection(keys: *const Keys, packet: []u8, pn_offset: u32) Error!u3 {
-    const bytes = try sampleMask(keys, packet, pn_offset);
+/// The caller has already sealed the payload, because the sample comes from the
+/// ciphertext.
+pub fn applyHeaderProtection(keys: *const Keys, packet: []u8, pn_offset: u32) Error!void {
+    return applyHeaderProtectionImpl(keys, packet, pn_offset);
+}
+
+fn removeHeaderProtectionImpl(keys: anytype, packet: []u8, pn_offset: u32) Error!u3 {
+    const bytes = try sampleMaskImpl(keys, packet, pn_offset);
     maskFirstByte(packet, bytes[0]);
     const pn_len: u3 = @truncate((packet[0] & 0x03) + 1);
     var i: usize = 0;
@@ -311,18 +392,26 @@ pub fn removeHeaderProtection(keys: *const Keys, packet: []u8, pn_offset: u32) E
     return pn_len;
 }
 
+/// §5.4.1, receiving side: unmask in place and report the packet number length.
+///
+/// The length comes out of the byte this removes protection from, which is why
+/// this direction cannot read it first.
+pub fn removeHeaderProtection(keys: *const Keys, packet: []u8, pn_offset: u32) Error!u3 {
+    return removeHeaderProtectionImpl(keys, packet, pn_offset);
+}
+
 fn maskFirstByte(packet: []u8, byte: u8) void {
     // Long headers protect four bits, short headers five.
     packet[0] ^= if (packet[0] & 0x80 != 0) byte & 0x0f else byte & 0x1f;
 }
 
-fn sampleMask(keys: *const Keys, packet: []const u8, pn_offset: u32) Error![mask_length]u8 {
+fn sampleMaskImpl(keys: anytype, packet: []const u8, pn_offset: u32) Error![mask_length]u8 {
     // §5.4.2: assume the packet number is four bytes and sample past it.
     const start = @as(usize, pn_offset) + 4;
     if (start + sample_length > packet.len) return error.TooShort;
     var sample: [sample_length]u8 = undefined;
     @memcpy(&sample, packet[start..][0..sample_length]);
-    return mask(keys, sample);
+    return maskImpl(keys, sample);
 }
 
 /// §5.3, sending side: seal `plaintext` into `out`, which must hold it plus
@@ -334,18 +423,38 @@ pub fn seal(
     plaintext: []const u8,
     out: []u8,
 ) Error!void {
+    return sealImpl(keys, pn, header, plaintext, out);
+}
+
+fn sealImpl(
+    keys: anytype,
+    pn: u64,
+    header: []const u8,
+    plaintext: []const u8,
+    out: []u8,
+) Error!void {
     if (out.len < plaintext.len + tag_length) return error.NoSpace;
 
-    const npub = nonce(keys, pn);
+    const npub = nonceFromIv(keys.iv, pn);
     const tag: *[tag_length]u8 = @ptrCast(out[plaintext.len..][0..tag_length]);
-    backend.aead.encrypt(
-        @constCast(&keys.aead_ctx),
-        out[0..plaintext.len],
-        tag,
-        plaintext,
-        header,
-        &npub,
-    ) catch unreachable;
+    if (@TypeOf(keys) == *const Keys) {
+        backend.aead.encrypt(
+            @constCast(&keys.aead_ctx),
+            out[0..plaintext.len],
+            tag,
+            plaintext,
+            header,
+            &npub,
+        ) catch unreachable;
+    } else {
+        @constCast(&keys.aead_ctx).encrypt(
+            out[0..plaintext.len],
+            tag,
+            plaintext,
+            header,
+            &npub,
+        ) catch unreachable;
+    }
 }
 
 /// §5.3, sending side: two-slice zero-copy seal of `head ++ body` into `out`,
@@ -358,26 +467,73 @@ pub fn seal2(
     body: []const u8,
     out: []u8,
 ) Error!void {
+    return seal2Impl(keys, pn, header, head, body, out);
+}
+
+fn seal2Impl(
+    keys: anytype,
+    pn: u64,
+    header: []const u8,
+    head: []const u8,
+    body: []const u8,
+    out: []u8,
+) Error!void {
     const total = head.len + body.len;
     if (out.len < total + tag_length) return error.NoSpace;
 
-    const npub = nonce(keys, pn);
+    const npub = nonceFromIv(keys.iv, pn);
     const tag: *[tag_length]u8 = @ptrCast(out[total..][0..tag_length]);
-    backend.aead.encrypt2(
-        @constCast(&keys.aead_ctx),
-        out[0..total],
-        tag,
-        head,
-        body,
-        header,
-        &npub,
-    ) catch unreachable;
+    if (@TypeOf(keys) == *const Keys) {
+        backend.aead.encrypt2(
+            @constCast(&keys.aead_ctx),
+            out[0..total],
+            tag,
+            head,
+            body,
+            header,
+            &npub,
+        ) catch unreachable;
+    } else {
+        @constCast(&keys.aead_ctx).encrypt2(
+            out[0..total],
+            tag,
+            head,
+            body,
+            header,
+            &npub,
+        ) catch unreachable;
+    }
 }
 
 /// Protect one packet using two-slice zero-copy AEAD (`head ++ body`) and
 /// header protection.
 pub fn sealPacket2(
     keys: *const Keys,
+    pn: u64,
+    pn_offset: u32,
+    pn_len: u3,
+    head: []const u8,
+    body: []const u8,
+    packet: []u8,
+) Error!u32 {
+    return sealPacket2Impl(keys, pn, pn_offset, pn_len, head, body, packet);
+}
+
+/// Directional sending counterpart of `sealPacket2` using `SendKeys`.
+pub fn sealPacket2With(
+    keys: *const SendKeys,
+    pn: u64,
+    pn_offset: u32,
+    pn_len: u3,
+    head: []const u8,
+    body: []const u8,
+    packet: []u8,
+) Error!u32 {
+    return sealPacket2Impl(keys, pn, pn_offset, pn_len, head, body, packet);
+}
+
+fn sealPacket2Impl(
+    keys: anytype,
     pn: u64,
     pn_offset: u32,
     pn_len: u3,
@@ -393,8 +549,8 @@ pub fn sealPacket2(
     const total = header_len + payload_len + tag_length;
     if (packet.len < total) return error.NoSpace;
 
-    try seal2(keys, pn, packet[0..header_len], head, body, packet[header_len..total]);
-    try applyHeaderProtection(keys, packet[0..total], pn_offset);
+    try seal2Impl(keys, pn, packet[0..header_len], head, body, packet[header_len..total]);
+    try applyHeaderProtectionImpl(keys, packet[0..total], pn_offset);
     return @intCast(total);
 }
 
@@ -407,21 +563,7 @@ pub fn open(
     tag: [tag_length]u8,
     out: []u8,
 ) Error!void {
-    if (out.len < ciphertext.len) return error.NoSpace;
-    if (ciphertext.len + tag_length > std.math.maxInt(u32)) return error.NoSpace;
-
-    const npub = nonce(keys, pn);
-    backend.aead.decrypt(
-        @constCast(&keys.aead_ctx),
-        out[0..ciphertext.len],
-        ciphertext,
-        &tag,
-        header,
-        &npub,
-    ) catch |err| switch (err) {
-        error.AuthenticationFailed => return error.AuthenticationFailed,
-        else => unreachable,
-    };
+    return openTagPtrImpl(keys, pn, header, ciphertext, &tag, out);
 }
 
 /// §5.3, receiving side: verify and decrypt using a caller-owned tag pointer
@@ -434,18 +576,39 @@ pub fn openTagPtr(
     tag: *const [tag_length]u8,
     out: []u8,
 ) Error!void {
+    return openTagPtrImpl(keys, pn, header, ciphertext, tag, out);
+}
+
+fn openTagPtrImpl(
+    keys: anytype,
+    pn: u64,
+    header: []const u8,
+    ciphertext: []const u8,
+    tag: *const [tag_length]u8,
+    out: []u8,
+) Error!void {
     if (out.len < ciphertext.len) return error.NoSpace;
     if (ciphertext.len + tag_length > std.math.maxInt(u32)) return error.NoSpace;
 
-    const npub = nonce(keys, pn);
-    backend.aead.decrypt(
-        @constCast(&keys.aead_ctx),
-        out[0..ciphertext.len],
-        ciphertext,
-        tag,
-        header,
-        &npub,
-    ) catch |err| switch (err) {
+    const npub = nonceFromIv(keys.iv, pn);
+    const res = if (@TypeOf(keys) == *const Keys)
+        backend.aead.decrypt(
+            @constCast(&keys.aead_ctx),
+            out[0..ciphertext.len],
+            ciphertext,
+            tag,
+            header,
+            &npub,
+        )
+    else
+        @constCast(&keys.aead_ctx).decrypt(
+            out[0..ciphertext.len],
+            ciphertext,
+            tag,
+            header,
+            &npub,
+        );
+    res catch |err| switch (err) {
         error.AuthenticationFailed => return error.AuthenticationFailed,
         else => unreachable,
     };
@@ -475,6 +638,29 @@ pub fn sealPacket(
     payload: []const u8,
     packet: []u8,
 ) Error!u32 {
+    return sealPacketImpl(keys, pn, pn_offset, pn_len, payload, packet);
+}
+
+/// Directional sending counterpart of `sealPacket` using `SendKeys`.
+pub fn sealPacketWith(
+    keys: *const SendKeys,
+    pn: u64,
+    pn_offset: u32,
+    pn_len: u3,
+    payload: []const u8,
+    packet: []u8,
+) Error!u32 {
+    return sealPacketImpl(keys, pn, pn_offset, pn_len, payload, packet);
+}
+
+fn sealPacketImpl(
+    keys: anytype,
+    pn: u64,
+    pn_offset: u32,
+    pn_len: u3,
+    payload: []const u8,
+    packet: []u8,
+) Error!u32 {
     assert(pn_len >= 1);
     assert(pn_len <= packet_number.max_len);
 
@@ -482,8 +668,8 @@ pub fn sealPacket(
     const total = header_len + payload.len + tag_length;
     if (packet.len < total) return error.NoSpace;
 
-    try seal(keys, pn, packet[0..header_len], payload, packet[header_len..total]);
-    try applyHeaderProtection(keys, packet[0..total], pn_offset);
+    try sealImpl(keys, pn, packet[0..header_len], payload, packet[header_len..total]);
+    try applyHeaderProtectionImpl(keys, packet[0..total], pn_offset);
     return @intCast(total);
 }
 
@@ -507,7 +693,26 @@ pub fn unprotectHeader(
     pn_offset: u32,
     largest_received: ?u64,
 ) Error!UnprotectedHeader {
-    const pn_len = try removeHeaderProtection(keys, packet, pn_offset);
+    return unprotectHeaderImpl(keys, packet, pn_offset, largest_received);
+}
+
+/// Directional receiving counterpart of `unprotectHeader` using `ReceiveKeys`.
+pub fn unprotectHeaderWith(
+    keys: *const ReceiveKeys,
+    packet: []u8,
+    pn_offset: u32,
+    largest_received: ?u64,
+) Error!UnprotectedHeader {
+    return unprotectHeaderImpl(keys, packet, pn_offset, largest_received);
+}
+
+fn unprotectHeaderImpl(
+    keys: anytype,
+    packet: []u8,
+    pn_offset: u32,
+    largest_received: ?u64,
+) Error!UnprotectedHeader {
+    const pn_len = try removeHeaderProtectionImpl(keys, packet, pn_offset);
 
     const header_len: u32 = pn_offset + pn_len;
     if (packet.len < @as(usize, header_len) + tag_length) return error.Truncated;
@@ -529,11 +734,30 @@ pub fn decryptPayload(
     header: UnprotectedHeader,
     plaintext: []u8,
 ) Error!Opened {
+    return decryptPayloadImpl(keys, packet, header, plaintext);
+}
+
+/// Directional receiving counterpart of `decryptPayload` using `ReceiveKeys`.
+pub fn decryptPayloadWith(
+    keys: *const ReceiveKeys,
+    packet: []const u8,
+    header: UnprotectedHeader,
+    plaintext: []u8,
+) Error!Opened {
+    return decryptPayloadImpl(keys, packet, header, plaintext);
+}
+
+fn decryptPayloadImpl(
+    keys: anytype,
+    packet: []const u8,
+    header: UnprotectedHeader,
+    plaintext: []u8,
+) Error!Opened {
     const ciphertext = packet[header.header_len .. packet.len - tag_length];
     if (plaintext.len < ciphertext.len) return error.NoSpace;
     const tag: *const [tag_length]u8 = @ptrCast(packet[packet.len - tag_length ..][0..tag_length]);
 
-    try openTagPtr(
+    try openTagPtrImpl(
         keys,
         header.packet_number,
         packet[0..header.header_len],
@@ -563,6 +787,18 @@ pub fn openPacket(
 ) Error!Opened {
     const header = try unprotectHeader(keys, packet, pn_offset, largest_received);
     return decryptPayload(keys, packet, header, plaintext);
+}
+
+/// Directional receiving counterpart of `openPacket` using `ReceiveKeys`.
+pub fn openPacketWith(
+    keys: *const ReceiveKeys,
+    packet: []u8,
+    pn_offset: u32,
+    largest_received: ?u64,
+    plaintext: []u8,
+) Error!Opened {
+    const header = try unprotectHeaderWith(keys, packet, pn_offset, largest_received);
+    return decryptPayloadWith(keys, packet, header, plaintext);
 }
 
 fn readTruncated(bytes: []const u8) u64 {
