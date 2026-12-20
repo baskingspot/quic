@@ -83,6 +83,14 @@ All notable changes to quic are recorded here. The format follows
   - `RangePool.capacity` rises from 256 to 1024 and `Conn.Datagram.next` drops
     unbookable 1-RTT out-of-order packets instead of closing the connection on
     `error.TooManyGaps`.
+  - Dynamic caller-owned stream ring resizing: `SendStream.resize` and
+    `ReceiveStream.resize` re-index live ring bytes into a caller-supplied
+    replacement buffer (enforcing RFC 9000 §4.1 on receive rings), exposed
+    through `Driver.resizeSendStream`, `Driver.resizeRecvStream`,
+    `Driver.streamRecvAtCeiling`, `Driver.streamSendCap`, and
+    `Driver.streamRecvCap`. `Defaults.initial_stream_ring_size` (64 KiB) and
+    `Defaults.initial_stream_window` (64 KiB) let streams start small and scale
+    up to `Defaults.stream_ring_size` (4 MiB) only when BDP-bound under budget.
   - `Driver.setStreamPriority` adds RFC 9218 stream urgencies (0..7, default 3)
     and `Driver.pollStreamPacket` schedules the highest-priority tier first;
     within the same priority, interactive streams with at most one datagram

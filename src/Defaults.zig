@@ -17,10 +17,13 @@ pub const jumbo_datagram: u16 = 8952;
 pub const udp_payload_max: u32 = 65507;
 /// Maximum inbound datagram payload accepted by jumbo-capable endpoints.
 pub const rx_payload_max: u32 = 9000;
-/// Per-stream send/receive ring capacity for autotuned bulk transfers (4 MiB).
+/// Initial per-stream ring capacity for dynamically grown streams (64 KiB).
+pub const initial_stream_ring_size: u32 = 64 * 1024;
+/// Maximum per-stream send/receive ring capacity for autotuned bulk transfers (4 MiB).
 pub const stream_ring_size: u32 = 4 * 1024 * 1024;
-/// Initial per-stream flow-control window before autotuning ramps up (256 KiB).
-pub const initial_stream_window: u32 = 256 * 1024;
+/// Initial per-stream flow-control window before autotuning ramps up (64 KiB,
+/// matching `initial_stream_ring_size` so streams can start on 64 KiB rings).
+pub const initial_stream_window: u32 = initial_stream_ring_size;
 /// Initial connection-wide receive window (2 MiB).
 pub const initial_conn_window: u64 = 2 * 1024 * 1024;
 /// Maximum autotuned connection-wide receive window (16 MiB).
@@ -46,7 +49,8 @@ test "Defaults invariants" {
     try testing.expect(standard_datagram < jumbo_datagram);
     try testing.expect(jumbo_datagram <= rx_payload_max);
     try testing.expect(7 * @as(u32, jumbo_datagram) <= udp_payload_max);
-    try testing.expect(initial_stream_window <= stream_ring_size);
+    try testing.expect(initial_stream_window <= initial_stream_ring_size);
+    try testing.expect(initial_stream_ring_size <= stream_ring_size);
     try testing.expect(initial_conn_window <= max_conn_window);
     try testing.expect(handshake_sent_cap < app_sent_cap);
 }

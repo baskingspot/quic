@@ -209,6 +209,48 @@ pub fn commitWrite(self: *SendStream, n: usize) Error!void {
     self.written += n;
 }
 
+/// Replace the backing send ring with `new_buf`, re-indexing all unacknowledged
+/// bytes `[acked .. written)` to their new modulo positions, and return the
+/// previous buffer. Returns `error.NoSpace` without modifying the stream when
+/// `new_buf` cannot hold the unacknowledged bytes (or is empty). The caller
+/// must ensure no slices borrowed from `writableContiguous` or `peekSegment`
+/// remain in use.
+pub fn resize(self: *SendStream, new_buf: []u8) error{NoSpace}![]u8 {
+    assert(self.acked <= self.written);
+    assert(self.written - self.acked <= self.buffer.len);
+    const live: usize = @intCast(self.written - self.acked);
+    if (new_buf.len == 0 or new_buf.len < live) return error.NoSpace;
+    if (new_buf.ptr == self.buffer.ptr and new_buf.len == self.buffer.len) return self.buffer;
+    assert(!slicesOverlap(new_buf, self.buffer));
+
+    if (live > 0) copyRing(new_buf, self.buffer, self.acked, live);
+    const old = self.buffer;
+    self.buffer = new_buf;
+    return old;
+}
+
+fn slicesOverlap(a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    const a_start = @intFromPtr(a.ptr);
+    const b_start = @intFromPtr(b.ptr);
+    return a_start < b_start + b.len and b_start < a_start + a.len;
+}
+
+fn copyRing(dst: []u8, src: []const u8, start_offset: u64, len: usize) void {
+    assert(len <= src.len);
+    assert(len <= dst.len);
+    var offset = start_offset;
+    var remaining = len;
+    while (remaining > 0) {
+        const src_idx: usize = @intCast(offset % src.len);
+        const dst_idx: usize = @intCast(offset % dst.len);
+        const chunk = @min(remaining, @min(src.len - src_idx, dst.len - dst_idx));
+        @memcpy(dst[dst_idx..][0..chunk], src[src_idx..][0..chunk]);
+        offset += chunk;
+        remaining -= chunk;
+    }
+}
+
 /// Record that the application has no more data.
 ///
 /// This does not end the stream on its own: §3.1 waits for a STREAM frame with
@@ -1387,4 +1429,42 @@ test "SendStream: writableContiguous and commitWrite cross ring wrap and respect
     try stream.finish();
     try testing.expectError(error.Closed, stream.writableContiguous());
     try testing.expectError(error.Closed, stream.commitWrite(1));
+}
+
+test "SendStream: resize grows across ring wrap, shrinks when drained, and rejects under-sized buffers" {
+    var small: [8]u8 = undefined;
+    var big: [16]u8 = undefined;
+    var stream: SendStream = .init(0, &small, 64);
+
+    // Advance and ack 5 bytes so the next 6 bytes wrap around index 8.
+    try stream.write("01234");
+    _ = stream.nextSegment(5).?;
+    try stream.onAck(0, 5, false);
+    try stream.write("abcdef");
+
+    // Too small to hold the 6 unacked bytes -> error.NoSpace, stream unchanged.
+    var tiny: [4]u8 = undefined;
+    try testing.expectError(error.NoSpace, stream.resize(&tiny));
+    try testing.expectEqual(@as(usize, 8), stream.buffer.len);
+
+    // Grow 8 -> 16 with wrapped live bytes.
+    const old = try stream.resize(&big);
+    try testing.expectEqual(@intFromPtr(&small), @intFromPtr(old.ptr));
+    try testing.expectEqual(@as(usize, 16), stream.buffer.len);
+
+    // Write more bytes and verify every segment matches across the resize.
+    try stream.write("ghijkl");
+    var collected: [12]u8 = undefined;
+    var got: usize = 0;
+    while (stream.nextSegment(16)) |seg| {
+        @memcpy(collected[got..][0..seg.data.len], seg.data);
+        got += seg.data.len;
+    }
+    try testing.expectEqualStrings("abcdefghijkl", &collected);
+
+    // Ack all 12 bytes, then shrink back to 8 bytes.
+    try stream.onAck(5, 12, false);
+    const old_big = try stream.resize(&small);
+    try testing.expectEqual(@intFromPtr(&big), @intFromPtr(old_big.ptr));
+    try testing.expectEqual(@as(usize, 8), stream.buffer.len);
 }

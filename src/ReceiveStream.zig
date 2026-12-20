@@ -91,6 +91,9 @@ max_window: u64,
 /// Monotonic time of the last organic MAX_STREAM_DATA raise, for the RTT
 /// heuristic. Zero means no raise has been sent yet.
 last_update: ?u64,
+/// Whether receive flow-control autotuning wanted to grow past `max_window`
+/// (cleared when `resize` replaces the ring with a larger buffer).
+window_capped: bool,
 /// The final size, once a FIN or a RESET_STREAM tells us (§4.5).
 final_size: ?u64 = null,
 reset_code: ?u64 = null,
@@ -116,6 +119,7 @@ pub fn init(id: u64, buffer: []u8, limit: u64) ReceiveStream {
         // backpressure behavior.
         .max_window = @max(limit, buffer.len),
         .last_update = null,
+        .window_capped = false,
         .final_size = null,
         .reset_code = null,
         .stop_sending_code = null,
@@ -208,6 +212,89 @@ pub fn commitMaxStreamData(self: *ReceiveStream, limit: u64, now: u64) void {
     self.limit = limit;
     self.window_size = @min(limit - self.read_offset, self.max_window);
     self.last_update = now;
+}
+
+/// Whether receive flow-control autotuning wants a larger ring buffer than
+/// `max_window` (either a prior `MAX_STREAM_DATA` was capped at `max_window`,
+/// or a quarter-window has already been consumed within two smoothed RTTs).
+pub fn isAtWindowCeiling(self: *const ReceiveStream, now: u64, rtt: u64) bool {
+    if (self.state != .recv) return false;
+    if (self.window_size < self.max_window) return false;
+    if (self.window_capped) return true;
+    if (self.nextMaxStreamData() == null) return false;
+    return FlowControl.tuned(
+        self.window_size,
+        self.max_window *| 2,
+        self.last_update,
+        now,
+        rtt,
+    ) > self.max_window;
+}
+
+/// Replace the backing receive ring with `new_buf`, re-indexing all unread
+/// contiguous bytes and out-of-order reassembly ranges to their new modulo
+/// positions, updating `max_window = new_buf.len`, and returning the previous
+/// buffer. Enforces RFC 9000 §4.1 by returning `error.NoSpace` if `new_buf`
+/// cannot hold the already-advertised receive window `limit - read_offset` (or
+/// any buffered bytes up to `highest`). The caller must ensure no slice
+/// borrowed via `peekContiguous` remains in use.
+pub fn resize(self: *ReceiveStream, new_buf: []u8) error{NoSpace}![]u8 {
+    assert(self.limit >= self.read_offset);
+    assert(self.contiguous_end >= self.read_offset);
+    const required: u64 = @max(self.limit, self.highest) - self.read_offset;
+    if (new_buf.len == 0 or new_buf.len < required) return error.NoSpace;
+    if (new_buf.ptr == self.buffer.ptr and new_buf.len == self.buffer.len) return self.buffer;
+    assert(!slicesOverlap(new_buf, self.buffer));
+
+    const contig_len: usize = @intCast(self.contiguous_end - self.read_offset);
+    if (contig_len > 0) {
+        copyRing(new_buf, self.buffer, self.read_offset, contig_len);
+    }
+
+    const inline_count = @min(self.pending_len, pending_capacity);
+    for (self.pending[0..inline_count]) |run| {
+        const len: usize = @intCast(run.end - run.start);
+        copyRing(new_buf, self.buffer, run.start, len);
+    }
+    if (self.range_pool) |pool| {
+        var cur = self.overflow_head;
+        while (cur != RangePool.none) {
+            const start = pool.starts[cur];
+            const end = pool.ends[cur];
+            const len: usize = @intCast(end - start);
+            copyRing(new_buf, self.buffer, start, len);
+            cur = pool.next[cur];
+        }
+    }
+
+    const old = self.buffer;
+    self.buffer = new_buf;
+    self.max_window = new_buf.len;
+    self.window_size = @min(self.window_size, self.max_window);
+    self.window_capped = false;
+    return old;
+}
+
+fn slicesOverlap(a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    const a_start = @intFromPtr(a.ptr);
+    const b_start = @intFromPtr(b.ptr);
+    return a_start < b_start + b.len and b_start < a_start + a.len;
+}
+
+fn copyRing(dst: []u8, src: []const u8, start_offset: u64, len: usize) void {
+    assert(len <= src.len);
+    assert(len <= dst.len);
+    var offset = start_offset;
+    var remaining = len;
+    while (remaining > 0) {
+        const src_idx: usize = @intCast(offset % src.len);
+        const dst_idx: usize = @intCast(offset % dst.len);
+        const chunk = @min(remaining, @min(src.len - src_idx, dst.len - dst_idx));
+        @memcpy(dst[dst_idx..][0..chunk], src[src_idx..][0..chunk]);
+        offset += chunk;
+        remaining -= chunk;
+    }
 }
 
 fn updateDue(limit: u64, read_offset: u64, window_size: u64) bool {
@@ -827,4 +914,77 @@ test "ReceiveStream: peekContiguous and advanceRead cross ring wrap and settle F
     try stream.advanceRead(4);
     try testing.expectEqual(State.data_read, stream.state);
     try testing.expectEqualStrings("", try stream.peekContiguous());
+}
+
+test "ReceiveStream: resize preserves wrapped contiguous and out-of-order RangePool data" {
+    var pool: RangePool = .init();
+    var small: [32]u8 = undefined;
+    var big: [128]u8 = undefined;
+    var stream: ReceiveStream = .init(0, &small, 32);
+    stream.attachPool(&pool);
+    defer stream.releasePool();
+
+    // Advance read_offset to 20 so the ring wraps around 32.
+    try testing.expect((try stream.onData(0, "0123456789abcdefghij", false)) == .accepted);
+    var scratch: [20]u8 = undefined;
+    try testing.expectEqual(@as(usize, 20), try stream.readInto(&scratch));
+    stream.commitMaxStreamData(52, 1_000);
+
+    // Store contiguous bytes [20..24) plus 10 disjoint out-of-order gaps
+    // (8 inline + 2 spilled into RangePool) spanning across the wrap at 32.
+    try testing.expect((try stream.onData(20, "ABCD", false)) == .accepted);
+    var gap: u64 = 0;
+    while (gap < 10) : (gap += 1) {
+        const off = 25 + gap * 2;
+        const ch: u8 = @intCast('a' + gap);
+        try testing.expect((try stream.onData(off, &.{ch}, false)) == .accepted);
+    }
+    try testing.expectEqual(@as(usize, 10), stream.pending_len);
+
+    // Reject a buffer smaller than `limit - read_offset` (32 B).
+    var tiny: [16]u8 = undefined;
+    try testing.expectError(error.NoSpace, stream.resize(&tiny));
+
+    // Grow 32 -> 128 and verify every contiguous and out-of-order byte survives.
+    const old = try stream.resize(&big);
+    try testing.expectEqual(@intFromPtr(&small), @intFromPtr(old.ptr));
+    try testing.expectEqual(@as(u64, 128), stream.max_window);
+    try testing.expect(!stream.window_capped);
+
+    // Fill the missing 1-byte gaps so all 25 bytes [20..45) become contiguous.
+    try testing.expect((try stream.onData(24, "_", false)) == .accepted);
+    gap = 0;
+    while (gap < 9) : (gap += 1) {
+        try testing.expect((try stream.onData(26 + gap * 2, "_", false)) == .accepted);
+    }
+    var out: [24]u8 = undefined;
+    try testing.expectEqual(@as(usize, 24), try stream.readInto(&out));
+    try testing.expectEqualStrings("ABCD_a_b_c_d_e_f_g_h_i_j", &out);
+}
+
+test "ReceiveStream: isAtWindowCeiling fires only when bulk consumption beats 2*RTT" {
+    var small: [64]u8 = undefined;
+    var big: [256]u8 = undefined;
+    var stream: ReceiveStream = .init(0, &small, 64);
+
+    // Fresh stream with no reads is NOT at ceiling even though window_size == max_window.
+    try testing.expect(!stream.isAtWindowCeiling(1_000, 100));
+
+    // Small 8-byte query (< quarter window) does not trigger ceiling.
+    stream.noteDataReceived(1_000);
+    try testing.expect((try stream.onData(0, "SELECT 1", false)) == .accepted);
+    try stream.advanceRead(8);
+    try testing.expect(!stream.isAtWindowCeiling(1_050, 100));
+
+    // Quarter-window (16 B) consumed slowly (> 2*RTT) does NOT trigger ceiling.
+    try testing.expect((try stream.onData(8, "0123456789abcdef", false)) == .accepted);
+    try stream.advanceRead(16);
+    try testing.expect(!stream.isAtWindowCeiling(2_000, 100));
+
+    // Same consumption within 2*RTT DOES trigger ceiling.
+    try testing.expect(stream.isAtWindowCeiling(1_150, 100));
+
+    // Resizing to 256 B clears ceiling immediately.
+    _ = try stream.resize(&big);
+    try testing.expect(!stream.isAtWindowCeiling(1_150, 100));
 }

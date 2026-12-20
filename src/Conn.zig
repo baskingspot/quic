@@ -4271,6 +4271,7 @@ pub fn writeFlowControl(
 /// the same rule a receiver applies to a MAX frame it reads.
 fn onFlowControlSent(self: *Conn, number: u64, frames: []const frame.Frame, now: Duration) void {
     const consumed = self.consumedBytes();
+    const rtt = self.loss.shared.rtt.smoothed;
     for (frames) |value| {
         switch (value) {
             .max_data => |limit| {
@@ -4280,7 +4281,19 @@ fn onFlowControlSent(self: *Conn, number: u64, frames: []const frame.Frame, now:
             .max_stream_data => |data| {
                 const entry = self.stream(data.stream_id) orelse continue;
                 const before = entry.recv.window_size;
+                const prev_update = entry.recv.last_update;
                 entry.recv.commitMaxStreamData(data.maximum, now);
+                if (entry.recv.window_size >= entry.recv.max_window and
+                    FlowControl.tuned(
+                        before,
+                        entry.recv.max_window *| 2,
+                        prev_update,
+                        now,
+                        rtt,
+                    ) > entry.recv.max_window)
+                {
+                    entry.recv.window_capped = true;
+                }
                 if (entry.recv.window_size > before) {
                     self.receive_window.ensureWindowLowerBound(
                         entry.recv.window_size + entry.recv.window_size / 2,

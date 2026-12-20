@@ -1570,6 +1570,68 @@ pub fn streamSendRoom(
     return send.buffer.len - @as(usize, @intCast(send.written - send.acked));
 }
 
+/// Errors returned when replacing a live stream's send or receive ring buffer.
+pub const StreamResizeError = error{ StreamClosed, WrongDirection, NoSpace };
+
+/// Replace a held stream's backing send ring with `new_buf`, re-indexing all
+/// unacknowledged bytes and returning the previous buffer. Updates the slot's
+/// `send_buffer` so `Pool.destroy` returns the current buffer on reclaim.
+/// Caller must ensure no slice borrowed via `writableStream` is in flight.
+pub fn resizeSendStream(self: *Driver, h: Held, new_buf: []u8) StreamResizeError![]u8 {
+    const entry = try self.heldStream(h);
+    if (!entry.canSend()) return error.WrongDirection;
+    assert(!slicesOverlap(new_buf, entry.recv_buffer));
+    const old = try entry.send.resize(new_buf);
+    entry.send_buffer = new_buf;
+    return old;
+}
+
+/// Replace a held stream's backing receive ring with `new_buf`, re-indexing
+/// unread contiguous and out-of-order bytes, updating `max_window = new_buf.len`,
+/// and returning the previous buffer. Updates the slot's `recv_buffer` so
+/// `Pool.destroy` returns the current buffer on reclaim. Caller must ensure no
+/// slice borrowed via `peekStream` is in flight.
+pub fn resizeRecvStream(self: *Driver, h: Held, new_buf: []u8) StreamResizeError![]u8 {
+    const entry = try self.heldStream(h);
+    if (!entry.canRecv()) return error.WrongDirection;
+    assert(!slicesOverlap(new_buf, entry.send_buffer));
+    const old = try entry.recv.resize(new_buf);
+    entry.recv_buffer = new_buf;
+    return old;
+}
+
+/// Whether a held stream's receive autotuning wants a larger ring buffer than
+/// its current ceiling (`recv.max_window`).
+pub fn streamRecvAtCeiling(
+    self: *Driver,
+    h: Held,
+) error{ StreamClosed, WrongDirection }!bool {
+    const entry = try self.heldStream(h);
+    if (!entry.canRecv()) return error.WrongDirection;
+    return entry.recv.isAtWindowCeiling(self.received_at, self.recovery.shared.rtt.smoothed);
+}
+
+/// Current backing send-ring capacity in bytes for a held stream.
+pub fn streamSendCap(self: *Driver, h: Held) error{ StreamClosed, WrongDirection }!usize {
+    const entry = try self.heldStream(h);
+    if (!entry.canSend()) return error.WrongDirection;
+    return entry.send.buffer.len;
+}
+
+/// Current backing receive-ring capacity in bytes for a held stream.
+pub fn streamRecvCap(self: *Driver, h: Held) error{ StreamClosed, WrongDirection }!usize {
+    const entry = try self.heldStream(h);
+    if (!entry.canRecv()) return error.WrongDirection;
+    return entry.recv.buffer.len;
+}
+
+fn slicesOverlap(a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    const a_start = @intFromPtr(a.ptr);
+    const b_start = @intFromPtr(b.ptr);
+    return a_start < b_start + b.len and b_start < a_start + a.len;
+}
+
 /// Queue a FIN on the send half of a held stream.
 pub fn finishSending(self: *Driver, h: Held) (Failure || error{StreamClosed})!void {
     _ = try self.heldStream(h);
@@ -5647,4 +5709,75 @@ test "Driver: onPathMtuExceeded handles probe EMSGSIZE and 0-RTT mid-connection 
     try testing.expectEqual(payload.len, got);
     try testing.expectEqualSlices(u8, &payload, &collected);
     try testing.expectEqual(@as(usize, 0), (try pair.server_driver.peekStream(sh.?)).len);
+}
+
+test "Driver: resizeSendStream and resizeRecvStream grow and shrink live rings cleanly" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 130_000_000_000;
+    try pair.init(60_000, 2, t0);
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+    // Give the server a non-zero smoothed RTT sample (TestPair.pump delivers
+    // with 0 ns wire latency) so receive-window autotuning is active.
+    pair.server_driver.recovery.shared.rtt.smoothed = Recovery.ms(10);
+
+    const ch = try pair.client_driver.tryOpenStream(.bidi);
+    try testing.expectEqual(@as(usize, 4096), try pair.client_driver.streamSendCap(ch));
+
+    // Fill the 4 KiB send ring completely, verify WouldBlock, then grow to 16 KiB.
+    var payload: [6000]u8 = undefined;
+    for (&payload, 0..) |*b, i| b.* = @truncate(i * 17 + 9);
+    try testing.expectEqual(@as(usize, 4096), try pair.client_driver.writeStream(ch, &payload));
+    try testing.expectError(error.WouldBlock, pair.client_driver.writeStream(ch, "x"));
+
+    var big_send: [16 * 1024]u8 = undefined;
+    const old_send = try pair.client_driver.resizeSendStream(ch, &big_send);
+    try testing.expectEqual(@as(usize, 4096), old_send.len);
+    try testing.expectEqual(@as(usize, 16 * 1024), try pair.client_driver.streamSendCap(ch));
+    try testing.expectEqual(
+        payload.len - 4096,
+        try pair.client_driver.writeStream(ch, payload[4096..]),
+    );
+    try pair.client_driver.finishSending(ch);
+
+    // Pump first flight so server accepts stream and consumes a quarter window.
+    var now = t0 + Recovery.ms(40);
+    try pair.pump(now);
+    const sh = (try pair.server_driver.acceptStream()).?;
+    try testing.expectEqual(@as(usize, 4096), try pair.server_driver.streamRecvCap(sh));
+
+    var collected: [6000]u8 = undefined;
+    var got: usize = 0;
+    var grew_recv = false;
+    var big_recv: [16 * 1024]u8 = undefined;
+    while (got < payload.len) {
+        while (true) {
+            const slice = pair.server_driver.peekStream(sh) catch |err| switch (err) {
+                error.WouldBlock => break,
+                else => return err,
+            };
+            if (slice.len == 0) break;
+            @memcpy(collected[got..][0..slice.len], slice);
+            got += slice.len;
+            try pair.server_driver.advanceStream(sh, slice.len);
+        }
+        if (!grew_recv and try pair.server_driver.streamRecvAtCeiling(sh)) {
+            const old_recv = try pair.server_driver.resizeRecvStream(sh, &big_recv);
+            try testing.expectEqual(@as(usize, 4096), old_recv.len);
+            try testing.expectEqual(@as(usize, 16 * 1024), try pair.server_driver.streamRecvCap(sh));
+            try testing.expect(!(try pair.server_driver.streamRecvAtCeiling(sh)));
+            grew_recv = true;
+        }
+        now += Recovery.ms(5);
+        try pair.pump(now);
+    }
+    try testing.expect(grew_recv);
+    try testing.expectEqual(payload.len, got);
+    try testing.expectEqualSlices(u8, &payload, &collected);
+
+    // Once all sent bytes are acknowledged, send ring shrinks back to 4 KiB.
+    const old_big = try pair.client_driver.resizeSendStream(ch, old_send);
+    try testing.expectEqual(@as(usize, 16 * 1024), old_big.len);
+    try testing.expectEqual(@as(usize, 4096), try pair.client_driver.streamSendCap(ch));
 }
