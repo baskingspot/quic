@@ -22,8 +22,8 @@ pub const Range = struct {
 /// Disjoint runs stored inline in each stream before spilling into the pool.
 pub const inline_capacity: usize = 8;
 
-/// Shared overflow nodes per connection (256 * 18 B = 4,608 B per connection).
-pub const capacity: usize = 256;
+/// Shared overflow nodes per connection (1024 * 18 B = 18,432 B per connection).
+pub const capacity: usize = 1024;
 
 /// Sentinel index for the end of an intrusive free or overflow list.
 pub const none: u16 = std.math.maxInt(u16);

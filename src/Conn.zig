@@ -2393,8 +2393,19 @@ pub const Datagram = struct {
             };
             // Once the packet opened, a bad frame is a connection error, not a
             // packet to skip: the peer's own bytes arrived intact and say
-            // something invalid (§12.4).
-            const opened = try conn.finish(raw, frames, stream_events, events, now);
+            // something invalid (§12.4). The one local-resource exception is
+            // `error.TooManyGaps` in 1-RTT space when `RangePool` fills under
+            // heavy burst reordering or loss: discard the unbookable packet
+            // without acknowledging it so the sender retransmits once earlier
+            // gaps close, rather than tearing down a multiplexed connection.
+            const opened = conn.finish(raw, frames, stream_events, events, now) catch |err| switch (err) {
+                error.TooManyGaps => if (raw.id == .app) {
+                    assert(self.dropped < math.maxInt(u16));
+                    self.dropped += 1;
+                    continue;
+                } else return err,
+                else => return err,
+            };
             try conn.commitPacket(raw.id, raw.packet_number, opened.ack_eliciting, now);
             return opened;
         }
