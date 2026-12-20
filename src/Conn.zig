@@ -1239,6 +1239,9 @@ crypto_sent: [3]SentCrypto,
 /// The open streams, and the storage behind each one.
 stream_table: StreamTable,
 streams: []Stream,
+/// Where `freeStream` starts looking: just past the entry last opened, or the
+/// entry last freed, so opening a stream does not rescan the occupied ones.
+free_stream_hint: usize,
 /// §4.1: the receive window across all streams, and the send allowance the peer
 /// gave.
 receive_window: FlowControl,
@@ -1363,6 +1366,7 @@ pub fn init(config: Config) Conn {
         },
         .stream_table = .init(config.stream_slots),
         .streams = config.streams,
+        .free_stream_hint = 0,
         .range_pool = .init(),
         .receive_window = .initTuned(
             config.receive_limit,
@@ -3044,11 +3048,22 @@ fn streamOf(slot: *StreamTable.Slot) *Stream {
     return @fieldParentPtr("send", slot.send.?);
 }
 
+/// The lowest unused entry index in `streams`, or null when every entry is open.
+/// `free_stream_hint` is maintained as a strict lower bound: every entry at an
+/// index below it is open, so scanning upward from it always returns the exact
+/// lowest free index — matching `Driver.arm(count)`'s lowest-index buffer
+/// placement invariant.
 fn freeStream(self: *Conn) ?usize {
-    for (self.streams, 0..) |*entry, index| {
+    for (self.streams[self.free_stream_hint..], self.free_stream_hint..) |*entry, index| {
         if (!entry.isOpen()) return index;
     }
     return null;
+}
+
+/// Every entry below `index` was open when `freeStream` returned `index`, and
+/// `index` is now open too, so `index + 1` is the new strict lower bound.
+fn noteStreamTaken(self: *Conn, index: usize) void {
+    self.free_stream_hint = index + 1;
 }
 
 /// Open a stream this endpoint initiates (§2.1), with a send half and, for a
@@ -3082,6 +3097,7 @@ pub fn openStream(self: *Conn, id: u64) Error!*Stream {
 
     const index = self.freeStream() orelse return error.StreamLimit;
     const entry = &self.streams[index];
+    self.noteStreamTaken(index);
     entry.send = SendStream.init(id, entry.send_buffer, self.send_streams.forOpening(id));
     entry.send.attachPool(&self.range_pool);
     entry.halves = .send_only;
@@ -3158,6 +3174,7 @@ fn streamFor(self: *Conn, id: u64) Error!*Stream {
 
     const index = self.freeStream() orelse return error.StreamLimit;
     const entry = &self.streams[index];
+    self.noteStreamTaken(index);
     entry.recv = ReceiveStream.init(id, entry.recv_buffer, entry.recv_limit_bytes);
     entry.recv.attachPool(&self.range_pool);
     entry.max_stream_data = .idle;
@@ -3196,8 +3213,11 @@ pub fn closeStream(self: *Conn, id: u64) Error!void {
     }
 
     try self.stream_table.close(id);
-    // The buffers are the caller's and stay; the state is this slot's to lose,
-    // so the next stream can use it.
+    // The buffers are the caller's and stay; pull the lower bound down so the
+    // next `freeStream` still returns the exact lowest unused index.
+    const freed = (@intFromPtr(entry) - @intFromPtr(self.streams.ptr)) / @sizeOf(Stream);
+    assert(freed < self.streams.len);
+    self.free_stream_hint = @min(self.free_stream_hint, freed);
     entry.halves = .unused;
     entry.send = undefined;
     entry.recv = undefined;

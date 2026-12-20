@@ -101,14 +101,14 @@ fn initialBurst(max_datagram_size: u32) u64 {
     );
 }
 
-/// Update the pacer's datagram size once the peer's `max_udp_payload_size`
-/// (RFC 9000 §18.2) lowers it.
+/// Follow a lowered maximum datagram size (RFC 9000 §18.2): the burst ceiling is
+/// recomputed for it and any tokens above the new ceiling are dropped.
 pub fn setMaxDatagramSize(self: *Pacer, max_datagram_size: u32) void {
     assert(max_datagram_size > 0);
     assert(max_datagram_size <= Congestion.max_datagram_size_limit);
     self.max_datagram_size = max_datagram_size;
     self.max_burst = initialBurst(max_datagram_size);
-    if (self.tokens > self.max_burst) self.tokens = self.max_burst;
+    self.tokens = @min(self.tokens, self.max_burst);
 }
 
 /// Effective burst ceiling for the current congestion window and path regime.
@@ -515,4 +515,15 @@ test "Pacer: jumbo datagram scales max_burst to one 64 KiB GSO batch while keepi
     // Standard MTU stays unchanged at 10 packets.
     const std_pacer: Pacer = .init(1452);
     try testing.expectEqual(@as(u64, 10 * 1452), std_pacer.max_burst);
+}
+
+// RFC 9000 §18.2: a lowered datagram size lowers the burst ceiling, and tokens
+// above it are dropped.
+test "RFC 9002 §7.7, a lowered datagram size shrinks the burst ceiling and tokens" {
+    var pacer = Pacer.init(1452);
+    try testing.expectEqual(@as(u64, 10 * 1452), pacer.max_burst);
+    pacer.setMaxDatagramSize(1280);
+    try testing.expectEqual(@as(u32, 1280), pacer.max_datagram_size);
+    try testing.expectEqual(@as(u64, 10 * 1280), pacer.max_burst);
+    try testing.expectEqual(@as(u64, 10 * 1280), pacer.tokens);
 }

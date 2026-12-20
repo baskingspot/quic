@@ -659,6 +659,9 @@ pub const Tls = struct {
     our_alert: ?u8,
     /// The alert description the peer sent, when one arrived.
     alert: ?u8,
+    /// True when the handshake failed because the peer offered no key-exchange
+    /// group accepted by this endpoint's policy.
+    kex_policy_rejected: bool,
     /// The traffic secrets the last `secrets` call reported, one pair per
     /// level. The seam lets a driver hand back borrowed bytes and promises they
     /// stay valid until the next call, so the bytes live here: the core returns
@@ -733,6 +736,7 @@ pub const Tls = struct {
             .failure = crypto_error + internal_error,
             .our_alert = null,
             .alert = null,
+            .kex_policy_rejected = false,
             .handshake_secrets = .{},
             .app_secrets = .{},
         };
@@ -855,6 +859,31 @@ pub const Tls = struct {
             .client => |*client| client.negotiatedGroup(),
             .server => |*server| server.negotiatedGroup(),
         };
+    }
+
+    /// The TLS 1.3 cipher suite the handshake settled on, or null before
+    /// ServerHello is processed.
+    pub fn selectedSuite(self: *const Tls) ?tls.CipherSuite {
+        return switch (self.engine) {
+            .client => |*client| client.selectedSuite(),
+            .server => |*server| server.selectedSuite(),
+        };
+    }
+
+    /// The SNI host name the client offered in ClientHello (server role only),
+    /// or null if absent or not yet received. Owned by the core engine, so it
+    /// remains valid after the handshake flight buffers are released.
+    pub fn clientServerName(self: *const Tls) ?[]const u8 {
+        return switch (self.engine) {
+            .client => null,
+            .server => |*server| server.clientServerName(),
+        };
+    }
+
+    /// Whether the handshake failed because the peer offered no key-exchange
+    /// group accepted by this endpoint's policy.
+    pub fn kexPolicyRejected(self: *const Tls) bool {
+        return self.kex_policy_rejected;
     }
 
     /// The transport error code for the failure, once `failed`.
@@ -1181,6 +1210,7 @@ pub const Tls = struct {
 
     fn fail(self: *Tls, err: anyerror) seam.Error {
         self.failed = true;
+        if (err == error.KeyExchangePolicyRejected) self.kex_policy_rejected = true;
         const mapped: ?u8 = if (tls.alert.alertForError(err)) |desc| @backingInt(desc) else null;
         self.failure = crypto_error + (self.our_alert orelse self.alert orelse mapped orelse internal_error);
         // A caller-owned buffer that is too small is the caller's error, and
@@ -1546,6 +1576,11 @@ test "RFC 9001 §4, a Storage of the smallest limits that hold the fixture compl
     try testing.expect(server.fixed.engine.done());
     try testing.expectEqualStrings("h3", client.fixed.engine.selectedAlpn().?);
     try testing.expectEqualStrings("h3", server.fixed.engine.selectedAlpn().?);
+    try testing.expect(client.fixed.engine.selectedSuite() != null);
+    try testing.expectEqual(client.fixed.engine.selectedSuite(), server.fixed.engine.selectedSuite());
+    try testing.expectEqualStrings(&name, server.fixed.engine.clientServerName().?);
+    try testing.expect(client.fixed.engine.clientServerName() == null);
+    try testing.expect(!server.fixed.engine.kexPolicyRejected());
     try testing.expectEqualSlices(u8, &client_parameters, server.fixed.engine.peerTransportParameters().?);
     try testing.expectEqualSlices(u8, &server_parameters, client.fixed.engine.peerTransportParameters().?);
     try testing.expect(try client_driver.secrets(.app) != null);

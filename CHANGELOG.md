@@ -25,6 +25,44 @@ All notable changes to quic are recorded here. The format follows
     `Conn.writeStreamProbe` on 1-RTT PTO expiration, falling back to `PING`
     when no stream has unacknowledged data, eliminating an extra round trip on
     tail packet loss.
+- `Tls.selectedSuite`, `Tls.clientServerName`, and `Tls.kexPolicyRejected`
+  expose the negotiated cipher suite, the client's SNI host name on server
+  handshakes, and key-exchange policy rejections on `quic-tls` without callers
+  reaching into private engine fields.
+- `Driver.Options.cid_prefix` and `cid_prefix_len` (up to
+  `Driver.max_cid_prefix` = 4 bytes) put a caller-chosen prefix at the front of
+  every spare connection ID the driver issues via `NEW_CONNECTION_ID`, so a
+  router in front of many endpoints can pick the owner from a short header. The
+  handshake's own connection ID (sequence 0) is unchanged.
+- `Driver.Storage.events` is an optional caller-owned queue behind
+  `Driver.pollEvent`. Leave it empty for the inline queue, which grows from 16
+  to 64 events; pass a longer slice when a burst of stream events between polls
+  would otherwise set `takeEventsOverflowed`.
+- `Congestion.setMaxDatagramSize` and `Pacer.setMaxDatagramSize` follow a
+  lowered datagram size after the connection starts.
+- Opening a stream tracks a strict lower bound on the lowest free stream entry
+  instead of rescanning occupied low indices from zero, while preserving
+  lowest-index placement for pooled drivers.
+- RFC 9000 §2.3 round-robin stream scheduling: `Driver` resumes each packet's
+  stream scan after the last stream the previous packet served, so a backlogged
+  low-ID stream no longer starves the others, and a busy connection stops
+  scanning after the first few ready streams.
+- RFC 9000 §18.2 `max_udp_payload_size` is honored: once the peer's transport
+  parameters arrive, `Driver` never emits a datagram longer than the peer
+  advertised (never below 1,200 bytes, never above `Storage.max_datagram`), and
+  the congestion window and pacer re-size to it. `Driver.maxTransmit` and the
+  `pollTransmit` buffer check still use `Storage.max_datagram`.
+- Throughput and jumbo-MTU optimizations:
+  - 16-byte-aligned 1-RTT STREAM payloads with exact STREAM frame header sizing
+    (avoiding trailing partial AES-GCM blocks on both endpoints), in-place
+    1-RTT stream sealing, zero-copy AEAD tags, and fused aarch64 `aese`/`aesmc`
+    AES-128 header protection.
+  - Initial and Handshake packets stay capped at 1,452 bytes so jumbo-configured
+    endpoints interoperate cleanly with 1500-MTU peers.
+  - `io/Core` uses a shared 65,507-byte GSO batch buffer on `Socket` (supporting
+    both 44 standard segments and 7 jumbo 8952-byte segments per `sendmsg`).
+  - `Pacer.initialBurst` scales jumbo datagrams (`> 1500` B) up to one 64 KiB
+    GSO burst while keeping cold start bounded by `cwnd`.
 - Scale WAN congestion-avoidance pacing micro-bursts with `cwnd / 2` up to 32
   datagrams: `Pacer.min_burst_packets` rises from 8 to 32, `Pacer.refillTarget`
   rounds `cwnd / 2` up to whole datagrams (capped by `min_burst_packets * mds`
@@ -681,8 +719,12 @@ All notable changes to quic are recorded here. The format follows
   that has run here. Its step installs the binary it builds, as the other
   developer tool's step does, so `./zig-out/bin/interop` exists.
 - `StreamTable` is a fixed-capacity id-to-slot table over caller storage: it
-  keeps slots sorted by stream ID for a binary lookup, refuses a stream past
-  capacity with `error.TableFull`, and never evicts or owns a stream's buffers.
+  finds a stream in constant time through a hash index kept inside each
+  `StreamTable.Slot` (32 bytes on 64-bit targets, no extra caller slice), so
+  `get`, `open`, and `close` stay cheap with thousands of streams. `iterator`
+  is dense but unordered, because `close` moves the last live slot into the
+  freed one. It refuses a stream past capacity with `error.TableFull`, and never
+  evicts or owns a stream's buffers.
 - `ReceiveStream.onData` reports backpressure instead of an error when the
   caller's ring is full, leaving the stream untouched. The reassembly table's
   own limit is `error.TooManyGaps`.
