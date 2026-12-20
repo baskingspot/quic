@@ -130,6 +130,7 @@ pub const Options = struct {
     max_ack_delay_ms: u64,
     keep_alive_ms: u64 = 0,
     ack_eliciting_threshold: u8 = 2,
+    enable_pmtud: bool = false,
     pool: Pool,
     /// The stream counts this endpoint advertised, per direction.
     peer_streams: Conn.StreamLimits,
@@ -175,6 +176,7 @@ pub fn init(self: *Core, options: Options) void {
         .max_ack_delay_ms = options.max_ack_delay_ms,
         .keep_alive_ms = options.keep_alive_ms,
         .ack_eliciting_threshold = options.ack_eliciting_threshold,
+        .enable_pmtud = options.enable_pmtud,
         .pool = options.pool,
         .peer_streams = options.peer_streams,
     });
@@ -669,9 +671,9 @@ fn sendBatch(
     packets: []const FlushPacket,
 ) Io.Cancelable!void {
     if (comptime builtin.os.tag == .linux) {
-        const linux = std.os.linux;
+        const udp = quic.udp;
         var messages: [flush_batch_len]Io.net.OutgoingMessage = undefined;
-        var controls: [flush_batch_len][24]u8 align(8) = undefined;
+        var controls: [flush_batch_len][udp.segment_cmsg_space]u8 align(udp.cmsg_align) = undefined;
         var message_count: usize = 0;
         var index: usize = 0;
         while (index < packets.len) {
@@ -699,17 +701,8 @@ fn sendBatch(
             };
             if (group_end - index > 1) {
                 const control = &controls[message_count];
-                @memset(control, 0);
-                const header: *linux.cmsghdr = @ptrCast(@alignCast(control));
-                header.* = .{
-                    .len = @sizeOf(linux.cmsghdr) + @sizeOf(u16),
-                    .level = linux.IPPROTO.UDP,
-                    .type = linux.UDP.SEGMENT,
-                };
-                const segment16: u16 = @intCast(segment_len);
-                const segment_bytes = std.mem.asBytes(&segment16);
-                @memcpy(control[@sizeOf(linux.cmsghdr)..][0..segment_bytes.len], segment_bytes);
-                message.control = control[0..];
+                const used = udp.putSegment(control, 0, @intCast(segment_len));
+                message.control = control[0..used];
             }
             message_count += 1;
             index = group_end;

@@ -48,6 +48,7 @@ pub const Storage = storage.Storage;
 pub const stream_id = @import("stream_id.zig");
 pub const StreamTable = @import("StreamTable.zig");
 pub const TransportParameters = @import("TransportParameters.zig");
+pub const udp = @import("udp.zig");
 pub const varint = @import("varint.zig");
 pub const version = @import("version.zig");
 pub const Writer = @import("Writer.zig");
@@ -74,6 +75,7 @@ test {
     _ = packet;
     _ = packet_number;
     _ = TransportParameters;
+    _ = udp;
     _ = varint;
     _ = version;
     _ = SendStream;

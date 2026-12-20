@@ -519,6 +519,8 @@ pub fn Endpoint(comptime S: type) type {
             parameters: TransportParameters = TransportParameters.empty,
             /// Optional keepalive PING interval in milliseconds while idle (0 disables).
             keep_alive_ms: u64 = 0,
+            /// Enable RFC 8899 DPLPMTUD probing up to `SizingLimits.max_datagram`.
+            enable_pmtud: bool = false,
         };
 
         // ast-grep-ignore: public-struct-field-default -- options bag: passed to `Endpoint.connect`
@@ -549,6 +551,8 @@ pub fn Endpoint(comptime S: type) type {
             parameters: TransportParameters = TransportParameters.empty,
             /// Optional keepalive PING interval in milliseconds while idle (0 disables).
             keep_alive_ms: u64 = 0,
+            /// Enable RFC 8899 DPLPMTUD probing up to `SizingLimits.max_datagram`.
+            enable_pmtud: bool = false,
         };
 
         /// Start listening on `config.socket`, with the certificate and key
@@ -636,6 +640,7 @@ pub fn Endpoint(comptime S: type) type {
                 nowhere,
                 config.parameters,
                 config.keep_alive_ms,
+                config.enable_pmtud,
                 true,
             );
             if (S.limits.connections > Socket.max_connections) return error.TooManyConnections;
@@ -697,6 +702,7 @@ pub fn Endpoint(comptime S: type) type {
                 config.peer,
                 config.parameters,
                 config.keep_alive_ms,
+                config.enable_pmtud,
                 false,
             );
             if (S.limits.connections > Socket.max_connections) return error.TooManyConnections;
@@ -775,6 +781,7 @@ pub fn Endpoint(comptime S: type) type {
             peer: IpAddress,
             parameters: TransportParameters,
             keep_alive_ms: u64,
+            enable_pmtud: bool,
             allow_accept: bool,
         ) void {
             self.sizing.prepare();
@@ -824,6 +831,7 @@ pub fn Endpoint(comptime S: type) type {
                     .max_ack_delay_ms = self.parameters.maxAckDelay(),
                     .keep_alive_ms = keep_alive_ms,
                     .ack_eliciting_threshold = S.limits.ack_eliciting_threshold,
+                    .enable_pmtud = enable_pmtud,
                     .pool = .{ .context = self, .create = createSlot, .destroy = destroySlot },
                     .peer_streams = .{ .bidi = bidi, .uni = uni },
                 });

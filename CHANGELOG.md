@@ -83,6 +83,11 @@ All notable changes to quic are recorded here. The format follows
   - `RangePool.capacity` rises from 256 to 1024 and `Conn.Datagram.next` drops
     unbookable 1-RTT out-of-order packets instead of closing the connection on
     `error.TooManyGaps`.
+  - `quic.udp` provides pure-bytes Linux `UDP_SEGMENT` / `UDP_GRO` /
+    `IP_PKTINFO` control-message codecs (`putSegment`, `putPktInfo`, `putCmsg`,
+    `parseCmsgs`) and a GRO datagram `segments` iterator, shared by `quic-io`
+    and direct `Driver` consumers; `io.Endpoint.Listen` and
+    `io.Endpoint.Connect` also expose `enable_pmtud`.
   - Zero-copy TX and RX fast paths: `Conn.writeStreams` seals single-frame
     1-RTT STREAM packets (full packets and complete single-offer packets)
     directly from `SendStream.buffer` via `crypto` `aead.encrypt2` without
