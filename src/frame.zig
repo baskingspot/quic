@@ -541,19 +541,37 @@ fn readStream(cursor: *Cursor, frame_type: u8) Error!Stream {
     };
 }
 
-fn writeStream(writer: *Writer, stream: Stream) Error!void {
-    // The OFF bit is set only when the offset is not zero, which is the
-    // shortest encoding of the same frame.
-    const offset_present = stream.offset != 0;
+/// Write a STREAM frame header without its payload bytes, for callers that
+/// encrypt the payload directly from a stream ring buffer via two-slice AEAD.
+pub fn writeStreamHeader(
+    writer: *Writer,
+    id: u64,
+    offset: u64,
+    data_len: usize,
+    fin: bool,
+    length_present: bool,
+) Error!void {
+    const offset_present = offset != 0;
     var frame_type: u8 = 0x08;
     if (offset_present) frame_type |= 0x04;
-    if (stream.length_present) frame_type |= 0x02;
-    if (stream.fin) frame_type |= 0x01;
+    if (length_present) frame_type |= 0x02;
+    if (fin) frame_type |= 0x01;
 
     try writer.putByte(frame_type);
-    try writeVarint(writer, stream.id);
-    if (offset_present) try writeVarint(writer, stream.offset);
-    if (stream.length_present) try writeVarint(writer, stream.data.len);
+    try writeVarint(writer, id);
+    if (offset_present) try writeVarint(writer, offset);
+    if (length_present) try writeVarint(writer, data_len);
+}
+
+fn writeStream(writer: *Writer, stream: Stream) Error!void {
+    try writeStreamHeader(
+        writer,
+        stream.id,
+        stream.offset,
+        stream.data.len,
+        stream.fin,
+        stream.length_present,
+    );
     try writer.put(stream.data);
 }
 

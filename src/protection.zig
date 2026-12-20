@@ -342,6 +342,56 @@ pub fn seal(
     ) catch unreachable;
 }
 
+/// §5.3, sending side: two-slice zero-copy seal of `head ++ body` into `out`,
+/// which must hold `head.len + body.len + tag_length`.
+pub fn seal2(
+    keys: *const Keys,
+    pn: u64,
+    header: []const u8,
+    head: []const u8,
+    body: []const u8,
+    out: []u8,
+) Error!void {
+    const total = head.len + body.len;
+    if (out.len < total + tag_length) return error.NoSpace;
+
+    const npub = nonce(keys, pn);
+    const tag: *[tag_length]u8 = @ptrCast(out[total..][0..tag_length]);
+    backend.aead.encrypt2(
+        @constCast(&keys.aead_ctx),
+        out[0..total],
+        tag,
+        head,
+        body,
+        header,
+        &npub,
+    ) catch unreachable;
+}
+
+/// Protect one packet using two-slice zero-copy AEAD (`head ++ body`) and
+/// header protection.
+pub fn sealPacket2(
+    keys: *const Keys,
+    pn: u64,
+    pn_offset: u32,
+    pn_len: u3,
+    head: []const u8,
+    body: []const u8,
+    packet: []u8,
+) Error!u32 {
+    assert(pn_len >= 1);
+    assert(pn_len <= packet_number.max_len);
+
+    const header_len = @as(usize, pn_offset) + pn_len;
+    const payload_len = head.len + body.len;
+    const total = header_len + payload_len + tag_length;
+    if (packet.len < total) return error.NoSpace;
+
+    try seal2(keys, pn, packet[0..header_len], head, body, packet[header_len..total]);
+    try applyHeaderProtection(keys, packet[0..total], pn_offset);
+    return @intCast(total);
+}
+
 /// §5.3, receiving side: verify and decrypt. `out` holds the plaintext.
 pub fn open(
     keys: *const Keys,

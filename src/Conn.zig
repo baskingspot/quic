@@ -3766,6 +3766,68 @@ pub fn writeStreams(self: *Conn, packing: Packing) Error!?Packet {
     const number = space.next_packet_number;
     const record = self.freeRecord(number) orelse return error.NoSpace;
     const header_len = 1 + self.destination_connection_id.len + @as(usize, self.packet_number_len);
+
+    // Zero-copy fast path: when no 1-RTT ACK is owed and the first offer's
+    // contiguous segment fills the packet, seal the STREAM header + direct
+    // ring slice via two-slice AEAD without copying the payload into `out`.
+    if (!space.ackOwed()) {
+        const first_offer = packing.offers[0];
+        if (first_entry.send.peekSegment(first_offer.length)) |offered| {
+            const credit = self.send_window.available();
+            const reach: u64 = if (offered.retransmit)
+                room
+            else
+                @min(@as(u64, room), credit);
+            const fixed = streamFrameFixedOverhead(first_offer.stream_id, offered.offset);
+            if (reach > fixed) {
+                const cap = streamPayloadCapacity(reach - fixed);
+                if (cap > 0 and offered.data.len >= cap) {
+                    const length: u32 = @intCast(cap);
+                    const segment = first_entry.send.nextSegment(length) orelse unreachable;
+                    assert(segment.retransmit == offered.retransmit);
+                    var hdr_buf: [24]u8 = undefined;
+                    var hdr_writer: Writer = .init(&hdr_buf);
+                    frame.writeStreamHeader(
+                        &hdr_writer,
+                        first_offer.stream_id,
+                        segment.offset,
+                        segment.data.len,
+                        segment.fin,
+                        true,
+                    ) catch unreachable;
+                    if (!segment.retransmit) {
+                        try self.send_window.onSent(segment.data.len);
+                    }
+                    const pkt_len = try self.sealAppFrames2(
+                        hdr_writer.written(),
+                        segment.data,
+                        packing.out,
+                        .data(packing.now),
+                    );
+                    packing.written[0] = .{
+                        .stream_id = first_offer.stream_id,
+                        .offset = segment.offset,
+                        .length = @intCast(segment.data.len),
+                        .fin = segment.fin,
+                    };
+                    const frames = packing.written[0..1];
+                    self.claimSentRecord(record, number, frames);
+                    const done_offer = segment.data.len == first_offer.length;
+                    return .{
+                        .length = pkt_len,
+                        .number = number,
+                        .frames = frames,
+                        .consumed = .{
+                            .taken = if (done_offer) 1 else 0,
+                            .partial = if (done_offer) 0 else @intCast(segment.data.len),
+                        },
+                        .remaining = 0,
+                    };
+                }
+            }
+        }
+    }
+
     const payload_dst = packing.out[header_len..][0..room];
     var packer: Packer = .{
         .writer = .init(payload_dst),
@@ -4581,6 +4643,61 @@ fn sealFrames(self: *Conn, id: SpaceId, frames: []const u8, out: []u8, write: Wr
         if (self.attempt) |*attempt| attempt.onOneRttSent();
     }
 
+    return sealed;
+}
+
+/// Two-slice zero-copy equivalent of `sealFrames` for 1-RTT packets (`head ++ body`).
+fn sealAppFrames2(
+    self: *Conn,
+    head: []const u8,
+    body: []const u8,
+    out: []u8,
+    write: Write,
+) Error!u32 {
+    const space = try self.spaceFor(.app);
+    const pn = space.next_packet_number;
+    const pn_len = self.packet_number_len;
+    const payload_len = head.len + body.len;
+    assert(payload_len <= math.maxInt(u32));
+    const tracked = write.ack_eliciting or write.in_flight;
+
+    var writer: Writer = .init(out);
+    const pn_offset = (try packet.writeShort(&writer, .{
+        .destination_connection_id = self.destination_connection_id,
+        .packet_number_len = pn_len,
+        .key_phase = self.app_keys.key_phase,
+        .clear_quic_bit = self.clearsQuicBit(),
+    })).packet_number;
+    try packet_number.write(&writer, pn, pn_len);
+
+    const total: u32 = pn_offset + @as(u32, pn_len) + @as(u32, @intCast(payload_len)) +
+        protection.tag_length;
+    if (out.len < total) return error.NoSpace;
+    if (tracked and !space.recovery.hasRoom()) return error.NoSpace;
+
+    const sealed = try protection.sealPacket2(
+        &space.send_keys,
+        pn,
+        pn_offset,
+        pn_len,
+        head,
+        body,
+        out,
+    );
+    assert(sealed == total);
+    self.bytes_sent += total;
+
+    if (tracked) try space.recovery.onPacketSent(
+        pn,
+        write.now,
+        write.ack_eliciting,
+        write.in_flight,
+        total,
+    );
+
+    space.next_packet_number += 1;
+    if (self.app_keys.send_first_pn == null) self.app_keys.send_first_pn = pn;
+    if (self.attempt) |*attempt| attempt.onOneRttSent();
     return sealed;
 }
 

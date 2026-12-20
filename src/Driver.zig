@@ -1394,6 +1394,35 @@ pub fn readStream(self: *Driver, h: Held, dest: []u8) StreamReadError!usize {
     return self.readStreamVec(h, &slices);
 }
 
+/// Borrow the longest contiguous readable byte slice directly from a held
+/// stream's receive ring (up to the ring wrap boundary). Returns an empty slice
+/// on clean FIN, `error.WouldBlock` when open with no contiguous bytes yet, and
+/// `error.StreamReset` on peer `RESET_STREAM`. Call `advanceStream` after
+/// consuming bytes from the returned slice.
+pub fn peekStream(self: *Driver, h: Held) StreamReadError![]const u8 {
+    const entry = try self.heldStream(h);
+    if (!entry.canRecv()) return error.WrongDirection;
+    const recv = &entry.recv;
+    if (recv.state == .reset_recvd) return error.StreamReset;
+    if (recv.state == .reset_read) return error.StreamClosed;
+    const slice = recv.peekContiguous() catch unreachable;
+    if (slice.len > 0) return slice;
+    if (recv.state == .data_read) return &.{};
+    try self.alive();
+    return error.WouldBlock;
+}
+
+/// Consume `n` bytes previously borrowed via `peekStream`, advancing the stream
+/// read cursor and releasing flow-control credit on the next transmit.
+pub fn advanceStream(self: *Driver, h: Held, n: usize) StreamReadError!void {
+    const entry = try self.heldStream(h);
+    if (!entry.canRecv()) return error.WrongDirection;
+    const recv = &entry.recv;
+    if (recv.state == .reset_recvd) return error.StreamReset;
+    if (recv.state == .reset_read) return error.StreamClosed;
+    recv.advanceRead(n) catch unreachable;
+}
+
 /// Scatter-read available bytes from a held stream into `data`.
 pub fn readStreamVec(self: *Driver, h: Held, data: [][]u8) StreamReadError!usize {
     const entry = try self.heldStream(h);
@@ -5266,4 +5295,33 @@ test "Driver: RFC 8899 DPLPMTUD promotes 1452 -> 4096 -> 8952, ignores probe los
         while (try pair.client_driver.pollTransmit(due.at, &pkt_buf, &sc)) |_| {}
     }
     try testing.expectEqual(@as(u32, Defaults.standard_datagram), pair.client_driver.effective_max_datagram);
+}
+
+test "Driver: peekStream and advanceStream deliver zero-copy slices through FIN" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 110_000_000_000;
+    try pair.init(60_000, 2, t0);
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+
+    const ch = try pair.client_driver.tryOpenStream(.bidi);
+    var payload: [3200]u8 = undefined;
+    for (&payload, 0..) |*b, i| b.* = @truncate(i * 7 + 1);
+    try testing.expectEqual(payload.len, try pair.client_driver.writeStream(ch, &payload));
+    try pair.client_driver.finishSending(ch);
+    try pair.pump(t0 + Recovery.ms(40));
+
+    const sh = (try pair.server_driver.acceptStream()) orelse return error.TestUnexpectedResult;
+    var collected: [3200]u8 = undefined;
+    var got: usize = 0;
+    while (true) {
+        const slice = try pair.server_driver.peekStream(sh);
+        if (slice.len == 0) break;
+        @memcpy(collected[got..][0..slice.len], slice);
+        got += slice.len;
+        try pair.server_driver.advanceStream(sh, slice.len);
+    }
+    try testing.expectEqual(payload.len, got);
+    try testing.expectEqualSlices(u8, &payload, &collected);
 }

@@ -302,6 +302,30 @@ pub fn onStopSending(self: *ReceiveStream, error_code: u64) ?u64 {
     return error_code;
 }
 
+/// Borrow the longest contiguous readable byte slice directly inside the
+/// receive ring (up to the ring wrap boundary). Returns an empty slice when no
+/// bytes are contiguous yet; call `advanceRead(n)` after consuming `n` bytes.
+pub fn peekContiguous(self: *ReceiveStream) Error![]const u8 {
+    if (self.state == .reset_recvd or self.state == .reset_read) return error.StreamState;
+    const avail = self.readable();
+    if (avail == 0) {
+        self.settleRead();
+        return &.{};
+    }
+    const start: usize = @intCast(self.read_offset % self.buffer.len);
+    const count: usize = @intCast(@min(avail, self.buffer.len - start));
+    return self.buffer[start..][0..count];
+}
+
+/// Advance the read offset after consuming `n` bytes borrowed from
+/// `peekContiguous`, settling `.data_read` once `final_size` is reached.
+pub fn advanceRead(self: *ReceiveStream, n: usize) Error!void {
+    if (self.state == .reset_recvd or self.state == .reset_read) return error.StreamState;
+    assert(n <= self.readable());
+    self.read_offset += n;
+    self.settleRead();
+}
+
 /// Copy up to `dest.len` contiguous bytes out and advance the read point.
 pub fn readInto(self: *ReceiveStream, dest: []u8) Error!usize {
     if (self.state == .reset_recvd or self.state == .reset_read) return error.StreamState;
@@ -785,4 +809,22 @@ test "ReceiveStream: attached RangePool handles 264 disjoint gaps and frees node
     try testing.expectEqual(@as(usize, 0), stream.pending_len);
     try testing.expectEqual(@as(u16, RangePool.capacity), pool.free_count);
     try testing.expectEqual(@as(u64, max_gaps * 4), stream.readable());
+}
+
+test "ReceiveStream: peekContiguous and advanceRead cross ring wrap and settle FIN" {
+    var ring: [8]u8 = undefined;
+    var stream: ReceiveStream = .init(0, &ring, 16);
+    try testing.expect((try stream.onData(0, "abcdef", false)) == .accepted);
+    try testing.expectEqualStrings("abcdef", try stream.peekContiguous());
+    try stream.advanceRead(6);
+    try testing.expectEqualStrings("", try stream.peekContiguous());
+
+    // Next write wraps from ring index 6..8 into 0..4 with FIN.
+    try testing.expect((try stream.onData(6, "ghijkl", true)) == .accepted);
+    try testing.expectEqualStrings("gh", try stream.peekContiguous());
+    try stream.advanceRead(2);
+    try testing.expectEqualStrings("ijkl", try stream.peekContiguous());
+    try stream.advanceRead(4);
+    try testing.expectEqual(State.data_read, stream.state);
+    try testing.expectEqualStrings("", try stream.peekContiguous());
 }
