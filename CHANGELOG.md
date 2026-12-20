@@ -98,8 +98,9 @@ All notable changes to quic are recorded here. The format follows
       cannot starve bulk streams.
     - `Driver.onPathMtu(path_payload_limit)` reacts to kernel-reported `IP_MTU`
       limits on connected sockets without mis-shrinking 1,452 B on probe
-      `EMSGSIZE`; DPLPMTUD tracks consecutive oversized losses on mixed traffic
-      (reset only on oversized ACKs), runs `popOversized` on blackhole revert,
+      `EMSGSIZE`; DPLPMTUD tracks distinct RTT loss epochs of oversized packets
+      on mixed traffic (reset only on oversized ACKs, so a single GSO burst
+      drop cannot false-revert), runs `popOversized` on blackhole revert,
       resets on peer address change, adds a 600 s RFC 8899 raise timer, emits
       probes solo in `pollTransmitBatch`, includes peer `max_ack_delay` in
       probe deadlines, and promotes on ACK of any oversized packet.

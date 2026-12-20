@@ -79,12 +79,9 @@ const pmtud_steps = [_]u32{ 4096, Defaults.jumbo_datagram };
 /// RFC 8899 §5.1 `MAX_PROBES`: consecutive unacknowledged probes before giving
 /// up on a larger size.
 const pmtud_max_probes: u8 = 3;
-/// Consecutive 1-RTT PTO expirations while promoted above 1452 B before
-/// reverting to standard MTU (RFC 8899 §5.2 blackhole detection).
+/// Consecutive 1-RTT PTOs or distinct RTT loss epochs without an oversized
+/// ACK before reverting to standard MTU (RFC 8899 §5.2 blackhole detection).
 const pmtud_blackhole_ptos: u8 = 3;
-/// Consecutive lost oversized (> standard_datagram) in-flight packets without
-/// any oversized ACK before reverting on mixed traffic (RFC 8899 §5.2).
-const pmtud_blackhole_losses: u8 = 6;
 /// RFC 8899 §5.1.1 periodic raise interval (600 s) before re-probing a path
 /// whose probing previously stopped below `pmtud.max_size`.
 const pmtud_raise_interval: Duration = 600 * Recovery.ms(1000);
@@ -463,7 +460,8 @@ const Pmtud = struct {
     probe_size: u32 = 0,
     probe_deadline: ?Duration = null,
     blackhole_ptos: u8 = 0,
-    oversized_losses: u8 = 0,
+    oversized_loss_epochs: u8 = 0,
+    oversized_loss_epoch_end: Duration = 0,
     raise_at: ?Duration = null,
     done: bool = false,
 
@@ -1108,7 +1106,8 @@ fn revertPathMtu(self: *Driver, fallback: u32, now: Duration) void {
     self.pmtud.probe_pn = null;
     self.pmtud.probe_deadline = null;
     self.pmtud.blackhole_ptos = 0;
-    self.pmtud.oversized_losses = 0;
+    self.pmtud.oversized_loss_epochs = 0;
+    self.pmtud.oversized_loss_epoch_end = 0;
     self.finishPmtudProbing(now);
     if (self.stash_len > fallback) {
         self.stash_len = 0;
@@ -2471,7 +2470,8 @@ fn onPeerAddressChange(
         self.pmtud.probe_pn = null;
         self.pmtud.probe_deadline = null;
         self.pmtud.blackhole_ptos = 0;
-        self.pmtud.oversized_losses = 0;
+        self.pmtud.oversized_loss_epochs = 0;
+        self.pmtud.oversized_loss_epoch_end = 0;
         self.pmtud.raise_at = null;
         self.pmtud.done = self.pmtud.max_size <= self.effective_max_datagram;
     }
@@ -2622,7 +2622,8 @@ fn onAcked(
         // silent >1500 B blackhole on mixed traffic.
         if (max_acked_bytes > Defaults.standard_datagram) {
             self.pmtud.blackhole_ptos = 0;
-            self.pmtud.oversized_losses = 0;
+            self.pmtud.oversized_loss_epochs = 0;
+            self.pmtud.oversized_loss_epoch_end = 0;
         }
         // Promote on ACK of any packet larger than `effective_max_datagram`
         // (including an earlier probe acknowledged after a retry went out).
@@ -2709,15 +2710,24 @@ fn onLost(self: *Driver, id: Conn.SpaceId, now: Duration, events: *const Recover
         }
     }
     if (self.pmtud.enabled and self.effective_max_datagram > Defaults.standard_datagram) {
+        var saw_new_epoch = false;
         for (packets) |pkt| {
-            if (pkt.in_flight and pkt.sent_bytes > Defaults.standard_datagram) {
-                self.pmtud.oversized_losses +|= 1;
+            if (pkt.in_flight and
+                pkt.sent_bytes > Defaults.standard_datagram and
+                pkt.time_sent > self.pmtud.oversized_loss_epoch_end)
+            {
+                saw_new_epoch = true;
+                break;
             }
         }
-        if (self.pmtud.oversized_losses >= pmtud_blackhole_losses) {
-            const fallback = @min(self.storage.max_datagram, Defaults.standard_datagram);
-            if (fallback < self.effective_max_datagram) {
-                self.revertPathMtu(fallback, now);
+        if (saw_new_epoch) {
+            self.pmtud.oversized_loss_epochs +|= 1;
+            self.pmtud.oversized_loss_epoch_end = now;
+            if (self.pmtud.oversized_loss_epochs >= pmtud_blackhole_ptos) {
+                const fallback = @min(self.storage.max_datagram, Defaults.standard_datagram);
+                if (fallback < self.effective_max_datagram) {
+                    self.revertPathMtu(fallback, now);
+                }
             }
         }
     }
@@ -6142,8 +6152,9 @@ test "Driver: DPLPMTUD mixed-traffic blackhole, solo probe batch, oversized ACK,
     try pair.client_driver.onAcked(.app, t0 + Recovery.ms(45), &acked_probe);
     try testing.expectEqual(@as(u32, 4096), pair.client_driver.effective_max_datagram);
 
-    // 3. H3: small ACKs (<= 1452 B) do NOT clear oversized_losses; 6 lost
-    //    oversized packets revert to 1452 even while small traffic succeeds.
+    // 3. H3: a single GSO congestion burst losing 8 oversized packets counts as
+    //    only 1 epoch (must NOT false-revert); small ACKs (<= 1452 B) do NOT
+    //    reset epochs; 3 distinct loss epochs revert to 1452 even on mixed traffic.
     var small_ack = [_]Recovery.SentPacket{.{
         .packet_number = 51,
         .time_sent = t0 + Recovery.ms(46),
@@ -6151,9 +6162,14 @@ test "Driver: DPLPMTUD mixed-traffic blackhole, solo probe batch, oversized ACK,
         .in_flight = true,
         .sent_bytes = 200,
     }};
-    var lost_pkts: [pmtud_blackhole_losses]Recovery.SentPacket = undefined;
-    for (&lost_pkts, 0..) |*pkt, i| {
-        pkt.* = .{
+    var ev_acked: [8]Recovery.SentPacket = undefined;
+    var ev_lost: [8]Recovery.SentPacket = undefined;
+    var ev: Recovery.Events = .init(&ev_acked, &ev_lost);
+
+    // Burst 1: 8 oversized packets sent in one RTT (t0+47 ms), lost across two
+    // ACKs at t0+50 ms and t0+51 ms -> must count as 1 epoch, stay at 4096 B.
+    for (0..8) |i| {
+        ev_lost[i] = .{
             .packet_number = 60 + i,
             .time_sent = t0 + Recovery.ms(47),
             .ack_eliciting = true,
@@ -6161,20 +6177,42 @@ test "Driver: DPLPMTUD mixed-traffic blackhole, solo probe batch, oversized ACK,
             .sent_bytes = 4096,
         };
     }
-    var ev_acked: [8]Recovery.SentPacket = undefined;
-    var ev_lost: [8]Recovery.SentPacket = undefined;
-    var ev: Recovery.Events = .init(&ev_acked, &ev_lost);
-    // Lose half, ACK a small packet (must NOT reset oversized_losses), lose rest.
-    @memcpy(ev_lost[0..3], lost_pkts[0..3]);
-    ev.lost_len = 3;
+    ev.lost_len = 8;
     pair.client_driver.onLost(.app, t0 + Recovery.ms(50), &ev);
+    try testing.expectEqual(@as(u8, 1), pair.client_driver.pmtud.oversized_loss_epochs);
     try testing.expectEqual(@as(u32, 4096), pair.client_driver.effective_max_datagram);
-    try pair.client_driver.onAcked(.app, t0 + Recovery.ms(51), &small_ack);
-    try testing.expectEqual(@as(u8, 3), pair.client_driver.pmtud.oversized_losses);
-    ev.clear();
-    @memcpy(ev_lost[0..3], lost_pkts[3..]);
-    ev.lost_len = 3;
-    pair.client_driver.onLost(.app, t0 + Recovery.ms(52), &ev);
+    // Same-epoch trailing loss from the same burst does not increment again.
+    ev.lost_len = 1;
+    pair.client_driver.onLost(.app, t0 + Recovery.ms(51), &ev);
+    try testing.expectEqual(@as(u8, 1), pair.client_driver.pmtud.oversized_loss_epochs);
+
+    // Intervening small ACK must NOT reset oversized_loss_epochs.
+    try pair.client_driver.onAcked(.app, t0 + Recovery.ms(52), &small_ack);
+    try testing.expectEqual(@as(u8, 1), pair.client_driver.pmtud.oversized_loss_epochs);
+
+    // Epoch 2: packet sent after t0+50 ms (t0+53 ms), lost at t0+56 ms.
+    ev_lost[0] = .{
+        .packet_number = 70,
+        .time_sent = t0 + Recovery.ms(53),
+        .ack_eliciting = true,
+        .in_flight = true,
+        .sent_bytes = 4096,
+    };
+    ev.lost_len = 1;
+    pair.client_driver.onLost(.app, t0 + Recovery.ms(56), &ev);
+    try testing.expectEqual(@as(u8, 2), pair.client_driver.pmtud.oversized_loss_epochs);
+    try testing.expectEqual(@as(u32, 4096), pair.client_driver.effective_max_datagram);
+
+    // Epoch 3: packet sent after t0+56 ms (t0+57 ms), lost at t0+60 ms -> reverts!
+    ev_lost[0] = .{
+        .packet_number = 71,
+        .time_sent = t0 + Recovery.ms(57),
+        .ack_eliciting = true,
+        .in_flight = true,
+        .sent_bytes = 4096,
+    };
+    ev.lost_len = 1;
+    pair.client_driver.onLost(.app, t0 + Recovery.ms(60), &ev);
     try testing.expectEqual(Defaults.standard_datagram, pair.client_driver.effective_max_datagram);
 
     // 4. H3: peer address change resets jumbo MTU back to 1452 and re-arms DPLPMTUD.
