@@ -62,7 +62,27 @@ All notable changes to quic are recorded here. The format follows
   - `io/Core` uses a shared 65,507-byte GSO batch buffer on `Socket` (supporting
     both 44 standard segments and 7 jumbo 8952-byte segments per `sendmsg`).
   - `Pacer.initialBurst` scales jumbo datagrams (`> 1500` B) up to one 64 KiB
-    GSO burst while keeping cold start bounded by `cwnd`.
+    GSO burst while keeping cold start bounded by `cwnd`, and `Pacer.burstCapFor`
+    allows one 64 KiB GSO batch on fast LAN/VPC paths (`srtt < 2 ms`,
+    `cwnd >= 4 * 64 KiB`) so standard-MTU flows do not spin on 10-packet pacing
+    gaps.
+  - `Driver.pollTransmitBatch` (with optional `Storage.stash`) provides shared
+    sans-I/O GSO burst assembly (65,507-byte cap, equal segments plus shorter
+    tail, `allow_gso = false` runtime fallback, and `hasImmediateTransmit`
+    awareness).
+  - `packet.destinationConnectionId`, `packet.isInitial`, and
+    `packet.initialDestinationConnectionId` expose shared unprotected wire
+    routing helpers.
+  - `Defaults` centralizes throughput-grade sizing and transport constants
+    (standard/jumbo datagrams, 4 MiB stream rings, 256 KiB / 2 MiB / 16 MiB
+    flow-control windows, split 64/4096 sent caps, 8 MiB UDP socket buffers).
+  - Optional RFC 8899 DPLPMTUD (`Driver.Options.enable_pmtud`) probes 4,096 B
+    then 8,952 B with non-in-flight padded `PING` frames, promotes on ACK,
+    ignores probe loss for congestion control, and reverts to 1,452 B after
+    three consecutive 1-RTT PTOs.
+  - `RangePool.capacity` rises from 256 to 1024 and `Conn.Datagram.next` drops
+    unbookable 1-RTT out-of-order packets instead of closing the connection on
+    `error.TooManyGaps`.
 - Scale WAN congestion-avoidance pacing micro-bursts with `cwnd / 2` up to 32
   datagrams: `Pacer.min_burst_packets` rises from 8 to 32, `Pacer.refillTarget`
   rounds `cwnd / 2` up to whole datagrams (capped by `min_burst_packets * mds`

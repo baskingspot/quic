@@ -15,6 +15,7 @@ const math = std.math;
 const testing = std.testing;
 
 const Congestion = @import("Congestion.zig");
+const Defaults = @import("Defaults.zig");
 const Recovery = @import("Recovery.zig");
 
 pub const Duration = Recovery.Duration;
@@ -84,7 +85,10 @@ pub fn init(max_datagram_size: u32) Pacer {
 }
 
 /// Maximum single GSO burst cap (64 KiB Linux UDP payload ceiling).
-const max_gso_burst_bytes: u64 = 65507;
+const max_gso_burst_bytes: u64 = Defaults.udp_payload_max;
+/// RTT ceiling below which a large-cwnd path is treated as LAN / intra-VPC for
+/// GSO burst sizing (matching `wan_burst_min_rtt` = 2 ms).
+const lan_gso_max_rtt: Duration = 2 * std.time.ns_per_ms;
 
 fn initialBurst(max_datagram_size: u32) u64 {
     const mds: u64 = max_datagram_size;
@@ -123,7 +127,17 @@ pub fn burstCap(self: *const Pacer, cwnd: u64) u64 {
 fn burstCapFor(self: *const Pacer, cwnd: u64, srtt: Duration, slow_start: bool) u64 {
     const base = self.burstCap(cwnd);
     const target = self.refillTarget(cwnd, srtt, slow_start);
-    return @max(base, target);
+    var cap = @max(base, target);
+    // On fast LAN / intra-VPC paths (`0 < srtt < 2 ms`) with a large window
+    // (`cwnd >= 4 * 64 KiB`), allow pacing bursts up to one 64 KiB GSO batch
+    // so standard-MTU (1452 B) bulk streams do not stall on 10-packet pacing
+    // timers inside busy-poll loops. WAN paths (`srtt >= 2 ms`) and cold-start
+    // windows keep the RFC 9002 §7.2 IW ceiling.
+    if (srtt > 0 and srtt < lan_gso_max_rtt and cwnd >= 4 * max_gso_burst_bytes) {
+        const gso_cap = (max_gso_burst_bytes / self.max_datagram_size) * self.max_datagram_size;
+        cap = @max(cap, gso_cap);
+    }
+    return cap;
 }
 
 fn effectiveRtt(srtt: Duration) Duration {
@@ -515,6 +529,19 @@ test "Pacer: jumbo datagram scales max_burst to one 64 KiB GSO batch while keepi
     // Standard MTU stays unchanged at 10 packets.
     const std_pacer: Pacer = .init(1452);
     try testing.expectEqual(@as(u64, 10 * 1452), std_pacer.max_burst);
+
+    // On LAN (< 2 ms) with large cwnd (>= 256 KiB), standard MTU scales up to
+    // one 64 KiB GSO batch (45 * 1452 = 65,340 B); on WAN (20 ms), it stays at
+    // 10 packets.
+    var lan_pacer: Pacer = .init(1452);
+    lan_pacer.onPacketSentWithGain(1_000_000, 1452, 512 * 1024, 500 * std.time.ns_per_us, false);
+    lan_pacer.refillWithGain(2_000_000, 512 * 1024, 500 * std.time.ns_per_us, false);
+    try testing.expectEqual(@as(u64, 45 * 1452), lan_pacer.tokens);
+
+    var wan_pacer: Pacer = .init(1452);
+    wan_pacer.onPacketSentWithGain(1_000_000, 1452, 512 * 1024, 20 * std.time.ns_per_ms, false);
+    wan_pacer.refillWithGain(30_000_000, 512 * 1024, 20 * std.time.ns_per_ms, false);
+    try testing.expectEqual(@as(u64, 10 * 1452), wan_pacer.tokens);
 }
 
 // RFC 9000 §18.2: a lowered datagram size lowers the burst ceiling, and tokens

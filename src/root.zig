@@ -24,6 +24,7 @@ pub const Conn = @import("Conn.zig");
 pub const connection_setup = @import("connection_setup.zig");
 pub const CryptoStream = @import("CryptoStream.zig");
 pub const Cursor = @import("Cursor.zig");
+pub const Defaults = @import("Defaults.zig");
 pub const Driver = @import("Driver.zig");
 pub const error_code = @import("error_code.zig");
 pub const FlowControl = @import("FlowControl.zig");
@@ -53,6 +54,7 @@ pub const Writer = @import("Writer.zig");
 
 test {
     _ = @import("Cursor.zig");
+    _ = Defaults;
     _ = Driver;
     _ = CryptoStream;
     _ = @import("Writer.zig");

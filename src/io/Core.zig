@@ -582,7 +582,7 @@ pub fn fail(self: *Core, err: Failure) void {
     }
 }
 
-pub const flush_batch_bytes = 65507;
+pub const flush_batch_bytes = quic.Defaults.udp_payload_max;
 const flush_batch_len = 44;
 /// Datagrams one `turn` or direct flush may send before yielding the reactor.
 /// A large sent table or congestion window must not let one fiber encrypt and

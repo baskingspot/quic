@@ -30,6 +30,7 @@ const testing = std.testing;
 const Congestion = @import("Congestion.zig");
 const Conn = @import("Conn.zig");
 const connection_setup = @import("connection_setup.zig");
+const Defaults = @import("Defaults.zig");
 const error_code = @import("error_code.zig");
 const frame = @import("frame.zig");
 const handshake = @import("handshake.zig");
@@ -73,10 +74,14 @@ const max_crypto_frame_overhead = 1 + 8 + 8;
 /// accounting.
 pub const packet_overhead = 1 + 4 + 1 + max_peer_id_len + 1 + id_len + 4 + 4 + protection.tag_length;
 
-/// Maximum Initial/Handshake datagram size before peer `max_udp_payload_size`
-/// is validated on the path. Keeping handshake flights at standard MTU lets a
-/// jumbo-capable endpoint interoperate with 1500-MTU peers seamlessly.
-const max_handshake_datagram: u32 = 1452;
+/// RFC 8899 DPLPMTUD probe ladder above the 1452-byte standard MTU.
+const pmtud_steps = [_]u32{ 4096, Defaults.jumbo_datagram };
+/// RFC 8899 §5.1 `MAX_PROBES`: consecutive unacknowledged probes before giving
+/// up on a larger size.
+const pmtud_max_probes: u8 = 3;
+/// Consecutive 1-RTT PTO expirations while promoted above 1452 B before
+/// reverting to standard MTU (RFC 8899 §5.2 blackhole detection).
+const pmtud_blackhole_ptos: u8 = 3;
 
 /// Wire size of a PATH_CHALLENGE or PATH_RESPONSE frame (type byte + 8 data bytes).
 const path_frame_len: u32 = 1 + 8;
@@ -247,6 +252,31 @@ pub const Transmit = struct {
     dest: Address,
 };
 
+/// Options for `pollTransmitBatch` GSO burst assembly.
+// ast-grep-ignore: public-struct-field-default -- options bag: callers override individual knobs
+pub const BatchOptions = struct {
+    /// Maximum datagrams to coalesce into one batch.
+    max_segments: u16 = Defaults.gso_max_segments,
+    /// Maximum total bytes in the batch (IPv4 UDP GSO ceiling is 65,507 B).
+    max_bytes: u32 = Defaults.udp_payload_max,
+    /// Datagrams shorter than this (e.g., bare ACKs) are returned alone.
+    min_gso_segment: u32 = Defaults.gso_min_segment,
+    /// Set false after a runtime kernel GSO refusal (`EIO`/`EINVAL`/`EOPNOTSUPP`)
+    /// so `pollTransmitBatch` drains one packet at a time including any stashed
+    /// datagram.
+    allow_gso: bool = true,
+};
+
+/// One GSO-ready burst returned by `pollTransmitBatch`: `segments` datagrams
+/// addressed to `dest`, each `segment_size` bytes except possibly the last,
+/// which may be shorter (matching Linux `UDP_SEGMENT` rules).
+pub const TxBatch = struct {
+    len: u32,
+    segment_size: u16,
+    segments: u16,
+    dest: Address,
+};
+
 pub const TransmitError = error{BufferTooSmall};
 
 pub const OpenError = Failure || error{
@@ -313,6 +343,10 @@ pub const Storage = struct {
     /// `event_queue_capacity` entries; a longer slice absorbs a larger burst of
     /// events between polls before `takeEventsOverflowed` reports a drop.
     events: []Event = &.{},
+    /// Optional caller-owned single-datagram stash buffer (at least
+    /// `max_datagram` bytes) used by `pollTransmitBatch` when a polled packet
+    /// does not fit or match the current GSO segment size/destination.
+    stash: []u8 = &.{},
 };
 
 // ast-grep-ignore: public-struct-field-default -- options bag: callers override individual knobs
@@ -343,6 +377,11 @@ pub const Options = struct {
     /// caller's and is not rewritten.
     cid_prefix: [max_cid_prefix]u8 = @splat(0),
     cid_prefix_len: u8 = 0,
+    /// Enable RFC 8899 DPLPMTUD probing up to `storage.max_datagram` (clamped by
+    /// peer `max_udp_payload_size`) once established. When true, 1-RTT starts at
+    /// `min(storage.max_datagram, 1452)` and promotes only after padded PING
+    /// probes are acknowledged, reverting on blackhole detection.
+    enable_pmtud: bool = false,
 };
 
 /// Events the driver queues inline when `Storage.events` is empty.
@@ -395,6 +434,26 @@ const EventQueue = struct {
         self.head = 0;
         self.len = 0;
         self.overflowed = false;
+    }
+};
+
+const Pmtud = struct {
+    enabled: bool = false,
+    max_size: u32 = Defaults.standard_datagram,
+    step: u8 = 0,
+    attempts: u8 = 0,
+    probe_pn: ?u64 = null,
+    probe_size: u32 = 0,
+    probe_deadline: ?Duration = null,
+    blackhole_ptos: u8 = 0,
+    done: bool = false,
+
+    fn init(enabled: bool, max_datagram: u32) Pmtud {
+        return .{
+            .enabled = enabled,
+            .max_size = max_datagram,
+            .done = !enabled or max_datagram <= Defaults.standard_datagram,
+        };
     }
 };
 
@@ -492,6 +551,10 @@ effective_max_datagram: u32,
 send_rr_cursor: usize,
 cid_prefix: [max_cid_prefix]u8,
 cid_prefix_len: u8,
+/// Single-datagram stash held in `storage.stash` for `pollTransmitBatch`.
+stash_len: u32,
+stash_dest: Address,
+pmtud: Pmtud,
 
 /// Initialize in place. `recovery` borrows `self.recovery_spaces`, so `Driver`
 /// must not be moved after `init` or `begin`.
@@ -503,6 +566,10 @@ pub fn init(self: *Driver, options: Options) void {
     assert(options.cid_prefix_len <= max_cid_prefix);
     for (storage.slots) |*slot| slot.* = Slot.empty;
     for (storage.records) |*record| record.* = Record.empty;
+    const initial_dg: u32 = if (options.enable_pmtud)
+        @min(storage.max_datagram, Defaults.standard_datagram)
+    else
+        storage.max_datagram;
     self.* = .{
         .peer = options.peer,
         .storage = storage,
@@ -511,8 +578,8 @@ pub fn init(self: *Driver, options: Options) void {
         .conn = options.conn,
         .recovery_spaces = .{ &options.loss.spaces[0], &options.loss.spaces[1], &options.loss.spaces[2] },
         .recovery = undefined,
-        .congestion = .initWith(storage.max_datagram, options.congestion),
-        .pacer = .init(storage.max_datagram),
+        .congestion = .initWith(initial_dg, options.congestion),
+        .pacer = .init(initial_dg),
         .received_at = 0,
         .idle_timeout = options.idle_timeout_ms *| std.time.ns_per_ms,
         .keep_alive = options.keep_alive_ms *| std.time.ns_per_ms,
@@ -548,10 +615,13 @@ pub fn init(self: *Driver, options: Options) void {
         .early_hs_lens = @splat(0),
         .early_hs_count = 0,
         .events = .init(storage.events),
-        .effective_max_datagram = storage.max_datagram,
+        .effective_max_datagram = initial_dg,
         .send_rr_cursor = 0,
         .cid_prefix = options.cid_prefix,
         .cid_prefix_len = options.cid_prefix_len,
+        .stash_len = 0,
+        .stash_dest = Address.unspecified,
+        .pmtud = Pmtud.init(options.enable_pmtud, storage.max_datagram),
     };
     self.recovery = .init(options.loss.shared, &self.recovery_spaces);
 }
@@ -615,10 +685,17 @@ pub fn reset(self: *Driver, loss: Conn.Loss) void {
     self.events.clear();
     self.recovery_spaces = .{ &loss.spaces[0], &loss.spaces[1], &loss.spaces[2] };
     self.recovery = .init(loss.shared, &self.recovery_spaces);
-    self.congestion = .initWith(self.storage.max_datagram, self.congestion.algorithm);
-    self.pacer = .init(self.storage.max_datagram);
-    self.effective_max_datagram = self.storage.max_datagram;
+    const initial_dg: u32 = if (self.pmtud.enabled)
+        @min(self.storage.max_datagram, Defaults.standard_datagram)
+    else
+        self.storage.max_datagram;
+    self.congestion = .initWith(initial_dg, self.congestion.algorithm);
+    self.pacer = .init(initial_dg);
+    self.effective_max_datagram = initial_dg;
     self.send_rr_cursor = 0;
+    self.stash_len = 0;
+    self.stash_dest = Address.unspecified;
+    self.pmtud = Pmtud.init(self.pmtud.enabled, self.storage.max_datagram);
 }
 
 /// Start a connection at monotonic time `now`. For a server, `first` is the
@@ -635,8 +712,15 @@ pub fn begin(
     assert(self.cid_prefix_len == 0 or self.cid_prefix_len < config.source_connection_id.len);
     self.conn.* = .init(config);
     self.phase = .handshaking;
-    self.effective_max_datagram = self.storage.max_datagram;
+    const initial_dg: u32 = if (self.pmtud.enabled)
+        @min(self.storage.max_datagram, Defaults.standard_datagram)
+    else
+        self.storage.max_datagram;
+    self.effective_max_datagram = initial_dg;
     self.send_rr_cursor = 0;
+    self.stash_len = 0;
+    self.stash_dest = Address.unspecified;
+    self.pmtud = Pmtud.init(self.pmtud.enabled, self.storage.max_datagram);
     self.received_at = now;
     self.keepalive_sent_at = 0;
     self.keepalive_owed = false;
@@ -770,6 +854,18 @@ fn syncPeerDatagramLimit(self: *Driver) void {
     // A caller whose own buffer is under the floor keeps it: the floor is for
     // the peer's advertisement, not a licence to outgrow `max_datagram`.
     const clamped = @min(self.storage.max_datagram, @max(Conn.min_initial_datagram, advertised));
+    if (self.pmtud.enabled) {
+        self.pmtud.max_size = clamped;
+        if (clamped <= self.effective_max_datagram) {
+            self.pmtud.done = true;
+            if (clamped < self.effective_max_datagram) {
+                self.effective_max_datagram = clamped;
+                self.congestion.setMaxDatagramSize(clamped);
+                self.pacer.setMaxDatagramSize(clamped);
+            }
+        }
+        return;
+    }
     if (clamped == self.effective_max_datagram) return;
     self.effective_max_datagram = clamped;
     self.congestion.setMaxDatagramSize(clamped);
@@ -861,6 +957,15 @@ pub fn advance(self: *Driver, now: Duration, scratch: *Scratch) void {
             pv.retry_at = now +| self.pathProbeInterval();
         }
     }
+    if (self.pmtud.probe_deadline) |probe_at| {
+        if (now >= probe_at) {
+            self.pmtud.probe_pn = null;
+            self.pmtud.probe_deadline = null;
+            if (self.pmtud.attempts >= pmtud_max_probes) {
+                self.pmtud.done = true;
+            }
+        }
+    }
     self.pacer.refillWithGain(
         now,
         self.congestion.window,
@@ -883,6 +988,14 @@ pub fn pollTransmit(
     scratch: *Scratch,
 ) TransmitError!?Transmit {
     if (out.len < self.storage.max_datagram) return error.BufferTooSmall;
+
+    if (self.stash_len > 0) {
+        const n = self.stash_len;
+        @memcpy(out[0..n], self.storage.stash[0..n]);
+        self.stash_len = 0;
+        return .{ .len = n, .dest = self.stash_dest };
+    }
+
     const buf = out[0..self.effective_max_datagram];
 
     if (self.phase == .idle or self.phase == .closed) return null;
@@ -897,6 +1010,19 @@ pub fn pollTransmit(
             if (tx.dest.eql(pv.peer)) pv.bytes_sent +|= tx.len;
         }
         return tx;
+    }
+
+    // RFC 8899 DPLPMTUD probe: emits a padded 1-RTT PING up to `pmtud.max_size`
+    // (which exceeds `effective_max_datagram` while probing, so pass `out`).
+    if (self.pollPmtudProbe(now, out, scratch) catch |err| {
+        self.fail(err);
+        if (self.phase == .closing) return self.emitPendingClose(now, buf, scratch);
+        return null;
+    }) |n| {
+        if (self.path_validation) |*pv| {
+            if (self.peer.eql(pv.peer)) pv.bytes_sent +|= n;
+        }
+        return .{ .len = n, .dest = self.peer };
     }
 
     const len = self.pollOnePacket(now, buf, scratch) catch |err| {
@@ -916,6 +1042,138 @@ pub fn pollTransmit(
         return .{ .len = n, .dest = self.peer };
     }
     return null;
+}
+
+/// Assemble one GSO-ready burst into `out`, coalescing consecutive datagrams
+/// to the same destination that match Linux `UDP_SEGMENT` rules (equal segment
+/// sizes with an optional shorter final segment).
+///
+/// When `Storage.stash` has at least `maxTransmit()` bytes, any polled packet
+/// that does not match the burst's destination, exceeds `segment_size`, or
+/// would exceed `options.max_bytes` is stashed internally and drained on the
+/// next `pollTransmit` or `pollTransmitBatch` call. Without a stash buffer, or
+/// when `options.allow_gso` is false, this returns a single packet per call.
+pub fn pollTransmitBatch(
+    self: *Driver,
+    now: Duration,
+    out: []u8,
+    scratch: *Scratch,
+    options: BatchOptions,
+) TransmitError!?TxBatch {
+    const max_tx = self.storage.max_datagram;
+    if (out.len < max_tx) return error.BufferTooSmall;
+    const limit: usize = @min(@as(usize, options.max_bytes), out.len);
+    if (limit < max_tx) return error.BufferTooSmall;
+
+    const first = (try self.pollTransmit(now, out[0..max_tx], scratch)) orelse return null;
+    var total: usize = first.len;
+    const seg_size: usize = first.len;
+    var segments: u16 = 1;
+    const dest = first.dest;
+
+    if (!options.allow_gso or
+        options.max_segments <= 1 or
+        seg_size < options.min_gso_segment or
+        self.storage.stash.len < max_tx or
+        self.phase == .closed)
+    {
+        return .{
+            .len = @intCast(total),
+            .segment_size = @intCast(seg_size),
+            .segments = segments,
+            .dest = dest,
+        };
+    }
+
+    while (segments < options.max_segments and total + seg_size <= limit) {
+        if (self.phase == .closed) break;
+        if (total + max_tx <= out.len) {
+            const pkt = (try self.pollTransmit(now, out[total..][0..max_tx], scratch)) orelse break;
+            if (pkt.dest.eql(dest) and total + pkt.len <= limit and pkt.len <= seg_size) {
+                total += pkt.len;
+                segments += 1;
+                if (pkt.len < seg_size) break;
+                continue;
+            }
+            @memcpy(self.storage.stash[0..pkt.len], out[total..][0..pkt.len]);
+            self.stash_len = pkt.len;
+            self.stash_dest = pkt.dest;
+            break;
+        }
+        // `out` has room for another `seg_size` packet (e.g. `out.len == 65507`
+        // with `effective_max_datagram < max_tx`), so poll into `storage.stash`
+        // and copy into `out` if it fits.
+        const pkt = (try self.pollTransmit(now, self.storage.stash[0..max_tx], scratch)) orelse break;
+        if (pkt.dest.eql(dest) and total + pkt.len <= limit and pkt.len <= seg_size) {
+            @memcpy(out[total..][0..pkt.len], self.storage.stash[0..pkt.len]);
+            total += pkt.len;
+            segments += 1;
+            if (pkt.len < seg_size) break;
+            continue;
+        }
+        self.stash_len = pkt.len;
+        self.stash_dest = pkt.dest;
+        break;
+    }
+
+    return .{
+        .len = @intCast(total),
+        .segment_size = @intCast(seg_size),
+        .segments = segments,
+        .dest = dest,
+    };
+}
+
+fn pmtudNextProbeSize(self: *const Driver) ?u32 {
+    if (!self.pmtud.enabled or self.pmtud.done) return null;
+    if (self.phase != .established or self.conn.app == null) return null;
+    if (self.pmtud.probe_pn != null) return null;
+    if (self.pmtud.max_size <= self.effective_max_datagram) return null;
+    var step = self.pmtud.step;
+    while (step < pmtud_steps.len) : (step += 1) {
+        const candidate = @min(pmtud_steps[step], self.pmtud.max_size);
+        if (candidate > self.effective_max_datagram) return candidate;
+    }
+    return if (self.pmtud.max_size > self.effective_max_datagram) self.pmtud.max_size else null;
+}
+
+fn pollPmtudProbe(
+    self: *Driver,
+    now: Duration,
+    out: []u8,
+    scratch: *Scratch,
+) Failure!?u32 {
+    const probe_size = self.pmtudNextProbeSize() orelse return null;
+    if (out.len < probe_size or !self.sentHasRoom(.app)) return null;
+    const overhead = self.shortHeaderOverhead();
+    if (probe_size <= overhead + 1) return null;
+    const payload_len: usize = probe_size - overhead;
+    if (scratch.scratch.len < payload_len) return null;
+
+    // Advance `step` past any ladder values already <= effective_max_datagram.
+    while (self.pmtud.step < pmtud_steps.len and
+        @min(pmtud_steps[self.pmtud.step], self.pmtud.max_size) <= self.effective_max_datagram)
+    {
+        self.pmtud.step += 1;
+    }
+
+    const space = self.conn.app orelse return null;
+    const pn = space.next_packet_number;
+    scratch.scratch[0] = 0x01; // PING
+    @memset(scratch.scratch[1..payload_len], 0x00); // PADDING
+    // RFC 9000 §14.4: PMTUD probes are ack-eliciting so we observe ACK/loss,
+    // but `in_flight = false` keeps probe loss from cutting cwnd or triggering
+    // spurious PTOs.
+    const len = try self.conn.writeFrames(.app, scratch.scratch[0..payload_len], out[0..probe_size], .{
+        .now = now,
+        .ack_eliciting = true,
+        .in_flight = false,
+    });
+    self.pmtud.probe_pn = pn;
+    self.pmtud.probe_size = len;
+    self.pmtud.attempts += 1;
+    self.pmtud.probe_deadline = now +| @max(self.recovery.shared.rtt.ptoBase(), Recovery.ms(25));
+    return len;
 }
 
 /// Next monotonic deadline (in the same units as `now`), or null when no timer
@@ -939,6 +1197,9 @@ pub fn nextDeadline(self: *const Driver) ?Duration {
     if (self.path_validation) |pv| {
         const pv_at = @min(pv.retry_at, pv.abandon_at);
         at = if (at) |existing| @min(existing, pv_at) else pv_at;
+    }
+    if (self.pmtud.probe_deadline) |probe_at| {
+        at = if (at) |existing| @min(existing, probe_at) else probe_at;
     }
     if (self.pacer.deadlineWithGain(
         self.congestion.window,
@@ -966,8 +1227,10 @@ pub fn isPacerBlocked(self: *const Driver) bool {
 /// Whether `pollTransmit` currently has a packet ready to emit without waiting
 /// for a timer (including pacing) or another application write.
 pub fn hasImmediateTransmit(self: *const Driver, now: Duration) bool {
+    if (self.stash_len > 0) return true;
     if (self.phase == .closing) return true;
     if (self.phase == .idle or self.phase == .closed) return false;
+    if (self.pmtudNextProbeSize() != null and self.sentHasRoom(.app)) return true;
     if (self.pending_path_response != null and self.conn.app != null and self.sentHasRoom(.app)) {
         return true;
     }
@@ -1312,7 +1575,7 @@ fn pollOnePacket(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) Fai
     {
         const prev_init = self.spaceInFlightBytes(.initial);
         const prev_hs = self.spaceInFlightBytes(.handshake);
-        const hs_out = out[0..@min(out.len, max_handshake_datagram)];
+        const hs_out = out[0..@min(out.len, Defaults.standard_datagram)];
         const hs_cap = @min(cc_cap, capFor(null, hs_out.len));
         const sent = try self.conn.writeHandshake(scratch.scratch, hs_out, hs_cap, now);
         // RFC 9002 §6.4: sending the first Handshake packet discards Initial keys.
@@ -1965,6 +2228,31 @@ fn onAcked(
         self.congestion.onPacketAckedWithTime(pkt.sent_bytes, pkt.in_flight, pkt.time_sent, now, rtt);
     }
     if (id != .app) return;
+    if (packets.len > 0) {
+        self.pmtud.blackhole_ptos = 0;
+        if (self.pmtud.probe_pn) |probe_pn| {
+            for (packets) |pkt| {
+                if (pkt.packet_number == probe_pn) {
+                    const promoted = self.pmtud.probe_size;
+                    self.pmtud.probe_pn = null;
+                    self.pmtud.probe_deadline = null;
+                    self.pmtud.attempts = 0;
+                    self.pmtud.step += 1;
+                    if (promoted > self.effective_max_datagram and
+                        promoted <= self.pmtud.max_size)
+                    {
+                        self.effective_max_datagram = promoted;
+                        self.congestion.setMaxDatagramSize(promoted);
+                        self.pacer.setMaxDatagramSize(promoted);
+                    }
+                    if (self.effective_max_datagram >= self.pmtud.max_size) {
+                        self.pmtud.done = true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
     if (self.active_records > 0) {
         for (packets) |pkt| {
             const index = self.findRecord(pkt.packet_number) orelse continue;
@@ -2009,6 +2297,18 @@ fn onLost(self: *Driver, id: Conn.SpaceId, now: Duration, events: *const Recover
     if (id != .app) {
         self.queueReplay(id);
         return;
+    }
+    if (self.pmtud.probe_pn) |probe_pn| {
+        for (packets) |pkt| {
+            if (pkt.packet_number == probe_pn) {
+                self.pmtud.probe_pn = null;
+                self.pmtud.probe_deadline = null;
+                if (self.pmtud.attempts >= pmtud_max_probes) {
+                    self.pmtud.done = true;
+                }
+                break;
+            }
+        }
     }
     for (packets) |pkt| {
         const index = self.findRecord(pkt.packet_number) orelse continue;
@@ -2200,6 +2500,20 @@ fn pollRecovery(self: *Driver, now: Duration, scratch: *Scratch) Failure!void {
             self.onLost(id, now, scratch.events);
         },
         .probe => {
+            if (id == .app and self.pmtud.enabled and
+                self.effective_max_datagram > Defaults.standard_datagram)
+            {
+                self.pmtud.blackhole_ptos +|= 1;
+                if (self.pmtud.blackhole_ptos >= pmtud_blackhole_ptos) {
+                    const fallback = @min(self.storage.max_datagram, Defaults.standard_datagram);
+                    self.effective_max_datagram = fallback;
+                    self.congestion.setMaxDatagramSize(fallback);
+                    self.pacer.setMaxDatagramSize(fallback);
+                    self.pmtud.probe_pn = null;
+                    self.pmtud.probe_deadline = null;
+                    self.pmtud.done = true;
+                }
+            }
             self.pending_probe = .{ .space = id, .remaining = @max(fired.probes, 1) };
         },
     }
@@ -4798,4 +5112,158 @@ test "Driver: pooled server keeps freeStream aligned with lowest-index arm acros
         const n = try pair.server_driver.readStream(sh, &buf);
         try testing.expectEqualStrings("ok", buf[0..n]);
     }
+}
+
+test "Driver: pollTransmitBatch coalesces GSO runs, handles shorter tail, and stashes overflow" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 90_000_000_000;
+    try pair.init(60_000, 2, t0);
+    var stash_buf: [TestPair.max_dg]u8 = undefined;
+    pair.client_driver.storage.stash = &stash_buf;
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+
+    // Write 3.5 datagrams (~5000 B): expect 3 full segments + 1 shorter tail.
+    const ch = try pair.client_driver.tryOpenStream(.bidi);
+    var payload: [4000]u8 = undefined;
+    for (&payload, 0..) |*b, i| b.* = @truncate(i);
+    try testing.expectEqual(payload.len, try pair.client_driver.writeStream(ch, &payload));
+
+    var sc = pair.scratch();
+    var out: [8192]u8 = undefined;
+    // Cap max_bytes so only 2 full segments fit; the 3rd packet must stash cleanly.
+    const b1 = (try pair.client_driver.pollTransmitBatch(t0 + Recovery.ms(31), &out, &sc, .{
+        .max_segments = 16,
+        .max_bytes = 2 * TestPair.max_dg,
+    })) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u16, 2), b1.segments);
+    try testing.expectEqual(@as(u32, @as(u32, b1.segment_size) * 2), b1.len);
+    // The 3rd packet is stashed or pending: hasImmediateTransmit must stay true.
+    try testing.expect(pair.client_driver.hasImmediateTransmit(t0 + Recovery.ms(31)));
+
+    // Feed batch 1 segments into server.
+    var off: usize = 0;
+    while (off < b1.len) {
+        const seg = @min(@as(usize, b1.segment_size), b1.len - off);
+        pair.server_driver.feed(t0 + Recovery.ms(32), TestPair.client_addr, out[off..][0..seg], &sc);
+        off += seg;
+    }
+
+    // Drain remaining packets with allow_gso = false (runtime fallback path).
+    var got_single = false;
+    while (try pair.client_driver.pollTransmitBatch(t0 + Recovery.ms(32), &out, &sc, .{
+        .allow_gso = false,
+    })) |b| {
+        try testing.expectEqual(@as(u16, 1), b.segments);
+        got_single = true;
+        pair.server_driver.feed(t0 + Recovery.ms(33), TestPair.client_addr, out[0..b.len], &sc);
+    }
+    try testing.expect(got_single);
+    try testing.expectEqual(@as(u32, 0), pair.client_driver.stash_len);
+
+    const sh = (try pair.server_driver.acceptStream()) orelse return error.TestUnexpectedResult;
+    var received: [4096]u8 = undefined;
+    const n = try pair.server_driver.readStream(sh, &received);
+    try testing.expectEqual(payload.len, n);
+    try testing.expectEqualSlices(u8, &payload, received[0..n]);
+}
+
+test "Driver: RFC 8899 DPLPMTUD promotes 1452 -> 4096 -> 8952, ignores probe loss, reverts on blackhole" {
+    const jumbo_dg: u32 = Defaults.jumbo_datagram;
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 100_000_000_000;
+    // Configure both sides with 8952-byte max_udp_payload_size and enable_pmtud on client.
+    pair.client_max_udp_payload = jumbo_dg;
+    try pair.init(60_000, 2, t0);
+    // Re-init client with jumbo storage + enable_pmtud, and server peer limit = jumbo_dg.
+    pair.client_driver.storage.max_datagram = jumbo_dg;
+    pair.client_driver.pmtud = Pmtud.init(true, jumbo_dg);
+    pair.client_driver.effective_max_datagram = Defaults.standard_datagram;
+    pair.server_driver.storage.max_datagram = jumbo_dg;
+    pair.server_driver.effective_max_datagram = jumbo_dg;
+
+    var jumbo_scratch_buf: [jumbo_dg]u8 = undefined;
+    var jumbo_plain_buf: [jumbo_dg]u8 = undefined;
+    var sc = pair.scratch();
+    sc.scratch = &jumbo_scratch_buf;
+    sc.plaintext = &jumbo_plain_buf;
+
+    // Complete handshake at standard MTU (<= 1452 B).
+    var pkt_buf: [jumbo_dg]u8 = undefined;
+    var progressed = true;
+    var tick = t0;
+    while (progressed) {
+        progressed = false;
+        while (try pair.client_driver.pollTransmit(tick, &pkt_buf, &sc)) |tx| {
+            // While handshaking, no packet may exceed 1452 B.
+            if (pair.client_driver.phase == .handshaking) {
+                try testing.expect(tx.len <= Defaults.standard_datagram);
+            }
+            pair.server_driver.feed(tick, TestPair.client_addr, pkt_buf[0..tx.len], &sc);
+            progressed = true;
+        }
+        while (try pair.server_driver.pollTransmit(tick, &pkt_buf, &sc)) |tx| {
+            pair.client_driver.feed(tick, TestPair.server_addr, pkt_buf[0..tx.len], &sc);
+            progressed = true;
+        }
+        tick += Recovery.ms(1);
+        if (pair.client_driver.phase == .established and pair.server_driver.phase == .established) break;
+    }
+    try testing.expectEqual(Phase.established, pair.client_driver.phase);
+    // Allow peer max_udp_payload_size = jumbo_dg (TestPair server advertises default 65527).
+    pair.client_driver.pmtud.max_size = jumbo_dg;
+
+    // Step 1: client emits 4096-byte probe -> deliver & ACK -> promotes to 4096.
+    const p1 = (try pair.client_driver.pollTransmit(tick, &pkt_buf, &sc)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 4096), p1.len);
+    pair.server_driver.feed(tick, TestPair.client_addr, pkt_buf[0..p1.len], &sc);
+    // Advance past server max_ack_delay (25 ms) so server ACKs the single probe.
+    tick += Recovery.ms(30);
+    const ack1 = (try pair.server_driver.pollTransmit(tick, &pkt_buf, &sc)) orelse
+        return error.TestUnexpectedResult;
+    pair.client_driver.feed(tick, TestPair.server_addr, pkt_buf[0..ack1.len], &sc);
+    try testing.expectEqual(@as(u32, 4096), pair.client_driver.effective_max_datagram);
+    try testing.expectEqual(@as(u32, 4096), pair.client_driver.congestion.max_datagram_size);
+
+    // Step 2: client emits 8952-byte probe -> drop first attempt (probe timeout),
+    // verify zero congestion cutback, then deliver retry -> promotes to 8952!
+    const cwnd_before = pair.client_driver.congestion.window;
+    const p2_drop = (try pair.client_driver.pollTransmit(tick, &pkt_buf, &sc)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(jumbo_dg, p2_drop.len);
+    const probe_due = pair.client_driver.pmtud.probe_deadline.?;
+    pair.client_driver.advance(probe_due, &sc);
+    try testing.expectEqual(cwnd_before, pair.client_driver.congestion.window);
+    try testing.expect(pair.client_driver.congestion.inSlowStart());
+
+    // Retry 8952-byte probe and deliver -> promotes to 8952 and finishes probing.
+    tick = probe_due + Recovery.ms(1);
+    const p2 = (try pair.client_driver.pollTransmit(tick, &pkt_buf, &sc)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(jumbo_dg, p2.len);
+    pair.server_driver.feed(tick, TestPair.client_addr, pkt_buf[0..p2.len], &sc);
+    tick += Recovery.ms(30);
+    const ack2 = (try pair.server_driver.pollTransmit(tick, &pkt_buf, &sc)) orelse
+        return error.TestUnexpectedResult;
+    pair.client_driver.feed(tick, TestPair.server_addr, pkt_buf[0..ack2.len], &sc);
+    try testing.expectEqual(jumbo_dg, pair.client_driver.effective_max_datagram);
+    try testing.expect(pair.client_driver.pmtud.done);
+
+    // Step 3: Blackhole detection — send an in-flight stream packet and drop it
+    // across 3 consecutive 1-RTT PTOs -> must revert to 1452 B.
+    const ch = try pair.client_driver.tryOpenStream(.bidi);
+    _ = try pair.client_driver.writeStream(ch, "blackhole-check");
+    const dropped = (try pair.client_driver.pollTransmit(tick, &pkt_buf, &sc)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(dropped.len > 0);
+    for (0..pmtud_blackhole_ptos) |_| {
+        const due = pair.client_driver.recovery.deadline(pair.client_driver.conn.recoveryOptions());
+        try testing.expectEqual(@as(@TypeOf(due.kind), .probe), due.kind);
+        pair.client_driver.advance(due.at, &sc);
+        while (try pair.client_driver.pollTransmit(due.at, &pkt_buf, &sc)) |_| {}
+    }
+    try testing.expectEqual(@as(u32, Defaults.standard_datagram), pair.client_driver.effective_max_datagram);
 }

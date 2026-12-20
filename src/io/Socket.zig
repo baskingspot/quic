@@ -356,44 +356,16 @@ fn route(self: *Socket, from: *const Io.net.IpAddress, data: []const u8) Routed 
     return .drop;
 }
 
-/// A long-header Initial candidate. `Opening` performs the full validation
-/// before the endpoint claims a core.
 fn isInitial(data: []const u8) bool {
-    if (data.len < Conn.min_initial_datagram) return false;
-    if (data.len < 5 or data[0] & 0x80 == 0) return false;
-    // A long header of type Initial, read under the version the header names:
-    // version 2 puts Initial at 0b01 where version 1 has 0b00 (RFC 9369 §3.2),
-    // so the bits alone do not answer. The QUIC bit (0x40) is deliberately not
-    // required: RFC 9287 lets a peer clear it, and `Conn` judges the bit
-    // against the parameter the peer advertised, which is not known until the
-    // handshake. Filtering on it here would drop a greasing peer's first
-    // Initial before anything could judge it.
-    const wire: quic.packet.Version = @fromBackingInt(@intCast(std.mem.readInt(u32, data[1..5], .big)));
-    return quic.packet.kindFromWire(wire, @intCast((data[0] >> 4) & 0x03)) == .initial;
+    return quic.packet.isInitial(data);
 }
 
-/// A long header's destination ID at its actual width, for duplicate-Initial
-/// matching before a new core can be claimed.
 fn initialDestinationId(data: []const u8) ?[]const u8 {
-    if (data.len < 6) return null;
-    const width = data[5];
-    if (width > 20 or data.len < 6 + width) return null;
-    return data[6..][0..width];
+    return quic.packet.initialDestinationConnectionId(data);
 }
 
-/// The destination connection ID a datagram names, when it is the width this
-/// endpoint issues.
 fn destinationId(self: *Socket, data: []const u8) ?[]const u8 {
-    const width = self.id_len;
-    if (data.len == 0 or width == 0) return null;
-    if (data[0] & 0x80 != 0) {
-        // Long header: first byte, version, destination-length, destination.
-        if (data.len < 6) return null;
-        if (data[5] != width or data.len < 6 + width) return null;
-        return data[6..][0..width];
-    }
-    if (data.len < 1 + width) return null;
-    return data[1..][0..width];
+    return quic.packet.destinationConnectionId(data, self.id_len);
 }
 
 /// Claim a pending wake of the send task without signaling yet, so the caller

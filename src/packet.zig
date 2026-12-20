@@ -47,6 +47,45 @@ pub const version_2: u32 = @backingInt(Version.v2);
 /// The Retry Integrity Tag is 16 bytes, from RFC 9001 §5.8.
 pub const retry_integrity_tag_len: u32 = 16;
 
+/// Minimum Initial datagram size (RFC 9000 §14.1).
+pub const min_initial_datagram: usize = 1200;
+
+/// Extract the unprotected destination connection ID from a raw UDP datagram
+/// when it matches `local_cid_len` (RFC 9000 §17.2 / §17.3).
+///
+/// Works on both short headers (byte 1..) and long headers (byte 6.. when the
+/// wire DCID length byte equals `local_cid_len`). Returns null for empty,
+/// truncated, or mismatched-width packets.
+pub fn destinationConnectionId(data: []const u8, local_cid_len: u8) ?[]const u8 {
+    if (data.len == 0 or local_cid_len == 0) return null;
+    if (data[0] & 0x80 != 0) {
+        if (data.len < 6) return null;
+        if (data[5] != local_cid_len or data.len < 6 + @as(usize, local_cid_len)) return null;
+        return data[6..][0..local_cid_len];
+    }
+    if (data.len < 1 + @as(usize, local_cid_len)) return null;
+    return data[1..][0..local_cid_len];
+}
+
+/// Whether `data` is a long-header Initial candidate at or above the 1200-byte
+/// floor (RFC 9000 §14.1). Recognizes both QUIC v1 and v2 packet types without
+/// requiring the fixed bit (RFC 9287 greasing).
+pub fn isInitial(data: []const u8) bool {
+    if (data.len < min_initial_datagram) return false;
+    if (data[0] & 0x80 == 0) return false;
+    const wire: Version = @fromBackingInt(@intCast(mem.readInt(u32, data[1..5], .big)));
+    return kindFromWire(wire, @intCast((data[0] >> 4) & 0x03)) == .initial;
+}
+
+/// Extract a long-header packet's destination connection ID at its wire width
+/// (up to 20 bytes), for duplicate-Initial matching before a connection exists.
+pub fn initialDestinationConnectionId(data: []const u8) ?[]const u8 {
+    if (data.len < 6 or data[0] & 0x80 == 0) return null;
+    const width = data[5];
+    if (width > connection_id_max or data.len < 6 + @as(usize, width)) return null;
+    return data[6..][0..width];
+}
+
 /// Whether this build implements `wire`, for a caller holding bytes rather than
 /// a connection. The answer an unknown version gets is version negotiation, and
 /// `Conn.Opening` turns it into `error.UnsupportedVersion`.
@@ -958,6 +997,36 @@ test "RFC 9000 §17.2 and §17.3.1, the reserved bits are the two the caller mus
     try expect(reservedBitsSet(0x48));
     try expect(reservedBitsSet(0x50));
     try expect(reservedBitsSet(0x58));
+}
+
+test "packet routing helpers: destinationConnectionId, isInitial, initialDestinationConnectionId" {
+    // Short header with 8-byte DCID.
+    var short = [_]u8{ 0x40, 1, 2, 3, 4, 5, 6, 7, 8, 0xaa };
+    try testing.expectEqualSlices(u8, short[1..9], destinationConnectionId(&short, 8).?);
+    try expectEqual(@as(?[]const u8, null), destinationConnectionId(short[0..8], 8));
+    try expectEqual(@as(?[]const u8, null), destinationConnectionId(&short, 0));
+    try expect(!isInitial(&short));
+    try expectEqual(@as(?[]const u8, null), initialDestinationConnectionId(&short));
+
+    // Long header v1 Initial (fixed bit cleared for RFC 9287 greasing).
+    var init_v1: [1200]u8 = @splat(0);
+    init_v1[0] = 0x80; // long header, fixed bit 0, type 0b00 (v1 Initial)
+    mem.writeInt(u32, init_v1[1..5], version_1, .big);
+    init_v1[5] = 8;
+    @memcpy(init_v1[6..14], &[_]u8{ 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80 });
+    try expect(isInitial(&init_v1));
+    try expect(!isInitial(init_v1[0..1199]));
+    try testing.expectEqualSlices(u8, init_v1[6..14], destinationConnectionId(&init_v1, 8).?);
+    try expectEqual(@as(?[]const u8, null), destinationConnectionId(&init_v1, 4));
+    try testing.expectEqualSlices(u8, init_v1[6..14], initialDestinationConnectionId(&init_v1).?);
+
+    // Long header v2 Initial (type 0b01).
+    var init_v2 = init_v1;
+    init_v2[0] = 0xd0;
+    mem.writeInt(u32, init_v2[1..5], version_2, .big);
+    try expect(isInitial(&init_v2));
+    init_v2[0] = 0xc0; // v2 Retry, not Initial
+    try expect(!isInitial(&init_v2));
 }
 
 test "fuzz the header parser" {
