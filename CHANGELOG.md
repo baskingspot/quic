@@ -83,6 +83,16 @@ All notable changes to quic are recorded here. The format follows
   - `RangePool.capacity` rises from 256 to 1024 and `Conn.Datagram.next` drops
     unbookable 1-RTT out-of-order packets instead of closing the connection on
     `error.TooManyGaps`.
+  - `Driver.setStreamPriority` adds RFC 9218 stream urgencies (0..7, default 3)
+    and `Driver.pollStreamPacket` schedules the highest-priority tier first;
+    within the same priority, interactive streams with at most one datagram
+    unacked automatically preempt bulk streams so small queries do not queue
+    behind bulk transfers.
+  - `Driver.onPathMtuExceeded` handles local `EMSGSIZE` on promoted datagrams
+    (reverting `effective_max_datagram` to 1,452 B and immediately popping and
+    re-queueing oversized in-flight 1-RTT packets via
+    `Recovery.Space.popOversized` in 0 RTTs without reducing `cwnd`) and on
+    DPLPMTUD probes (stopping further probing while keeping the validated size).
   - `quic.udp` provides pure-bytes Linux `UDP_SEGMENT` / `UDP_GRO` /
     `IP_PKTINFO` control-message codecs (`putSegment`, `putPktInfo`, `putCmsg`,
     `parseCmsgs`) and a GRO datagram `segments` iterator, shared by `quic-io`

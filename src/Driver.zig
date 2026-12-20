@@ -162,18 +162,26 @@ pub const Handle = enum {
     released,
 };
 
+/// Default RFC 9218 stream urgency (0 = highest priority, 7 = lowest).
+pub const default_stream_priority: u8 = 3;
+/// Lowest RFC 9218 stream urgency.
+pub const max_stream_priority: u8 = 7;
+
 /// Sans-I/O bookkeeping for one stream slot beside `Conn.Stream`.
 pub const Slot = struct {
     generation: u32,
     handle: Handle,
     owe_reset: bool,
     owe_stop: bool,
+    /// RFC 9218 urgency (0 = highest, 7 = lowest, default `default_stream_priority`).
+    priority: u8,
 
     pub const empty: Slot = .{
         .generation = 0,
         .handle = .none,
         .owe_reset = false,
         .owe_stop = false,
+        .priority = default_stream_priority,
     };
 };
 
@@ -652,6 +660,7 @@ pub fn reset(self: *Driver, loss: Conn.Loss) void {
         slot.handle = .none;
         slot.owe_reset = false;
         slot.owe_stop = false;
+        slot.priority = default_stream_priority;
     }
     for (self.storage.records) |*record| record.* = Record.empty;
     self.phase = .idle;
@@ -975,6 +984,74 @@ pub fn advance(self: *Driver, now: Duration, scratch: *Scratch) void {
     const due = self.recovery.deadline(self.conn.recoveryOptions());
     if (due.kind != .none and !self.recoveryAffordable(due)) return;
     self.pollRecovery(now, scratch) catch |err| self.fail(err);
+}
+
+/// React to a local socket `EMSGSIZE` error after sending a datagram (or GSO
+/// segment) of `failed_size` bytes under `IP_PMTUDISC_DO`.
+///
+/// - If `failed_size > effective_max_datagram`, the failed send was a DPLPMTUD
+///   probe: stop probing above `effective_max_datagram` and keep the validated
+///   datagram size.
+/// - Otherwise, the path MTU shrank below `effective_max_datagram`: revert
+///   `effective_max_datagram` to `Defaults.standard_datagram` (or
+///   `Conn.min_initial_datagram` if already at or below 1,452 B), update
+///   congestion/pacing MDS, stop probing, and immediately re-queue oversized
+///   in-flight 1-RTT packets for 0-RTT retransmission without penalizing
+///   congestion control.
+pub fn onPathMtuExceeded(self: *Driver, failed_size: u32) void {
+    if (self.phase == .closed) return;
+    if (failed_size > self.effective_max_datagram) {
+        self.pmtud.probe_pn = null;
+        self.pmtud.probe_deadline = null;
+        self.pmtud.done = true;
+        return;
+    }
+    const fallback: u32 = if (self.effective_max_datagram > Defaults.standard_datagram)
+        @min(self.storage.max_datagram, Defaults.standard_datagram)
+    else
+        @min(self.storage.max_datagram, Conn.min_initial_datagram);
+    if (fallback >= self.effective_max_datagram) return;
+
+    self.effective_max_datagram = fallback;
+    self.congestion.setMaxDatagramSize(fallback);
+    self.pacer.setMaxDatagramSize(fallback);
+    self.pmtud.probe_pn = null;
+    self.pmtud.probe_deadline = null;
+    self.pmtud.blackhole_ptos = 0;
+    self.pmtud.done = true;
+    if (self.stash_len > fallback) {
+        self.stash_len = 0;
+    }
+
+    const space = self.conn.app orelse return;
+    var popped_buf: [64]Recovery.SentPacket = undefined;
+    while (true) {
+        const popped = space.recovery.popOversized(fallback, &popped_buf);
+        if (popped.len == 0) break;
+        for (popped) |pkt| {
+            if (pkt.in_flight) {
+                self.congestion.bytes_in_flight -|= pkt.sent_bytes;
+            }
+            if (self.findRecord(pkt.packet_number)) |index| {
+                const entry = self.storage.records[index].entry.?;
+                self.storage.records[index] = Record.empty;
+                self.active_records -= 1;
+                self.reowe(entry);
+            }
+        }
+        self.conn.onPacketsLost(.app, popped);
+    }
+}
+
+/// Set a held stream's RFC 9218 scheduling urgency (0 = highest priority,
+/// `max_stream_priority` = 7 = lowest; default `default_stream_priority` = 3).
+/// Higher-priority streams preempt lower-priority streams in `pollTransmit`.
+/// Within the same priority tier, streams with at most one datagram unacked
+/// automatically preempt bulk streams so interactive RPCs avoid queueing
+/// behind bulk transfers.
+pub fn setStreamPriority(self: *Driver, h: Held, priority: u8) error{StreamClosed}!void {
+    _ = try self.heldStream(h);
+    self.storage.slots[h.index].priority = @min(priority, max_stream_priority);
 }
 
 /// Seal and return at most one outgoing datagram into `out`.
@@ -1976,22 +2053,35 @@ fn pollStreamPacket(
     scratch: *Scratch,
 ) Failure!?u32 {
     if (!self.sentHasRoom(.app)) return null;
-    // RFC 9000 §2.3 leaves stream scheduling to the sender but asks that it
-    // not starve one stream for another. Offer streams in a ring from the
-    // cursor, and stop once a packet could not use more: each offer asks for a
-    // whole packet, so the first one usually fills it alone.
+    // RFC 9000 §2.3 & RFC 9218: schedule the highest-priority ready tier
+    // (lowest `priority`, and within the same priority, interactive streams
+    // with `written - acked <= effective_max_datagram` ahead of bulk streams),
+    // round-robining from `send_rr_cursor` inside the winning tier.
     const active = self.conn.stream_table.iterator();
     if (active.len == 0) return null;
     const wanted = @min(scratch.offers.len, Conn.stream_frames_per_packet * 2);
     const start = self.send_rr_cursor % active.len;
+    var best_rank: u16 = math.maxInt(u16);
     var count: usize = 0;
     for (0..active.len) |step| {
-        if (count == wanted) break;
         const slot = &active[(start + step) % active.len];
         const send = slot.send orelse continue;
         if (send.peekSegment(@intCast(out.len)) == null) continue;
-        scratch.offers[count] = .{ .stream_id = slot.id, .length = @intCast(out.len) };
-        count += 1;
+        const entry: *const Conn.Stream = @fieldParentPtr("send", send);
+        const idx = self.indexOf(entry);
+        const prio: u16 = self.storage.slots[idx].priority;
+        const is_bulk: u16 = @intFromBool(send.written - send.acked > self.effective_max_datagram);
+        const rank: u16 = (prio << 1) | is_bulk;
+        if (rank < best_rank) {
+            best_rank = rank;
+            count = 0;
+        } else if (rank > best_rank) {
+            continue;
+        }
+        if (count < wanted) {
+            scratch.offers[count] = .{ .stream_id = slot.id, .length = @intCast(out.len) };
+            count += 1;
+        }
     }
     if (count == 0) return null;
     const pkt = (try self.conn.writeStreams(.{
@@ -2697,6 +2787,7 @@ fn resetSlot(self: *Driver, index: u16) void {
         self.released_streams -= 1;
     }
     self.storage.slots[index].handle = .none;
+    self.storage.slots[index].priority = default_stream_priority;
 }
 
 fn drain(recv: *ReceiveStream) void {
@@ -5395,6 +5486,150 @@ test "Driver: writableStream and commitStream deliver zero-copy sends across rin
                 else => return err,
             }
         }
+        if (sh == null) sh = try pair.server_driver.acceptStream();
+        if (sh) |h| {
+            while (true) {
+                const slice = pair.server_driver.peekStream(h) catch |err| switch (err) {
+                    error.WouldBlock => break,
+                    else => return err,
+                };
+                if (slice.len == 0) break;
+                @memcpy(collected[got..][0..slice.len], slice);
+                got += slice.len;
+                try pair.server_driver.advanceStream(h, slice.len);
+            }
+        }
+    }
+    try testing.expectEqual(payload.len, got);
+    try testing.expectEqualSlices(u8, &payload, &collected);
+    try testing.expectEqual(@as(usize, 0), (try pair.server_driver.peekStream(sh.?)).len);
+}
+
+test "Driver: stream priority and automatic interactive preemption beat bulk streams" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 120_000_000_000;
+    try pair.init(60_000, 4, t0);
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+
+    // Open two bulk streams first, then one small interactive stream.
+    const bulk_a = try pair.client_driver.tryOpenStream(.bidi);
+    const bulk_b = try pair.client_driver.tryOpenStream(.bidi);
+    const small = try pair.client_driver.tryOpenStream(.bidi);
+
+    const bulk_data: [3000]u8 = @splat('B');
+    _ = try pair.client_driver.writeStream(bulk_a, &bulk_data);
+    _ = try pair.client_driver.writeStream(bulk_b, &bulk_data);
+    _ = try pair.client_driver.writeStream(small, "SELECT 1");
+
+    // First packet polled from client must carry the interactive stream ahead
+    // of both bulk streams even though bulk_a/bulk_b sit first in the table.
+    var sc = pair.scratch();
+    var wire: [TestPair.max_dg]u8 = undefined;
+    const pkt1 = (try pair.client_driver.pollTransmit(
+        t0 + Recovery.ms(40),
+        &wire,
+        &sc,
+    )).?;
+    pair.server_driver.feed(t0 + Recovery.ms(41), TestPair.client_addr, wire[0..pkt1.len], &sc);
+    const first_accepted = (try pair.server_driver.acceptStream()).?;
+    try testing.expectEqual(small.id, first_accepted.id);
+    try testing.expectEqualStrings("SELECT 1", try pair.server_driver.peekStream(first_accepted));
+
+    // Explicit priority 0 on bulk_b must preempt default-priority bulk_a even
+    // though both have > effective_max_datagram queued.
+    try pair.client_driver.setStreamPriority(bulk_b, 0);
+    const pkt2 = (try pair.client_driver.pollTransmit(
+        t0 + Recovery.ms(42),
+        &wire,
+        &sc,
+    )).?;
+    pair.server_driver.feed(t0 + Recovery.ms(43), TestPair.client_addr, wire[0..pkt2.len], &sc);
+    const second_accepted = (try pair.server_driver.acceptStream()).?;
+    try testing.expectEqual(bulk_b.id, second_accepted.id);
+}
+
+test "Driver: onPathMtuExceeded handles probe EMSGSIZE and 0-RTT mid-connection PMTU shrink" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 125_000_000_000;
+    try pair.init(60_000, 2, t0);
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+
+    // Configure jumbo 8952-byte promoted datagram size on client.
+    const jumbo_dg: u32 = Defaults.jumbo_datagram;
+    pair.client_driver.storage.max_datagram = jumbo_dg;
+    pair.client_driver.pmtud = Pmtud.init(true, jumbo_dg);
+    pair.client_driver.effective_max_datagram = 4096;
+    pair.client_driver.congestion.setMaxDatagramSize(4096);
+    pair.client_driver.pacer.setMaxDatagramSize(4096);
+
+    // 1. EMSGSIZE on a probe larger than effective_max_datagram stops probing
+    //    without reverting the validated 4096-byte size.
+    pair.client_driver.onPathMtuExceeded(jumbo_dg);
+    try testing.expectEqual(@as(u32, 4096), pair.client_driver.effective_max_datagram);
+    try testing.expect(pair.client_driver.pmtud.done);
+
+    // 2. Promote to 8952, emit one oversized 1-RTT STREAM packet that "fails"
+    //    with EMSGSIZE, then verify 0-RTT revert to 1452 and immediate delivery
+    //    without any PTO or congestion window cut.
+    pair.client_driver.effective_max_datagram = jumbo_dg;
+    pair.client_driver.congestion.setMaxDatagramSize(jumbo_dg);
+    pair.client_driver.pacer.setMaxDatagramSize(jumbo_dg);
+    // Simulate a grown congestion window (past initial window) so we can verify
+    // `onPathMtuExceeded` does not treat EMSGSIZE as a congestion loss event.
+    pair.client_driver.congestion.window = 65536;
+    const cwnd_before = pair.client_driver.congestion.window;
+
+    const ch = try pair.client_driver.tryOpenStream(.bidi);
+    var payload: [3200]u8 = undefined;
+    for (&payload, 0..) |*b, i| b.* = @truncate(i * 13 + 3);
+    try testing.expectEqual(payload.len, try pair.client_driver.writeStream(ch, &payload));
+    try pair.client_driver.finishSending(ch);
+
+    // Poll one oversized (> 1452 B) packet and simulate EMSGSIZE (never delivered).
+    var jumbo_buf: [Defaults.jumbo_datagram]u8 = undefined;
+    var jumbo_scratch_buf: [Defaults.jumbo_datagram]u8 = undefined;
+    var jumbo_plain_buf: [Defaults.jumbo_datagram]u8 = undefined;
+    var jumbo_scratch = pair.scratch();
+    jumbo_scratch.scratch = &jumbo_scratch_buf;
+    jumbo_scratch.plaintext = &jumbo_plain_buf;
+
+    const failed = (try pair.client_driver.pollTransmit(
+        t0 + Recovery.ms(40),
+        &jumbo_buf,
+        &jumbo_scratch,
+    )).?;
+    try testing.expect(failed.len > Defaults.standard_datagram);
+
+    pair.client_driver.onPathMtuExceeded(failed.len);
+    try testing.expectEqual(Defaults.standard_datagram, pair.client_driver.effective_max_datagram);
+    try testing.expectEqual(cwnd_before, pair.client_driver.congestion.window);
+    try testing.expectEqual(math.maxInt(u64), pair.client_driver.congestion.ssthresh);
+    try testing.expectEqual(@as(u64, 0), pair.client_driver.congestion.bytes_in_flight);
+
+    // Immediately retransmit at <= 1452 B with zero extra time / zero PTOs.
+    var collected: [3200]u8 = undefined;
+    var got: usize = 0;
+    var sh: ?Held = null;
+    var wire: [Defaults.standard_datagram]u8 = undefined;
+    var steps: usize = 0;
+    while (steps < 16) : (steps += 1) {
+        const pkt = (try pair.client_driver.pollTransmit(
+            t0 + Recovery.ms(40),
+            &jumbo_buf,
+            &jumbo_scratch,
+        )) orelse break;
+        try testing.expect(pkt.len <= Defaults.standard_datagram);
+        @memcpy(wire[0..pkt.len], jumbo_buf[0..pkt.len]);
+        pair.server_driver.feed(
+            t0 + Recovery.ms(41),
+            TestPair.client_addr,
+            wire[0..pkt.len],
+            &jumbo_scratch,
+        );
         if (sh == null) sh = try pair.server_driver.acceptStream();
         if (sh) |h| {
             while (true) {

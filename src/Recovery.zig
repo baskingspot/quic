@@ -1156,6 +1156,45 @@ pub const Space = struct {
         assert(self.sentValid());
         return self.sent_len < self.sent.len;
     }
+
+    /// Remove every in-flight packet whose `sent_bytes > max_bytes` (up to
+    /// `out.len`), writing the removed entries into `out` and updating
+    /// `ack_eliciting_in_flight` and `last_ack_eliciting`. Used when a path
+    /// MTU shrink (`EMSGSIZE`) requires immediate re-segmentation of oversized
+    /// packets without counting them as congestion loss.
+    pub fn popOversized(self: *Space, max_bytes: u32, out: []SentPacket) []const SentPacket {
+        assert(self.sentValid());
+        if (self.sent_len == 0 or out.len == 0) return out[0..0];
+
+        var removed: usize = 0;
+        var write_idx: usize = self.sent_head;
+        var last_ae: Duration = 0;
+        const end = self.sent_head + self.sent_len;
+
+        for (self.sent[self.sent_head..end]) |pkt| {
+            if (pkt.sent_bytes > max_bytes and removed < out.len) {
+                out[removed] = pkt;
+                removed += 1;
+                if (pkt.ack_eliciting and pkt.in_flight) {
+                    self.ack_eliciting_in_flight -= 1;
+                }
+            } else {
+                self.sent[write_idx] = pkt;
+                write_idx += 1;
+                if (pkt.ack_eliciting and pkt.in_flight) {
+                    last_ae = pkt.time_sent;
+                }
+            }
+        }
+
+        self.sent_len = write_idx - self.sent_head;
+        self.last_ack_eliciting = last_ae;
+        if (self.sent_len == 0) {
+            self.sent_head = 0;
+            self.loss_time = 0;
+        }
+        return out[0..removed];
+    }
 };
 
 const AckRange = struct {
@@ -2189,4 +2228,29 @@ test "Recovery: multi-range ACK decodes once and matches all ranges in O(log R)"
     for (events.ackedPackets(), 0..) |pkt, idx| {
         try testing.expectEqual(@as(u64, idx * 2), pkt.packet_number);
     }
+}
+
+test "Recovery.Space.popOversized removes only oversized packets and keeps counters consistent" {
+    var h: Harness = .{};
+    var sent_buf: [8]SentPacket = undefined;
+    var sp = h.conn.space(&sent_buf);
+
+    try sp.onPacketSent(0, ms(10), true, true, 1400);
+    try sp.onPacketSent(1, ms(11), true, true, 8952);
+    try sp.onPacketSent(2, ms(12), false, false, 8952);
+    try sp.onPacketSent(3, ms(13), true, true, 1200);
+    try sp.onPacketSent(4, ms(14), true, true, 4096);
+
+    var out: [8]SentPacket = undefined;
+    const popped = sp.popOversized(1452, &out);
+    try testing.expectEqual(@as(usize, 3), popped.len);
+    try testing.expectEqual(@as(u64, 1), popped[0].packet_number);
+    try testing.expectEqual(@as(u64, 2), popped[1].packet_number);
+    try testing.expectEqual(@as(u64, 4), popped[2].packet_number);
+
+    try testing.expectEqual(@as(usize, 2), sp.inFlight().len);
+    try testing.expectEqual(@as(u64, 0), sp.inFlight()[0].packet_number);
+    try testing.expectEqual(@as(u64, 3), sp.inFlight()[1].packet_number);
+    try testing.expectEqual(@as(usize, 2), sp.ack_eliciting_in_flight);
+    try testing.expectEqual(ms(13), sp.last_ack_eliciting);
 }
