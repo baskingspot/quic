@@ -26,8 +26,8 @@
 //! The ciphers are std's. Nothing here implements a primitive, and the constant
 //! time comparison inside the AEAD tag check is std's, not ours.
 
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const crypto = std.crypto;
 const Aes128 = crypto.core.aes.Aes128;
 const ChaCha20Ietf = crypto.stream.chacha.ChaCha20IETF;
@@ -477,7 +477,14 @@ pub fn decryptPayload(
     if (plaintext.len < ciphertext.len) return error.NoSpace;
     const tag: *const [tag_length]u8 = @ptrCast(packet[packet.len - tag_length ..][0..tag_length]);
 
-    try openTagPtr(keys, header.packet_number, packet[0..header.header_len], ciphertext, tag, plaintext[0..ciphertext.len]);
+    try openTagPtr(
+        keys,
+        header.packet_number,
+        packet[0..header.header_len],
+        ciphertext,
+        tag,
+        plaintext[0..ciphertext.len],
+    );
 
     return .{
         .packet_number = header.packet_number,

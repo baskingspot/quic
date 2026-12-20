@@ -83,8 +83,18 @@ pub fn init(max_datagram_size: u32) Pacer {
     };
 }
 
+/// Maximum single GSO burst cap (64 KiB Linux UDP payload ceiling).
+const max_gso_burst_bytes: u64 = 65507;
+
 fn initialBurst(max_datagram_size: u32) u64 {
     const mds: u64 = max_datagram_size;
+    // Standard-MTU paths keep the RFC 9002 §7.2 IW ceiling (10 packets up to
+    // 14,720 B); jumbo paths scale up to one 64 KiB GSO burst (bounded by
+    // `cwnd` in `burstCap` so cold start still obeys `initialWindow`).
+    if (mds > 1500) {
+        const gso_packets = @max(Congestion.minimum_window_packets, max_gso_burst_bytes / mds);
+        return @min(max_burst_packets, gso_packets) * mds;
+    }
     return @min(
         max_burst_packets * mds,
         @max(Congestion.initial_window_bytes, Congestion.minimum_window_packets * mds),
@@ -492,4 +502,17 @@ test "RFC 9002 §7.7, sub-millisecond RTT and slow-start gain pace faster withou
     try testing.expectEqual(t0 + ss_interval, due);
     try testing.expect(pacer.nextSendAtWithGain(due - 1, cwnd, lan_rtt, true) != null);
     try testing.expectEqual(@as(?Duration, null), pacer.nextSendAtWithGain(due, cwnd, lan_rtt, true));
+}
+
+test "Pacer: jumbo datagram scales max_burst to one 64 KiB GSO batch while keeping cwnd cap" {
+    const jumbo: u32 = 8952;
+    const pacer: Pacer = .init(jumbo);
+    // 65507 / 8952 = 7 segments = 62,664 B; avoids the 2-packet 14,720 B floor.
+    try testing.expectEqual(@as(u64, 7 * jumbo), pacer.max_burst);
+    // Cold-start cwnd (2 * 8952) still caps burstCap to cwnd until cwnd grows.
+    try testing.expectEqual(@as(u64, 2 * jumbo), pacer.burstCap(2 * jumbo));
+    try testing.expectEqual(@as(u64, 7 * jumbo), pacer.burstCap(1024 * 1024));
+    // Standard MTU stays unchanged at 10 packets.
+    const std_pacer: Pacer = .init(1452);
+    try testing.expectEqual(@as(u64, 10 * 1452), std_pacer.max_burst);
 }
