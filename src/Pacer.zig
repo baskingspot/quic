@@ -128,13 +128,14 @@ fn burstCapFor(self: *const Pacer, cwnd: u64, srtt: Duration, slow_start: bool) 
     const base = self.burstCap(cwnd);
     const target = self.refillTarget(cwnd, srtt, slow_start);
     var cap = @max(base, target);
-    // On fast LAN / intra-VPC paths (`0 < srtt < 2 ms`) with a large window
-    // (`cwnd >= 4 * 64 KiB`), allow pacing bursts up to one 64 KiB GSO batch
-    // so standard-MTU (1452 B) bulk streams do not stall on 10-packet pacing
-    // timers inside busy-poll loops. WAN paths (`srtt >= 2 ms`) and cold-start
-    // windows keep the RFC 9002 §7.2 IW ceiling.
-    if (srtt > 0 and srtt < lan_gso_max_rtt and cwnd >= 4 * max_gso_burst_bytes) {
-        const gso_cap = (max_gso_burst_bytes / self.max_datagram_size) * self.max_datagram_size;
+    // On fast LAN / intra-VPC paths (`0 < srtt < 2 ms`), smoothly scale burst
+    // capacity with `cwnd / 4` up to one 64 KiB GSO batch so standard-MTU
+    // (1452 B) bulk streams do not stall on 10-packet pacing timers inside
+    // busy-poll loops. WAN paths (`srtt >= 2 ms`) and cold-start windows keep
+    // the RFC 9002 §7.2 IW ceiling.
+    if (srtt > 0 and srtt < lan_gso_max_rtt) {
+        const lan_target = @min(max_gso_burst_bytes, cwnd / 4);
+        const gso_cap = (lan_target / self.max_datagram_size) * self.max_datagram_size;
         cap = @max(cap, gso_cap);
     }
     return cap;
