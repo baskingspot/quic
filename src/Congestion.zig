@@ -134,15 +134,11 @@ pub fn initCubic(max_datagram_size: u32) Congestion {
 pub fn initWith(max_datagram_size: u32, algorithm: Algorithm) Congestion {
     assert(max_datagram_size > 0);
     assert(max_datagram_size <= max_datagram_size_limit);
-    const mds: u64 = max_datagram_size;
     return .{
         .algorithm = algorithm,
         .max_datagram_size = max_datagram_size,
         .bytes_in_flight = 0,
-        .window = @min(
-            initial_window_packets * mds,
-            @max(initial_window_bytes, minimum_window_packets * mds),
-        ),
+        .window = initialWindow(max_datagram_size),
         .ssthresh = std.math.maxInt(u64),
         .recovery_start = null,
         .residue = 0,
@@ -157,6 +153,27 @@ pub fn initWith(max_datagram_size: u32, algorithm: Algorithm) Congestion {
         .undo_len = 0,
         .next_episode_id = 1,
     };
+}
+
+/// §7.2: the initial window for a path with this maximum datagram size.
+fn initialWindow(max_datagram_size: u32) u64 {
+    const mds: u64 = max_datagram_size;
+    return @min(
+        initial_window_packets * mds,
+        @max(initial_window_bytes, minimum_window_packets * mds),
+    );
+}
+
+/// Lower the maximum datagram size once the peer's `max_udp_payload_size`
+/// (RFC 9000 §18.2) is known.
+pub fn setMaxDatagramSize(self: *Congestion, max_datagram_size: u32) void {
+    assert(max_datagram_size > 0);
+    assert(max_datagram_size <= max_datagram_size_limit);
+    if (self.window == initialWindow(self.max_datagram_size)) {
+        self.window = initialWindow(max_datagram_size);
+    }
+    self.max_datagram_size = max_datagram_size;
+    self.window = @max(self.window, self.minimumWindow());
 }
 
 /// Detection time of the most recent pending undoable cutback, or null.

@@ -69,6 +69,11 @@ const max_crypto_frame_overhead = 1 + 8 + 8;
 /// accounting.
 pub const packet_overhead = 1 + 4 + 1 + max_peer_id_len + 1 + id_len + 4 + 4 + protection.tag_length;
 
+/// Maximum Initial/Handshake datagram size before peer `max_udp_payload_size`
+/// is validated on the path. Keeping handshake flights at standard MTU lets a
+/// jumbo-capable endpoint interoperate with 1500-MTU peers seamlessly.
+const max_handshake_datagram: u32 = 1452;
+
 /// Wire size of a PATH_CHALLENGE or PATH_RESPONSE frame (type byte + 8 data bytes).
 const path_frame_len: u32 = 1 + 8;
 
@@ -450,6 +455,10 @@ early_hs_buf: [max_early_hs_packets][max_early_hs_bytes]u8,
 early_hs_lens: [max_early_hs_packets]u16,
 early_hs_count: u8,
 events: EventQueue,
+/// RFC 9000 §18.2: active datagram ceiling, initialized to `storage.max_datagram`
+/// and clamped to the peer's `max_udp_payload_size` once transport parameters
+/// arrive.
+effective_max_datagram: u32,
 
 /// Initialize in place. `recovery` borrows `self.recovery_spaces`, so `Driver`
 /// must not be moved after `init` or `begin`.
@@ -505,6 +514,7 @@ pub fn init(self: *Driver, options: Options) void {
         .early_hs_lens = @splat(0),
         .early_hs_count = 0,
         .events = EventQueue.empty,
+        .effective_max_datagram = storage.max_datagram,
     };
     self.recovery = .init(options.loss.shared, &self.recovery_spaces);
 }
@@ -570,6 +580,7 @@ pub fn reset(self: *Driver, loss: Conn.Loss) void {
     self.recovery = .init(loss.shared, &self.recovery_spaces);
     self.congestion = .initWith(self.storage.max_datagram, self.congestion.algorithm);
     self.pacer = .init(self.storage.max_datagram);
+    self.effective_max_datagram = self.storage.max_datagram;
 }
 
 /// Start a connection at monotonic time `now`. For a server, `first` is the
@@ -585,6 +596,7 @@ pub fn begin(
     assert(scratch.scratch.len >= initial_payload_floor);
     self.conn.* = .init(config);
     self.phase = .handshaking;
+    self.effective_max_datagram = self.storage.max_datagram;
     self.received_at = now;
     self.keepalive_sent_at = 0;
     self.keepalive_owed = false;
@@ -739,6 +751,7 @@ fn feedDatagram(
             }
         }
         self.onPacket(pkt, source, datagram.len, now, scratch) catch |err| return self.fail(err);
+        self.syncPeerDatagram();
         // RFC 9002 §6.4: when Initial or Handshake keys are discarded, any
         // remaining unacknowledged/unlost packets from that space leave flight.
         if (prev_init > 0 and self.conn.initial == null) {
@@ -768,6 +781,16 @@ fn feedDatagram(
         }
         if (self.phase == .closing or self.phase == .closed) return;
     }
+}
+
+fn syncPeerDatagram(self: *Driver) void {
+    const peer = self.conn.peer orelse return;
+    const advertised: u32 = @intCast(@min(peer.max_udp_payload_size, math.maxInt(u32)));
+    const clamped = @min(self.storage.max_datagram, @max(Conn.min_initial_datagram, advertised));
+    if (clamped == self.effective_max_datagram) return;
+    self.effective_max_datagram = clamped;
+    self.congestion.setMaxDatagramSize(clamped);
+    self.pacer.setMaxDatagramSize(clamped);
 }
 
 /// Advance idle, loss, probe, path-validation, and pacing timers to `now`.
@@ -813,7 +836,7 @@ pub fn pollTransmit(
     scratch: *Scratch,
 ) TransmitError!?Transmit {
     if (out.len < self.storage.max_datagram) return error.BufferTooSmall;
-    const buf = out[0..self.storage.max_datagram];
+    const buf = out[0..self.effective_max_datagram];
 
     if (self.phase == .idle or self.phase == .closed) return null;
     if (self.phase == .closing) return self.emitPendingClose(now, buf, scratch);
@@ -1242,7 +1265,9 @@ fn pollOnePacket(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) Fai
     {
         const prev_init = self.spaceInFlightBytes(.initial);
         const prev_hs = self.spaceInFlightBytes(.handshake);
-        const sent = try self.conn.writeHandshake(scratch.scratch, out, cc_cap, now);
+        const hs_out = out[0..@min(out.len, max_handshake_datagram)];
+        const hs_cap = @min(cc_cap, capFor(null, hs_out.len));
+        const sent = try self.conn.writeHandshake(scratch.scratch, hs_out, hs_cap, now);
         // RFC 9002 §6.4: sending the first Handshake packet discards Initial keys.
         if (prev_init > 0 and self.conn.initial == null) {
             self.congestion.bytes_in_flight -|= prev_init;
@@ -1739,8 +1764,8 @@ fn onPeerAddressChange(
     // RFC 9000 §9.3.3: retain cwnd/RTT on NAT port rebinding (same IP); reset
     // congestion state when the IP address changes.
     if (!same_ip) {
-        self.congestion = .initWith(self.storage.max_datagram, self.congestion.algorithm);
-        self.pacer = .init(self.storage.max_datagram);
+        self.congestion = .initWith(self.effective_max_datagram, self.congestion.algorithm);
+        self.pacer = .init(self.effective_max_datagram);
     }
 
     // Returning to the already-validated previous peer completes validation.
@@ -1793,7 +1818,7 @@ fn shortHeaderOverhead(self: *const Driver) u32 {
 
 fn pathFrameCap(self: *const Driver, budget: ?u64) u32 {
     const overhead: u64 = self.shortHeaderOverhead();
-    const packet_room: u64 = @as(u64, self.storage.max_datagram) -| overhead;
+    const packet_room: u64 = @as(u64, self.effective_max_datagram) -| overhead;
     const limit = if (budget) |remaining| @min(remaining -| overhead, packet_room) else packet_room;
     return @intCast(@min(limit, math.maxInt(u32)));
 }
@@ -2392,7 +2417,7 @@ pub fn effectiveAmplificationBudget(self: *const Driver) ?u64 {
 }
 
 pub fn payloadCap(self: *const Driver) u32 {
-    return capFor(self.effectiveAmplificationBudget(), self.storage.max_datagram);
+    return capFor(self.effectiveAmplificationBudget(), self.effective_max_datagram);
 }
 
 /// Payload cap for congestion-controlled packets: the smaller of the
@@ -2400,7 +2425,7 @@ pub fn payloadCap(self: *const Driver) u32 {
 /// (RFC 9002 §7.1). Zero means the congestion window is currently full.
 pub fn congestionPayloadCap(self: *const Driver) u32 {
     const room = self.congestion.window -| self.congestion.bytes_in_flight;
-    return @min(self.payloadCap(), capFor(room, self.storage.max_datagram));
+    return @min(self.payloadCap(), capFor(room, self.effective_max_datagram));
 }
 
 /// Payload cap for STREAM frames. When bytes are already in flight, require a
@@ -2448,7 +2473,7 @@ pub fn capFor(budget: ?u64, datagram: usize) u32 {
 fn recoveryAffordable(self: *const Driver, due: RecoveryDriver.Deadline) bool {
     return recoveryFits(
         self.effectiveAmplificationBudget(),
-        self.storage.max_datagram,
+        self.effective_max_datagram,
         @fromBackingInt(@intCast(due.space)),
     );
 }

@@ -71,11 +71,7 @@ last_send: Duration,
 pub fn init(max_datagram_size: u32) Pacer {
     assert(max_datagram_size > 0);
     assert(max_datagram_size <= Congestion.max_datagram_size_limit);
-    const mds: u64 = max_datagram_size;
-    const burst = @min(
-        max_burst_packets * mds,
-        @max(Congestion.initial_window_bytes, Congestion.minimum_window_packets * mds),
-    );
+    const burst = initialBurst(max_datagram_size);
     return .{
         .max_datagram_size = max_datagram_size,
         .started = false,
@@ -85,6 +81,24 @@ pub fn init(max_datagram_size: u32) Pacer {
         .debt = 0,
         .last_send = 0,
     };
+}
+
+fn initialBurst(max_datagram_size: u32) u64 {
+    const mds: u64 = max_datagram_size;
+    return @min(
+        max_burst_packets * mds,
+        @max(Congestion.initial_window_bytes, Congestion.minimum_window_packets * mds),
+    );
+}
+
+/// Update the pacer's datagram size once the peer's `max_udp_payload_size`
+/// (RFC 9000 §18.2) lowers it.
+pub fn setMaxDatagramSize(self: *Pacer, max_datagram_size: u32) void {
+    assert(max_datagram_size > 0);
+    assert(max_datagram_size <= Congestion.max_datagram_size_limit);
+    self.max_datagram_size = max_datagram_size;
+    self.max_burst = initialBurst(max_datagram_size);
+    if (self.tokens > self.max_burst) self.tokens = self.max_burst;
 }
 
 /// Effective burst ceiling for the current congestion window and path regime.

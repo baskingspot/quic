@@ -138,6 +138,9 @@ id_len: u8,
 live: u16,
 /// The socket failure that ended the receive task, if one occurred.
 failure: ?Core.Failure = null,
+/// Shared TX batching buffer protected by `mutex`, large enough for one full
+/// 64 KiB Linux UDP GSO message at any datagram size (including 9000 B jumbo).
+flush_flat: [Core.flush_batch_bytes]u8 = undefined,
 
 // ast-grep-ignore: public-struct-field-default -- options bag: a caller passes it to `Socket.init`
 pub const Options = struct {

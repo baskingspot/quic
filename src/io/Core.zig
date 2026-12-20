@@ -473,7 +473,7 @@ pub fn flushDirect(self: *Core) void {
     const out = self.socket.storage.datagram_out;
     var sc = self.driverScratch();
     var sent: u32 = 0;
-    if (out.len > flush_batch_datagram) {
+    if (out.len > flush_batch_bytes) {
         while (true) {
             const tx = (self.driver.pollTransmit(now, out, &sc) catch unreachable) orelse break;
             const dest = ipFromAddress(tx.dest);
@@ -492,12 +492,13 @@ pub fn flushDirect(self: *Core) void {
     }
 
     var cur_now = now;
-    var flat: [flush_batch_len * flush_batch_datagram]u8 = undefined;
+    const flat = &self.socket.flush_flat;
     var packets: [flush_batch_len]FlushPacket = undefined;
     var used: usize = 0;
     var count: usize = 0;
     while (true) {
-        while (count < flush_batch_len) {
+        const batch_cap = @min(flush_batch_len, flush_turn_datagrams - sent);
+        while (count < batch_cap and used + out.len <= flush_batch_bytes) {
             const tx = (self.driver.pollTransmit(
                 cur_now,
                 flat[used..][0..out.len],
@@ -526,7 +527,7 @@ pub fn flushDirect(self: *Core) void {
             if (self.driver.phase == .closed) break;
         }
         if (count == 0) break;
-        const full_batch = count == flush_batch_len;
+        const full_batch = count == batch_cap or used + out.len > flush_batch_bytes;
         self.sendBatch(flat[0..used], packets[0..count]) catch {
             self.socket.wakeSender();
             return;
@@ -581,8 +582,8 @@ pub fn fail(self: *Core, err: Failure) void {
     }
 }
 
-const flush_batch_len = 16;
-const flush_batch_datagram = 1500;
+pub const flush_batch_bytes = 65507;
+const flush_batch_len = 44;
 /// Datagrams one `turn` or direct flush may send before yielding the reactor.
 /// A large sent table or congestion window must not let one fiber encrypt and
 /// send a multi-megabyte burst while the receive task and stream copy fibers
@@ -601,7 +602,7 @@ fn flushAt(self: *Core, now: Conn.Duration) Io.Cancelable!bool {
     const out = self.socket.storage.datagram_out;
     var sc = self.driverScratch();
     var sent: u32 = 0;
-    if (out.len > flush_batch_datagram) {
+    if (out.len > flush_batch_bytes) {
         while (true) {
             const tx = (self.driver.pollTransmit(now, out, &sc) catch unreachable) orelse break;
             try self.transmit(tx.len);
@@ -616,12 +617,13 @@ fn flushAt(self: *Core, now: Conn.Duration) Io.Cancelable!bool {
     // net_send operation. On Linux, runs of equal-size datagrams become one
     // UDP_SEGMENT message; the fallback is one sendmmsg batch.
     var cur_now = now;
-    var flat: [flush_batch_len * flush_batch_datagram]u8 = undefined;
+    const flat = &self.socket.flush_flat;
     var packets: [flush_batch_len]FlushPacket = undefined;
     var used: usize = 0;
     var count: usize = 0;
     while (true) {
-        while (count < flush_batch_len) {
+        const batch_cap = @min(flush_batch_len, flush_turn_datagrams - sent);
+        while (count < batch_cap and used + out.len <= flush_batch_bytes) {
             const tx = (self.driver.pollTransmit(
                 cur_now,
                 flat[used..][0..out.len],
@@ -644,7 +646,7 @@ fn flushAt(self: *Core, now: Conn.Duration) Io.Cancelable!bool {
             if (self.driver.phase == .closed) break;
         }
         if (count == 0) break;
-        const full_batch = count == flush_batch_len;
+        const full_batch = count == batch_cap or used + out.len > flush_batch_bytes;
         try self.sendBatch(flat[0..used], packets[0..count]);
         sent += @intCast(count);
         used = 0;
