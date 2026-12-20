@@ -3768,8 +3768,9 @@ pub fn writeStreams(self: *Conn, packing: Packing) Error!?Packet {
     const header_len = 1 + self.destination_connection_id.len + @as(usize, self.packet_number_len);
 
     // Zero-copy fast path: when no 1-RTT ACK is owed and the first offer's
-    // contiguous segment fills the packet, seal the STREAM header + direct
-    // ring slice via two-slice AEAD without copying the payload into `out`.
+    // contiguous segment either fills the packet or is the sole complete offer,
+    // seal the STREAM header + direct ring slice via two-slice AEAD without
+    // copying the payload into `out`.
     if (!space.ackOwed()) {
         const first_offer = packing.offers[0];
         if (first_entry.send.peekSegment(first_offer.length)) |offered| {
@@ -3781,8 +3782,11 @@ pub fn writeStreams(self: *Conn, packing: Packing) Error!?Packet {
             const fixed = streamFrameFixedOverhead(first_offer.stream_id, offered.offset);
             if (reach > fixed) {
                 const cap = streamPayloadCapacity(reach - fixed);
-                if (cap > 0 and offered.data.len >= cap) {
-                    const length: u32 = @intCast(cap);
+                const fills_packet = cap > 0 and offered.data.len >= cap;
+                const sole_complete = cap > 0 and packing.offers.len == 1 and
+                    offered.data.len > 0 and offered.data.len == first_offer.length;
+                if (fills_packet or sole_complete) {
+                    const length: u32 = @intCast(@min(@as(u64, offered.data.len), cap));
                     const segment = first_entry.send.nextSegment(length) orelse unreachable;
                     assert(segment.retransmit == offered.retransmit);
                     var hdr_buf: [24]u8 = undefined;
@@ -3798,8 +3802,9 @@ pub fn writeStreams(self: *Conn, packing: Packing) Error!?Packet {
                     if (!segment.retransmit) {
                         try self.send_window.onSent(segment.data.len);
                     }
+                    const hdr_bytes = hdr_writer.written();
                     const pkt_len = try self.sealAppFrames2(
-                        hdr_writer.written(),
+                        hdr_bytes,
                         segment.data,
                         packing.out,
                         .data(packing.now),
@@ -3813,6 +3818,13 @@ pub fn writeStreams(self: *Conn, packing: Packing) Error!?Packet {
                     const frames = packing.written[0..1];
                     self.claimSentRecord(record, number, frames);
                     const done_offer = segment.data.len == first_offer.length;
+                    const stopped = !done_offer or (fills_packet and packing.offers.len > 1);
+                    const resent: u64 = if (segment.retransmit) segment.data.len else 0;
+                    const bound_new = @min(@as(u64, room), credit + resent);
+                    const remaining: u32 = if (stopped)
+                        0
+                    else
+                        @intCast(bound_new -| (hdr_bytes.len + segment.data.len));
                     return .{
                         .length = pkt_len,
                         .number = number,
@@ -3821,7 +3833,7 @@ pub fn writeStreams(self: *Conn, packing: Packing) Error!?Packet {
                             .taken = if (done_offer) 1 else 0,
                             .partial = if (done_offer) 0 else @intCast(segment.data.len),
                         },
-                        .remaining = 0,
+                        .remaining = remaining,
                     };
                 }
             }

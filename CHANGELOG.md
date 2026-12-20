@@ -83,12 +83,14 @@ All notable changes to quic are recorded here. The format follows
   - `RangePool.capacity` rises from 256 to 1024 and `Conn.Datagram.next` drops
     unbookable 1-RTT out-of-order packets instead of closing the connection on
     `error.TooManyGaps`.
-  - Zero-copy TX and RX fast paths: `Conn.writeStreams` seals full single-frame
-    1-RTT STREAM packets directly from `SendStream.buffer` via `crypto`
-    `aead.encrypt2` without copying the payload into the packet buffer, and
-    `ReceiveStream.peekContiguous`/`advanceRead` + `Driver.peekStream`/
-    `advanceStream` borrow contiguous receive-ring slices directly without an
-    extra staging copy.
+  - Zero-copy TX and RX fast paths: `Conn.writeStreams` seals single-frame
+    1-RTT STREAM packets (full packets and complete single-offer packets)
+    directly from `SendStream.buffer` via `crypto` `aead.encrypt2` without
+    copying the payload into the packet buffer; `ReceiveStream.peekContiguous`/
+    `advanceRead` + `Driver.peekStream`/`advanceStream` borrow contiguous
+    receive-ring slices directly; and `SendStream.writableContiguous`/
+    `commitWrite` + `Driver.writableStream`/`commitStream` expose contiguous
+    send-ring slices so callers can `recv` straight into the send ring.
 - Scale WAN congestion-avoidance pacing micro-bursts with `cwnd / 2` up to 32
   datagrams: `Pacer.min_burst_packets` rises from 8 to 32, `Pacer.refillTarget`
   rounds `cwnd / 2` up to whole datagrams (capped by `min_burst_packets * mds`

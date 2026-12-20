@@ -1454,6 +1454,29 @@ pub fn writeStream(self: *Driver, h: Held, bytes: []const u8) StreamWriteError!u
     return count;
 }
 
+/// Borrow the longest contiguous writable byte slice directly in a held
+/// stream's send ring (up to the ring wrap boundary). Returns
+/// `error.WouldBlock` when the send ring is full. Call `commitStream` after
+/// writing up to the returned slice's length into it.
+pub fn writableStream(self: *Driver, h: Held) StreamWriteError![]u8 {
+    const room = try self.streamSendRoom(h);
+    if (room == 0) return error.WouldBlock;
+    const entry = try self.heldStream(h);
+    const slice = entry.send.writableContiguous() catch unreachable;
+    assert(slice.len > 0);
+    return slice;
+}
+
+/// Publish `n` bytes previously written into the slice returned by
+/// `writableStream`, making them eligible for packetization.
+pub fn commitStream(self: *Driver, h: Held, n: usize) StreamWriteError!void {
+    const room = try self.streamSendRoom(h);
+    if (n == 0) return;
+    assert(n <= room);
+    const entry = try self.heldStream(h);
+    entry.send.commitWrite(n) catch unreachable;
+}
+
 /// Free send-ring bytes available on a held stream.
 pub fn streamSendRoom(
     self: *Driver,
@@ -5324,4 +5347,69 @@ test "Driver: peekStream and advanceStream deliver zero-copy slices through FIN"
     }
     try testing.expectEqual(payload.len, got);
     try testing.expectEqualSlices(u8, &payload, &collected);
+}
+
+test "Driver: writableStream and commitStream deliver zero-copy sends across ring wrap" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 115_000_000_000;
+    try pair.init(60_000, 2, t0);
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+
+    const ch = try pair.client_driver.tryOpenStream(.bidi);
+    // Fill the entire send ring first without pumping to verify WouldBlock.
+    const ring_len = pair.client_driver.streamSendRoom(ch) catch unreachable;
+    var payload: [6000]u8 = undefined;
+    for (&payload, 0..) |*b, i| b.* = @truncate(i * 11 + 5);
+    try testing.expect(payload.len > ring_len);
+
+    var sent: usize = 0;
+    while (sent < ring_len) {
+        const dst = try pair.client_driver.writableStream(ch);
+        const n = @min(dst.len, ring_len - sent);
+        @memcpy(dst[0..n], payload[sent..][0..n]);
+        try pair.client_driver.commitStream(ch, n);
+        sent += n;
+    }
+    try testing.expectError(error.WouldBlock, pair.client_driver.writableStream(ch));
+
+    // Pump until all bytes (including the wrapped tail past `ring_len`) arrive.
+    var sh: ?Held = null;
+    var collected: [6000]u8 = undefined;
+    var got: usize = 0;
+    var now = t0 + Recovery.ms(40);
+
+    while (got < payload.len) {
+        now += Recovery.ms(5);
+        try pair.pump(now);
+        if (sent < payload.len) {
+            if (pair.client_driver.writableStream(ch)) |dst| {
+                const n = @min(dst.len, payload.len - sent);
+                @memcpy(dst[0..n], payload[sent..][0..n]);
+                try pair.client_driver.commitStream(ch, n);
+                sent += n;
+                if (sent == payload.len) try pair.client_driver.finishSending(ch);
+            } else |err| switch (err) {
+                error.WouldBlock => {},
+                else => return err,
+            }
+        }
+        if (sh == null) sh = try pair.server_driver.acceptStream();
+        if (sh) |h| {
+            while (true) {
+                const slice = pair.server_driver.peekStream(h) catch |err| switch (err) {
+                    error.WouldBlock => break,
+                    else => return err,
+                };
+                if (slice.len == 0) break;
+                @memcpy(collected[got..][0..slice.len], slice);
+                got += slice.len;
+                try pair.server_driver.advanceStream(h, slice.len);
+            }
+        }
+    }
+    try testing.expectEqual(payload.len, got);
+    try testing.expectEqualSlices(u8, &payload, &collected);
+    try testing.expectEqual(@as(usize, 0), (try pair.server_driver.peekStream(sh.?)).len);
 }

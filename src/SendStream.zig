@@ -173,6 +173,42 @@ pub fn write(self: *SendStream, bytes: []const u8) Error!void {
     self.written += bytes.len;
 }
 
+/// Borrow the longest contiguous writable byte slice directly inside the send
+/// ring (up to the ring wrap boundary). Returns an empty slice when the ring
+/// is full; call `commitWrite(n)` after writing `n` bytes into the returned
+/// slice.
+pub fn writableContiguous(self: *SendStream) Error![]u8 {
+    if (self.final_size != null) return error.Closed;
+    if (self.reset_code != null) return error.Closed;
+    if (self.state == .data_recvd or self.state == .reset_recvd) return error.Closed;
+
+    assert(self.acked <= self.written);
+    assert(self.written - self.acked <= self.buffer.len);
+    const space = self.buffer.len - @as(usize, @intCast(self.written - self.acked));
+    if (space == 0) return &.{};
+
+    const start: usize = @intCast(self.written % self.buffer.len);
+    const count = @min(space, self.buffer.len - start);
+    return self.buffer[start..][0..count];
+}
+
+/// Advance the write offset after filling `n` bytes into the slice previously
+/// borrowed via `writableContiguous`, publishing them for packetization.
+pub fn commitWrite(self: *SendStream, n: usize) Error!void {
+    if (self.final_size != null) return error.Closed;
+    if (self.reset_code != null) return error.Closed;
+    if (self.state == .data_recvd or self.state == .reset_recvd) return error.Closed;
+    if (n == 0) return;
+
+    assert(self.acked <= self.written);
+    assert(self.written - self.acked <= self.buffer.len);
+    const space = self.buffer.len - @as(usize, @intCast(self.written - self.acked));
+    const start: usize = @intCast(self.written % self.buffer.len);
+    const max_contiguous = @min(space, self.buffer.len - start);
+    assert(n <= max_contiguous);
+    self.written += n;
+}
+
 /// Record that the application has no more data.
 ///
 /// This does not end the stream on its own: §3.1 waits for a STREAM frame with
@@ -1307,4 +1343,48 @@ test "RFC 9002 §6.2.4, peekUnackedFrom skips pending runs that spill into Range
 
     stream.releasePool();
     try testing.expectEqual(@as(u16, RangePool.capacity), pool.free_count);
+}
+
+test "SendStream: writableContiguous and commitWrite cross ring wrap and respect bounds" {
+    var ring: [8]u8 = undefined;
+    var stream: SendStream = .init(0, &ring, 32);
+
+    // Fill 6 bytes directly into the ring.
+    const w0 = try stream.writableContiguous();
+    try testing.expectEqual(@as(usize, 8), w0.len);
+    @memcpy(w0[0..6], "abcdef");
+    try stream.commitWrite(6);
+
+    // Send and acknowledge the first 6 bytes so the free region wraps around 8.
+    const s0 = stream.nextSegment(6).?;
+    try testing.expectEqualStrings("abcdef", s0.data);
+    try stream.onAck(0, 6, false);
+
+    // Contiguous writable slice stops at the physical ring end (indices 6..8).
+    const w1 = try stream.writableContiguous();
+    try testing.expectEqual(@as(usize, 2), w1.len);
+    @memcpy(w1, "gh");
+    try stream.commitWrite(2);
+
+    // After wrapping to index 0, the remaining 6 free bytes are contiguous.
+    const w2 = try stream.writableContiguous();
+    try testing.expectEqual(@as(usize, 6), w2.len);
+    @memcpy(w2, "ijklmn");
+    try stream.commitWrite(6);
+
+    // Ring is now full: writableContiguous returns empty.
+    try testing.expectEqual(@as(usize, 0), (try stream.writableContiguous()).len);
+
+    // Segments match what `write` would have produced across the wrap.
+    const s1 = stream.nextSegment(16).?;
+    try testing.expectEqual(@as(u64, 6), s1.offset);
+    try testing.expectEqualStrings("gh", s1.data);
+    const s2 = stream.nextSegment(16).?;
+    try testing.expectEqual(@as(u64, 8), s2.offset);
+    try testing.expectEqualStrings("ijklmn", s2.data);
+
+    // Closed stream rejects further direct writes.
+    try stream.finish();
+    try testing.expectError(error.Closed, stream.writableContiguous());
+    try testing.expectError(error.Closed, stream.commitWrite(1));
 }
