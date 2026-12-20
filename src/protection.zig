@@ -26,7 +26,6 @@
 //! The ciphers are std's. Nothing here implements a primitive, and the constant
 //! time comparison inside the AEAD tag check is std's, not ours.
 
-const builtin = @import("builtin");
 const std = @import("std");
 const crypto = std.crypto;
 const Aes128 = crypto.core.aes.Aes128;
@@ -34,6 +33,7 @@ const ChaCha20Ietf = crypto.stream.chacha.ChaCha20IETF;
 const assert = std.debug.assert;
 const mem = std.mem;
 const testing = std.testing;
+const builtin = @import("builtin");
 
 const backend = @import("crypto");
 
