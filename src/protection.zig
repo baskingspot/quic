@@ -108,6 +108,12 @@ pub const Keys = struct {
     pub fn headerKeyBytes(self: *const Keys) []const u8 {
         return self.hp[0..self.suite.keyLength()];
     }
+
+    pub fn deinit(self: *Keys) void {
+        backend.aead.deinit(&self.aead_ctx);
+        crypto.secureZero(u8, mem.asBytes(self));
+        self.* = undefined;
+    }
 };
 
 fn backendSuite(suite: Suite) backend.AeadAlgorithm {

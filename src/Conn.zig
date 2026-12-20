@@ -4985,6 +4985,76 @@ pub const Close = struct {
 /// what §8.1 asks of an unvalidated server: no packet may exceed the budget, not
 /// even this one.
 ///
+/// Build a stateless Initial `CONNECTION_CLOSE` packet (RFC 9000 §10.2.2)
+/// rejecting an unaccepted client Initial datagram (for example when a server
+/// is draining or at its connection cap).
+///
+/// Validates `datagram.len >= min_initial_datagram` (RFC 9000 §14.1, keeping
+/// the ~50-byte reply well under §8.1's 3x anti-amplification limit), parses a
+/// supported-version Initial header with at least an 8-byte DCID (§7.2),
+/// derives server Initial keys on the stack, and seals one Initial packet
+/// carrying a transport `CONNECTION_CLOSE` frame with `code` (typically
+/// `error_code.Transport.connection_refused.toInt()`, `0x02`) into `out`.
+///
+/// Returns the sealed packet length in `out`, or `null` when `datagram` is not
+/// a valid supported-version Initial datagram of at least 1,200 bytes. Returns
+/// `error.NoSpace` when `out` cannot hold the reply.
+pub fn refuseInitial(
+    datagram: []const u8,
+    code: u64,
+    out: []u8,
+) error{NoSpace}!?u32 {
+    if (datagram.len < min_initial_datagram) return null;
+    const long = packet.parseLong(datagram) catch return null;
+    if (!packet.supportedVersion(long.version)) return null;
+    if (long.kind != .initial) return null;
+    if (long.destination_connection_id.len < 8) return null;
+
+    var frame_buf: [16]u8 = undefined;
+    var fw: Writer = .init(&frame_buf);
+    frame.write(&fw, .{ .connection_close = .{
+        .application = false,
+        .error_code = code,
+        .frame_type = 0,
+        .reason = "",
+    } }) catch return null;
+    const payload = fw.written();
+
+    const pn_len: u3 = 1;
+    const body_len: u32 = @as(u32, pn_len) + @as(u32, @intCast(payload.len)) + protection.tag_length;
+    var writer: Writer = .init(out);
+    const offsets = packet.writeLong(&writer, .{
+        .kind = .initial,
+        .version = long.version,
+        .destination_connection_id = long.source_connection_id,
+        .source_connection_id = long.destination_connection_id,
+        .token = "",
+        .packet_number_len = pn_len,
+        .body_len = body_len,
+    }) catch |err| switch (err) {
+        error.NoSpace => return error.NoSpace,
+        else => return null,
+    };
+    packet_number.write(&writer, 0, pn_len) catch return error.NoSpace;
+    const total: u32 = offsets.packet_number + body_len;
+    if (out.len < total) return error.NoSpace;
+
+    const secrets = protection.initialSecrets(long.version, long.destination_connection_id);
+    var send_keys = protection.deriveKeys(&secrets.server, .aes_128_gcm, long.version) catch unreachable;
+    defer send_keys.deinit();
+
+    const sealed = protection.sealPacket(
+        &send_keys,
+        0,
+        offsets.packet_number,
+        pn_len,
+        payload,
+        out,
+    ) catch return error.NoSpace;
+    assert(sealed == total);
+    return sealed;
+}
+
 /// A call while already closing is not an error: §10.2.1 lets a closing endpoint
 /// answer a packet that arrives too late, and this is the answer. It is not
 /// required; a caller that would rather resend the packet it already has is

@@ -6198,3 +6198,44 @@ test "Driver: interactive preemption aging prevents 100% bulk starvation" {
     }
     try testing.expect(bulk_served);
 }
+
+test "Conn.refuseInitial rejects client Initial statelessly and closes client immediately" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 155_000_000_000;
+    try pair.init(60_000, 2, t0);
+    // Real client's first Initial puts original_destination_connection_id in DCID.
+    pair.client_conn.destination_connection_id = &pair.orig_dcid;
+
+    // Seal a real 1200-byte padded client Initial datagram.
+    var sc = pair.scratch();
+    var initial_payload: [1170]u8 = @splat(0);
+    initial_payload[0] = 0x01; // PING + PADDING
+    var wire: [TestPair.max_dg]u8 = undefined;
+    const opening_len = try pair.client_conn.writeFrames(
+        .initial,
+        &initial_payload,
+        &wire,
+        .data(t0),
+    );
+    try testing.expect(opening_len >= Conn.min_initial_datagram);
+
+    // Undersized datagrams and short headers return null (RFC 9000 §14.1).
+    var reply: [128]u8 = undefined;
+    try testing.expect((try Conn.refuseInitial(wire[0..100], 0x02, &reply)) == null);
+    var short_buf: [Conn.min_initial_datagram]u8 = @splat(0x40);
+    try testing.expect((try Conn.refuseInitial(&short_buf, 0x02, &reply)) == null);
+
+    // Valid client Initial produces a compact (~50 B) Initial CONNECTION_CLOSE.
+    const refused_len = (try Conn.refuseInitial(
+        wire[0..opening_len],
+        error_code.Transport.connection_refused.toInt(),
+        &reply,
+    )).?;
+    try testing.expect(refused_len < 128);
+
+    // Feeding the stateless refusal into the client closes it immediately.
+    pair.client_driver.feed(t0 + Recovery.ms(1), TestPair.server_addr, reply[0..refused_len], &sc);
+    try testing.expectEqual(Phase.closed, pair.client_driver.phase);
+    try testing.expectEqual(error.ConnectionClosed, pair.client_driver.failure);
+}

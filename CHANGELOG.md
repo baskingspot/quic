@@ -85,6 +85,10 @@ All notable changes to quic are recorded here. The format follows
     `error.TooManyGaps`.
   - Hardening and RFC compliance fixes across stream scheduling, flow control,
     DPLPMTUD, recovery, and UDP offload:
+    - `Conn.refuseInitial(datagram, code, out)` builds a stateless Initial
+      `CONNECTION_CLOSE` packet (RFC 9000 §10.2.2) so servers draining or at
+      connection capacity can reject client Initials immediately instead of
+      dropping them silently.
     - Connection flow control charges only new STREAM payload bytes (never
       frame headers, zero-length FINs, or retransmissions); credit-blocked
       new-data offers no longer wedge retransmissions or FINs behind them in
