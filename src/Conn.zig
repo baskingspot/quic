@@ -1526,9 +1526,10 @@ pub fn feed(
     self.onDatagramReceived(datagram.len);
 
     const raw = try self.open(try self.locate(datagram), plaintext);
-    const opened = try self.finish(raw, frames, stream_events, events, now);
-    try self.commitPacket(raw.id, raw.packet_number, opened.ack_eliciting, now);
-    return opened;
+    const result = try self.finish(raw, frames, stream_events, events, now);
+    if (result.unbookable) return error.TooManyGaps;
+    try self.commitPacket(raw.id, raw.packet_number, result.opened.ack_eliciting, now);
+    return result.opened;
 }
 
 /// Record the packet, then act on what the driver learned while it was
@@ -1868,6 +1869,11 @@ fn nameFrom(self: *Conn, at: Located) Error!void {
 ///
 /// A frame that will not parse is a connection error (§12.4), not a dropped
 /// packet: the datagram walk drops undecryptable packets and nothing else.
+const FinishResult = struct {
+    opened: Opened,
+    unbookable: bool,
+};
+
 fn finish(
     self: *Conn,
     raw: Raw,
@@ -1875,7 +1881,7 @@ fn finish(
     stream_events: []StreamEvent,
     events: *Recovery.Events,
     now: Duration,
-) Error!Opened {
+) Error!FinishResult {
     // A report describes one packet. The loss detector clears it again when it
     // fills it; this is what keeps a packet with no ACK in it from leaving the
     // previous call's records behind for the caller to read twice.
@@ -1892,6 +1898,7 @@ fn finish(
     var stream_count: usize = 0;
     var ack_eliciting = false;
     var non_probing = false;
+    var unbookable = false;
     while (!cursor.atEnd()) {
         const start = cursor.pos;
         const parsed_frame = try frame.read(&cursor);
@@ -1924,13 +1931,19 @@ fn finish(
         }
         switch (parsed_frame) {
             .crypto => |crypto| try self.feedCrypto(raw.id, crypto.offset, crypto.data),
-            .stream => |frame_stream| try self.onStreamFrame(
+            .stream => |frame_stream| self.onStreamFrame(
                 raw.id,
                 frame_stream,
                 stream_events,
                 &stream_count,
                 now,
-            ),
+            ) catch |err| switch (err) {
+                error.TooManyGaps => if (raw.id == .app) {
+                    unbookable = true;
+                    continue;
+                } else return err,
+                else => return err,
+            },
             .reset_stream => |reset| try self.onResetStream(
                 raw.id,
                 reset,
@@ -1972,15 +1985,18 @@ fn finish(
     }
 
     return .{
-        .space = raw.id,
-        .packet_number = raw.packet_number,
-        .header_len = raw.header_len,
-        .packet_len = raw.packet_len,
-        .frames = frames[0..count],
-        .streams = stream_events[0..stream_count],
-        .payload = raw.payload,
-        .ack_eliciting = ack_eliciting,
-        .non_probing = non_probing,
+        .opened = .{
+            .space = raw.id,
+            .packet_number = raw.packet_number,
+            .header_len = raw.header_len,
+            .packet_len = raw.packet_len,
+            .frames = frames[0..count],
+            .streams = stream_events[0..stream_count],
+            .payload = raw.payload,
+            .ack_eliciting = ack_eliciting,
+            .non_probing = non_probing,
+        },
+        .unbookable = unbookable,
     };
 }
 
@@ -2398,16 +2414,25 @@ pub const Datagram = struct {
             // heavy burst reordering or loss: discard the unbookable packet
             // without acknowledging it so the sender retransmits once earlier
             // gaps close, rather than tearing down a multiplexed connection.
-            const opened = conn.finish(raw, frames, stream_events, events, now) catch |err| switch (err) {
-                error.TooManyGaps => if (raw.id == .app) {
-                    assert(self.dropped < math.maxInt(u16));
-                    self.dropped += 1;
+            const result = try conn.finish(raw, frames, stream_events, events, now);
+            if (result.unbookable) {
+                assert(self.dropped < math.maxInt(u16));
+                self.dropped += 1;
+                // Skip `commitPacket` so the packet is never ACKed and the
+                // sender retransmits the unbookable STREAM frame, while still
+                // surfacing any ACK, loss, stream, or control events already
+                // applied from other frames in this packet.
+                if (result.opened.frames.len == 0 and
+                    result.opened.streams.len == 0 and
+                    events.ackedPackets().len == 0 and
+                    events.lostPackets().len == 0)
+                {
                     continue;
-                } else return err,
-                else => return err,
-            };
-            try conn.commitPacket(raw.id, raw.packet_number, opened.ack_eliciting, now);
-            return opened;
+                }
+                return result.opened;
+            }
+            try conn.commitPacket(raw.id, raw.packet_number, result.opened.ack_eliciting, now);
+            return result.opened;
         }
         return null;
     }
@@ -3775,14 +3800,15 @@ pub fn writeStreams(self: *Conn, packing: Packing) Error!?Packet {
         const first_offer = packing.offers[0];
         if (first_entry.send.peekSegment(first_offer.length)) |offered| {
             const credit = self.send_window.available();
-            const reach: u64 = if (offered.retransmit)
-                room
-            else
-                @min(@as(u64, room), credit);
             const fixed = streamFrameFixedOverhead(first_offer.stream_id, offered.offset);
-            if (reach > fixed) {
-                const cap = streamPayloadCapacity(reach - fixed);
-                const fills_packet = cap > 0 and offered.data.len >= cap;
+            if (room > fixed) {
+                const room_cap = streamPayloadCapacity(room - fixed);
+                const cap: u64 = if (offered.retransmit)
+                    room_cap
+                else
+                    @min(room_cap, credit);
+                const fills_packet = cap > 0 and offered.data.len >= cap and
+                    (offered.retransmit or cap == room_cap or packing.offers.len == 1);
                 const sole_complete = cap > 0 and packing.offers.len == 1 and
                     offered.data.len > 0 and offered.data.len == first_offer.length;
                 if (fills_packet or sole_complete) {
@@ -3819,12 +3845,11 @@ pub fn writeStreams(self: *Conn, packing: Packing) Error!?Packet {
                     self.claimSentRecord(record, number, frames);
                     const done_offer = segment.data.len == first_offer.length;
                     const stopped = !done_offer or (fills_packet and packing.offers.len > 1);
-                    const resent: u64 = if (segment.retransmit) segment.data.len else 0;
-                    const bound_new = @min(@as(u64, room), credit + resent);
+                    const credit_after = if (segment.retransmit) credit else credit - segment.data.len;
                     const remaining: u32 = if (stopped)
                         0
                     else
-                        @intCast(bound_new -| (hdr_bytes.len + segment.data.len));
+                        @intCast(@min(@as(u64, room -| (hdr_bytes.len + segment.data.len)), credit_after));
                     return .{
                         .length = pkt_len,
                         .number = number,
@@ -3875,7 +3900,10 @@ pub fn writeStreams(self: *Conn, packing: Packing) Error!?Packet {
         // §19.8 frames reserve their widest header before the data is measured,
         // so a packet that stopped on an offer has bytes in hand that no next
         // frame could use. That is a full packet, not room for the caller.
-        .remaining = if (packer.stopped) 0 else @intCast(packer.bound(false) -| packer.writer.pos),
+        .remaining = if (packer.stopped)
+            0
+        else
+            @intCast(@min(@as(u64, packer.room -| packer.writer.pos), packer.credit)),
     };
 }
 
@@ -3969,14 +3997,6 @@ const Packer = struct {
     /// The packet stopped inside the list, at `offers[taken]`.
     stopped: bool = false,
 
-    /// How far the payload may reach for a frame of this kind. New bytes are
-    /// held to the peer's credit, frames and all, as they always were; the bytes
-    /// a retransmission carries were counted once already, so they widen it.
-    fn bound(self: *const Packer, retransmit: bool) u64 {
-        if (retransmit) return self.room;
-        return @min(self.room, self.credit + self.resent);
-    }
-
     fn stop(self: *Packer, given: u32) void {
         self.stopped = true;
         self.partial = given;
@@ -3993,13 +4013,28 @@ fn packOffer(self: *Conn, packer: *Packer, entry: *Stream, offer: Offer, written
         const offered = entry.send.peekSegment(offer.length - given) orelse break;
         if (packer.count == packer.frames_max) return packer.stop(given);
 
-        const reach = packer.bound(offered.retransmit);
         const fixed = streamFrameFixedOverhead(offer.stream_id, offered.offset);
-        if (reach <= packer.writer.pos + fixed) return packer.stop(given);
-        const rem = reach - packer.writer.pos - fixed;
-        const capacity = streamPayloadCapacity(rem);
-        if (capacity == 0 and !offered.fin) return packer.stop(given);
-        const length: u32 = @intCast(@min(@as(u64, offered.data.len), capacity));
+        if (packer.room <= packer.writer.pos + fixed) return packer.stop(given);
+        const room_rem = packer.room - packer.writer.pos - fixed;
+        const room_cap = streamPayloadCapacity(room_rem);
+
+        // RFC 9000 §4.1: connection flow control applies only to new stream
+        // payload bytes, never to frame headers, zero-length FINs, or
+        // retransmissions. A credit-blocked new-data offer breaks instead of
+        // stopping the whole packet so retransmissions and FINs behind it pack.
+        if (offered.data.len == 0 and offered.fin) {
+            if (room_rem < 1) return packer.stop(given);
+        } else if (!offered.retransmit and packer.credit == 0) {
+            break;
+        } else if (room_cap == 0) {
+            return packer.stop(given);
+        }
+
+        const max_data: u64 = if (offered.retransmit)
+            room_cap
+        else
+            @min(room_cap, packer.credit);
+        const length: u32 = @intCast(@min(@as(u64, offered.data.len), max_data));
 
         // §19.8: FIN rides only the frame that reaches the final size, which is
         // why trimming an offer can drop the flag and `nextSegment` decides.
@@ -4014,7 +4049,9 @@ fn packOffer(self: *Conn, packer: *Packer, entry: *Stream, offer: Offer, written
         } }) catch unreachable;
         if (segment.retransmit) {
             packer.resent += segment.data.len;
-        } else {
+        } else if (segment.data.len > 0) {
+            assert(segment.data.len <= packer.credit);
+            packer.credit -= segment.data.len;
             try self.send_window.onSent(segment.data.len);
         }
 
@@ -4026,7 +4063,11 @@ fn packOffer(self: *Conn, packer: *Packer, entry: *Stream, offer: Offer, written
         };
         packer.count += 1;
         given += @intCast(segment.data.len);
-        if (segment.data.len != offered.data.len) return packer.stop(given);
+        if (segment.data.len == 0) break;
+        if (segment.data.len != offered.data.len) {
+            if (!segment.retransmit and packer.credit == 0) break;
+            return packer.stop(given);
+        }
     }
     packer.taken += 1;
 }
@@ -6525,11 +6566,10 @@ test "RFC 9000 §4.1, a packet that fits part of an offer says where to resume" 
     // second half exactly where the first ended.
     try testing.expectEqual(@as(u64, 17), second.frames[0].offset);
     try testing.expectEqual(Consumed{ .taken = 1, .partial = 0 }, second.consumed);
-    // Every byte the stream had went in and the offer list ended. The window
-    // allowed 55 payload bytes here (the peer's 64 less the 9 already sent) and
-    // the frame took 15, so 40 is what the peer's window left rather than what
-    // the packet wasted: a caller can tell the two apart at the call site.
-    try testing.expectEqual(@as(u32, 40), second.remaining);
+    // Every byte the stream had went in and the offer list ended. The peer's
+    // 64-byte connection window has 44 bytes left after 17 + 3 stream bytes
+    // (RFC 9000 §4.1 charges only stream payload bytes, not frame headers).
+    try testing.expectEqual(@as(u32, 44), second.remaining);
 }
 
 test "RFC 9000 §4.1, a window with no room is a different answer from a used one" {
@@ -7924,11 +7964,11 @@ test "RFC 9000 §7.4, the server's initial_max_data bounds the client's first ST
     })) orelse return error.TestUnexpectedResult;
 
     // The offer was 33 bytes and the server allowed 20 in all, so the frame is
-    // cut short. The machine reserves the 3-byte STREAM header (type, stream
-    // id, length; offset 0 is omitted) out of the allowance, leaving 17 bytes.
+    // cut short to 20 stream bytes (RFC 9000 §4.1 charges only stream payload
+    // bytes against connection flow control, not the STREAM frame header).
     try testing.expect(packet_out.length > 0);
-    try testing.expectEqual(@as(u32, 17), written[0].length);
-    try testing.expectEqual(@as(u64, 17), client.send_window.sent);
+    try testing.expectEqual(@as(u32, 20), written[0].length);
+    try testing.expectEqual(@as(u64, 20), client.send_window.sent);
 }
 
 test "RFC 9000 §4.6, initial_max_streams_bidi of zero refuses openStream" {
@@ -13189,4 +13229,59 @@ test "RFC 9000 §13.2.4, acknowledged ACK prunes stale received ACK ranges" {
     const s_ack_b = (try f.server.writeAck(.app, &f.datagram, @intCast(f.datagram.len), 17)).?;
     _ = try f.client.feed(f.datagram[0..s_ack_b], &plaintext, &parsed, &stream_events, &f.report, 18);
     try testing.expectEqual(@as(u16, 1), f.client.app.?.range_count);
+}
+
+test "Conn.Datagram.next preserves earlier frame events on mid-packet TooManyGaps without committing ACK" {
+    var f: ResendFixture = .{};
+    f.init(16);
+
+    // Exhaust the server's shared RangePool on stream 0 (8 inline + 1024 pool gaps).
+    var big_ring: [8192]u8 = undefined;
+    const s0 = try f.server.streamFor(0);
+    s0.recv.buffer = &big_ring;
+    s0.recv.limit = big_ring.len;
+    s0.recv.window_size = big_ring.len;
+    s0.recv.max_window = big_ring.len;
+    f.server.receive_window.limit = 64 * 1024;
+    const max_gaps: usize = ReceiveStream.pending_capacity + RangePool.capacity;
+    var g: usize = 0;
+    while (g < max_gaps) : (g += 1) {
+        const off: u64 = 2 + @as(u64, g) * 2;
+        try testing.expect((try s0.recv.onData(off, "x", false)) == .accepted);
+    }
+    try testing.expectEqual(@as(u16, 0), f.server.range_pool.free_count);
+
+    // Seal a single 1-RTT packet containing:
+    //  1) an in-order STREAM frame on stream 0 at offset 0 (succeeds, emits readable event)
+    //  2) an out-of-order STREAM frame on stream 0 past all 1032 gaps (hits TooManyGaps)
+    var frame_buf: [128]u8 = undefined;
+    var w: Writer = .init(&frame_buf);
+    try frame.write(&w, .{ .stream = .{
+        .id = 0,
+        .offset = 0,
+        .data = "o",
+        .fin = false,
+        .length_present = true,
+    } });
+    try frame.write(&w, .{ .stream = .{
+        .id = 0,
+        .offset = 2 + @as(u64, max_gaps) * 2,
+        .data = "y",
+        .fin = false,
+        .length_present = true,
+    } });
+    const pkt_len = try f.client.writeFrames(.app, w.written(), &f.datagram, .data(1));
+
+    var dg: Datagram = .init(f.datagram[0..pkt_len]);
+    var plaintext: [512]u8 = undefined;
+    var parsed: [8]frame.Frame = undefined;
+    var stream_events: [8]StreamEvent = undefined;
+    const opened = (try dg.next(&f.server, &plaintext, &parsed, &stream_events, &f.report, 2)).?;
+    try testing.expectEqual(@as(u16, 1), dg.dropped);
+    // Packet was NOT committed to ACK ranges (sender will retransmit the dropped frame).
+    try testing.expectEqual(@as(u16, 0), f.server.app.?.range_count);
+    // Stream 0's readable event from the earlier frame WAS preserved.
+    try testing.expectEqual(@as(usize, 1), opened.streams.len);
+    try testing.expectEqual(@as(u64, 0), opened.streams[0].stream_id);
+    try testing.expect(opened.streams[0].readable);
 }

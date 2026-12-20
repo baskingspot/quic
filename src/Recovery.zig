@@ -681,7 +681,7 @@ pub const Space = struct {
             const is_acked = if (single_range)
                 packet.packet_number >= first_smallest
             else
-                parsed_ranges.contains(ack, packet.packet_number);
+                parsed_ranges.contains(packet.packet_number);
             if (!is_acked) break;
             index += 1;
             if (packet.ack_eliciting) {
@@ -722,7 +722,7 @@ pub const Space = struct {
                 const is_acked = if (single_range)
                     packet.packet_number >= first_smallest
                 else
-                    parsed_ranges.contains(ack, packet.packet_number);
+                    parsed_ranges.contains(packet.packet_number);
                 if (!is_acked) {
                     if (write != index - 1) self.sent[write] = packet;
                     write += 1;
@@ -1038,6 +1038,10 @@ pub const Space = struct {
     /// ones is not an acknowledged packet, but treating it as a break can only
     /// miss a declaration, never invent one.
     fn noteLost(self: *Space, packet: SentPacket, events: *Events, options: Options) void {
+        // RFC 9002 §7.6.2: non-in-flight packets (such as DPLPMTUD probes) are
+        // not congestion-controlled and must never contribute to persistent
+        // congestion.
+        if (!packet.in_flight) return;
         if (!packet.ack_eliciting) {
             self.run_start = 0;
             self.run_last = 0;
@@ -1203,18 +1207,18 @@ const AckRange = struct {
 };
 
 /// Decoded ACK frame ranges (descending) for O(log R) membership checks across
-/// every in-flight packet without re-parsing `ack.bytes` per packet.
+/// every in-flight packet without re-parsing `ack.bytes` per packet. Ranges
+/// beyond `cap` are capped to bound per-ACK work at O(cap + sent * log(cap))
+/// and prevent O(sent * ranges) CPU amplification on adversarial ACK frames.
 const AckRanges = struct {
     const cap = 256;
     items: [cap]AckRange,
     len: u16,
-    truncated: bool,
 
     fn decode(ack: *const frame.Ack) AckRanges {
         var out: AckRanges = .{
             .items = undefined,
             .len = 1,
-            .truncated = false,
         };
         var smallest = ack.largest - ack.first_range;
         out.items[0] = .{ .smallest = smallest, .largest = ack.largest };
@@ -1224,10 +1228,7 @@ const AckRanges = struct {
             if (smallest < range.gap + 2) break;
             const range_largest = smallest - range.gap - 2;
             const range_smallest = range_largest - range.length;
-            if (out.len == cap) {
-                out.truncated = true;
-                break;
-            }
+            if (out.len == cap) break;
             out.items[out.len] = .{ .smallest = range_smallest, .largest = range_largest };
             out.len += 1;
             smallest = range_smallest;
@@ -1235,14 +1236,11 @@ const AckRanges = struct {
         return out;
     }
 
-    fn contains(self: *const AckRanges, ack: *const frame.Ack, pn: u64) bool {
+    fn contains(self: *const AckRanges, pn: u64) bool {
         if (pn > self.items[0].largest) return false;
         if (pn >= self.items[0].smallest) return true;
         if (self.len == 1) return false;
-        const oldest = self.items[self.len - 1].smallest;
-        if (pn < oldest) {
-            return if (self.truncated) ackedBy(ack, pn) else false;
-        }
+        if (pn < self.items[self.len - 1].smallest) return false;
         // Binary search descending disjoint ranges.
         var lo: usize = 1;
         var hi: usize = self.len;
@@ -1260,25 +1258,6 @@ const AckRanges = struct {
         return false;
     }
 };
-
-/// Whether an ACK frame acknowledges `packet_number`, walking its ranges.
-fn ackedBy(ack: *const frame.Ack, packet_number: u64) bool {
-    if (packet_number > ack.largest) return false;
-    if (packet_number >= ack.largest - ack.first_range) return true;
-
-    var largest = ack.largest;
-    var smallest = ack.largest - ack.first_range;
-    var ranges = ack.ranges();
-    while (ranges.next() catch null) |range| {
-        if (largest < range.gap + 2) return false;
-        const range_largest = smallest - range.gap - 2;
-        const range_smallest = range_largest - range.length;
-        if (packet_number >= range_smallest and packet_number <= range_largest) return true;
-        largest = range_largest;
-        smallest = range_smallest;
-    }
-    return false;
-}
 
 fn expectNumbers(records: []const SentPacket, expected: []const u64) !void {
     try testing.expectEqual(expected.len, records.len);
@@ -1754,14 +1733,15 @@ test "RFC 9000 §19.3.1, an ACK is read through its ranges" {
         .ecn = null,
     };
 
-    try testing.expect(ackedBy(&ack, 10));
-    try testing.expect(!ackedBy(&ack, 9));
-    try testing.expect(!ackedBy(&ack, 8));
-    try testing.expect(!ackedBy(&ack, 7));
-    try testing.expect(ackedBy(&ack, 6));
-    try testing.expect(ackedBy(&ack, 5));
-    try testing.expect(!ackedBy(&ack, 4));
-    try testing.expect(!ackedBy(&ack, 11));
+    const parsed: AckRanges = .decode(&ack);
+    try testing.expect(parsed.contains(10));
+    try testing.expect(!parsed.contains(9));
+    try testing.expect(!parsed.contains(8));
+    try testing.expect(!parsed.contains(7));
+    try testing.expect(parsed.contains(6));
+    try testing.expect(parsed.contains(5));
+    try testing.expect(!parsed.contains(4));
+    try testing.expect(!parsed.contains(11));
 }
 
 test "RFC 9002 §7.6.1, the persistent congestion duration always includes max_ack_delay" {
@@ -2253,4 +2233,60 @@ test "Recovery.Space.popOversized removes only oversized packets and keeps count
     try testing.expectEqual(@as(u64, 3), sp.inFlight()[1].packet_number);
     try testing.expectEqual(@as(usize, 2), sp.ack_eliciting_in_flight);
     try testing.expectEqual(ms(13), sp.last_ack_eliciting);
+}
+
+test "RFC 9002 §7.6.2, lost non-in-flight probes never trigger persistent congestion" {
+    var h: Harness = .{};
+    var sp = h.space();
+    var acked: [16]SentPacket = undefined;
+    var lost: [16]SentPacket = undefined;
+    var events: Events = .init(&acked, &lost);
+
+    // Establish an initial RTT sample (10 ms) at t=20 ms.
+    try sp.onPacketSent(0, ms(10), true, true, 1200);
+    const ack0: frame.Ack = .{
+        .largest = 0,
+        .delay = 0,
+        .first_range = 0,
+        .range_count = 0,
+        .bytes = &.{},
+        .ecn = null,
+    };
+    try sp.onAckReceived(&ack0, ms(20), .{}, &events);
+
+    // Send two consecutive non-in-flight probes spaced well past persistentPeriod.
+    try sp.onPacketSent(1, ms(30), true, false, 4096);
+    try sp.onPacketSent(2, ms(500), true, false, 4096);
+    // Acknowledge a much later packet so both probes are declared lost.
+    try sp.onPacketSent(6, ms(510), true, true, 1200);
+    const ack6: frame.Ack = .{
+        .largest = 6,
+        .delay = 0,
+        .first_range = 0,
+        .range_count = 0,
+        .bytes = &.{},
+        .ecn = null,
+    };
+    try sp.onAckReceived(&ack6, ms(520), .{}, &events);
+    try testing.expectEqual(@as(usize, 2), events.lostPackets().len);
+    try testing.expect(!events.persistent_congestion);
+}
+
+test "Recovery.AckRanges caps decode at AckRanges.cap without falling back past cap" {
+    // 300 additional ranges (each gap=0, length=0 -> two 0x00 bytes), covering
+    // even packet numbers down from 600.
+    const range_bytes: [600]u8 = @splat(0);
+    const ack: frame.Ack = .{
+        .largest = 600,
+        .delay = 0,
+        .first_range = 0,
+        .range_count = 300,
+        .bytes = &range_bytes,
+        .ecn = null,
+    };
+    const parsed: AckRanges = .decode(&ack);
+    try testing.expectEqual(@as(u16, AckRanges.cap), parsed.len);
+    try testing.expect(parsed.contains(600));
+    try testing.expect(parsed.contains(600 - (AckRanges.cap - 1) * 2));
+    try testing.expect(!parsed.contains(0));
 }

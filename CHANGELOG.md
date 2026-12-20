@@ -83,6 +83,27 @@ All notable changes to quic are recorded here. The format follows
   - `RangePool.capacity` rises from 256 to 1024 and `Conn.Datagram.next` drops
     unbookable 1-RTT out-of-order packets instead of closing the connection on
     `error.TooManyGaps`.
+  - Hardening and RFC compliance fixes across stream scheduling, flow control,
+    DPLPMTUD, recovery, and UDP offload:
+    - Connection flow control charges only new STREAM payload bytes (never
+      frame headers, zero-length FINs, or retransmissions); credit-blocked
+      new-data offers no longer wedge retransmissions or FINs behind them in
+      `Conn.writeStreams` or `Driver.pollStreamPacket`/`pollAppStreamProbe`,
+      and `pollStreamPacket` ranks retransmissions ahead of new data with
+      aging (`interactive_aging_limit = 8`) so saturated interactive traffic
+      cannot starve bulk streams.
+    - `Driver.onPathMtu(path_payload_limit)` reacts to kernel-reported `IP_MTU`
+      limits on connected sockets without mis-shrinking 1,452 B on probe
+      `EMSGSIZE`; DPLPMTUD tracks consecutive oversized losses on mixed traffic
+      (reset only on oversized ACKs), runs `popOversized` on blackhole revert,
+      resets on peer address change, adds a 600 s RFC 8899 raise timer, emits
+      probes solo in `pollTransmitBatch`, includes peer `max_ack_delay` in
+      probe deadlines, and promotes on ACK of any oversized packet.
+    - `Conn.Datagram.next` preserves earlier ACK and stream events when a later
+      1-RTT STREAM frame hits `error.TooManyGaps` without acknowledging the
+      packet; `Recovery.Space.noteLost` ignores non-in-flight probes for
+      persistent congestion; `AckRanges` drops its O(sent * ranges) fallback
+      past 256 ranges; and `quic.udp` adds `IPV6_PKTINFO` encode/decode.
   - Dynamic caller-owned stream ring resizing: `SendStream.resize` and
     `ReceiveStream.resize` re-index live ring bytes into a caller-supplied
     replacement buffer (enforcing RFC 9000 §4.1 on receive rings), exposed

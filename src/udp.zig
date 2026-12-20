@@ -63,8 +63,12 @@ pub const segment_cmsg_space: usize = cmsgSpace(@sizeOf(u16));
 /// Control-buffer bytes for one `IP_PKTINFO` cmsg.
 pub const pktinfo_cmsg_space: usize = cmsgSpace(@sizeOf(std.os.linux.in_pktinfo));
 
-/// Control-buffer bytes for both `UDP_SEGMENT` and `IP_PKTINFO` in one `msghdr`.
-pub const tx_cmsg_space: usize = segment_cmsg_space + pktinfo_cmsg_space;
+/// Control-buffer bytes for one `IPV6_PKTINFO` cmsg.
+pub const pktinfo6_cmsg_space: usize = cmsgSpace(@sizeOf(std.os.linux.in6_pktinfo));
+
+/// Control-buffer bytes for `UDP_SEGMENT` plus either `IP_PKTINFO` or
+/// `IPV6_PKTINFO` in one `msghdr`.
+pub const tx_cmsg_space: usize = segment_cmsg_space + @max(pktinfo_cmsg_space, pktinfo6_cmsg_space);
 
 /// Append one Linux cmsg at `offset` (rounded up to `cmsg_align`) in `ctrl`,
 /// zeroing alignment padding, and return the padded end offset (`CMSG_SPACE`
@@ -120,23 +124,38 @@ pub fn putPktInfo(ctrl: []u8, offset: usize, info: std.os.linux.in_pktinfo) usiz
     );
 }
 
+/// Append a Linux `IPV6_PKTINFO` cmsg at `offset`.
+pub fn putPktInfo6(ctrl: []u8, offset: usize, info: std.os.linux.in6_pktinfo) usize {
+    const linux = std.os.linux;
+    return putCmsg(
+        ctrl,
+        offset,
+        linux.IPPROTO.IPV6,
+        linux.IPV6.PKTINFO,
+        mem.asBytes(&info),
+    );
+}
+
 /// The ancillary data a Linux UDP receive carries for QUIC endpoints.
 pub const CmsgInfo = struct {
     /// `UDP_GRO`: the size of each coalesced datagram (the last may be
     /// shorter); 0 when the payload is a single datagram.
     gro_segment_size: u16,
-    /// `IP_PKTINFO`: the packet's arrival interface and destination address.
+    /// `IP_PKTINFO`: the IPv4 packet's arrival interface and destination address.
     pktinfo: ?std.os.linux.in_pktinfo,
+    /// `IPV6_PKTINFO`: the IPv6 packet's arrival interface and destination address.
+    pktinfo6: ?std.os.linux.in6_pktinfo,
 
     pub const empty: CmsgInfo = .{
         .gro_segment_size = 0,
         .pktinfo = null,
+        .pktinfo6 = null,
     };
 };
 
-/// Walk a Linux received control buffer for `UDP_GRO` and `IP_PKTINFO`. Every
-/// length is checked in `usize` against `control.len`: a truncated or
-/// malformed header stops the walk without reading past `control`.
+/// Walk a Linux received control buffer for `UDP_GRO`, `IP_PKTINFO`, and
+/// `IPV6_PKTINFO`. Every length is checked in `usize` against `control.len`: a
+/// truncated or malformed header stops the walk without reading past `control`.
 pub fn parseCmsgs(control: []const u8) CmsgInfo {
     const linux = std.os.linux;
     const hdr_size = @sizeOf(linux.cmsghdr);
@@ -159,6 +178,11 @@ pub fn parseCmsgs(control: []const u8) CmsgInfo {
                 if (data.len >= @sizeOf(linux.in_pktinfo)) {
                     const raw = data[0..@sizeOf(linux.in_pktinfo)];
                     info.pktinfo = mem.bytesToValue(linux.in_pktinfo, raw);
+                }
+            } else if (hdr.level == linux.IPPROTO.IPV6 and hdr.type == linux.IPV6.PKTINFO) {
+                if (data.len >= @sizeOf(linux.in6_pktinfo)) {
+                    const raw = data[0..@sizeOf(linux.in6_pktinfo)];
+                    info.pktinfo6 = mem.bytesToValue(linux.in6_pktinfo, raw);
                 }
             }
         }
@@ -205,12 +229,25 @@ test "udp cmsg encode and parse round-trip UDP_SEGMENT, UDP_GRO, and IP_PKTINFO"
         .addr = 0x0200007f,
     };
     used = putPktInfo(&tx_ctrl, used, pktinfo);
-    try testing.expectEqual(tx_cmsg_space, used);
+    try testing.expectEqual(segment_cmsg_space + pktinfo_cmsg_space, used);
 
     // Parse back IP_PKTINFO (UDP_SEGMENT is TX-only and ignored on RX).
     const parsed_tx = parseCmsgs(tx_ctrl[0..used]);
     try testing.expectEqual(@as(u16, 0), parsed_tx.gro_segment_size);
     try testing.expectEqual(pktinfo, parsed_tx.pktinfo.?);
+    try testing.expect(parsed_tx.pktinfo6 == null);
+
+    // Encode UDP_SEGMENT + IPV6_PKTINFO into tx_cmsg_space and parse back.
+    const pktinfo6: linux.in6_pktinfo = .{
+        .addr = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+        .ifindex = 3,
+    };
+    var used6 = putSegment(&tx_ctrl, 0, 1452);
+    used6 = putPktInfo6(&tx_ctrl, used6, pktinfo6);
+    try testing.expectEqual(tx_cmsg_space, used6);
+    const parsed6 = parseCmsgs(tx_ctrl[0..used6]);
+    try testing.expectEqual(pktinfo6, parsed6.pktinfo6.?);
+    try testing.expect(parsed6.pktinfo == null);
 
     // Encode a synthetic RX control buffer carrying UDP_GRO + IP_PKTINFO.
     var rx_ctrl: [64]u8 align(cmsg_align) = undefined;

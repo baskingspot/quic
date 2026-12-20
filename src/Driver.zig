@@ -82,6 +82,15 @@ const pmtud_max_probes: u8 = 3;
 /// Consecutive 1-RTT PTO expirations while promoted above 1452 B before
 /// reverting to standard MTU (RFC 8899 §5.2 blackhole detection).
 const pmtud_blackhole_ptos: u8 = 3;
+/// Consecutive lost oversized (> standard_datagram) in-flight packets without
+/// any oversized ACK before reverting on mixed traffic (RFC 8899 §5.2).
+const pmtud_blackhole_losses: u8 = 6;
+/// RFC 8899 §5.1.1 periodic raise interval (600 s) before re-probing a path
+/// whose probing previously stopped below `pmtud.max_size`.
+const pmtud_raise_interval: Duration = 600 * Recovery.ms(1000);
+/// Maximum consecutive interactive-preempted packets while bulk streams are
+/// waiting at the same explicit priority before granting bulk one turn.
+const interactive_aging_limit: u8 = 8;
 
 /// Wire size of a PATH_CHALLENGE or PATH_RESPONSE frame (type byte + 8 data bytes).
 const path_frame_len: u32 = 1 + 8;
@@ -454,6 +463,8 @@ const Pmtud = struct {
     probe_size: u32 = 0,
     probe_deadline: ?Duration = null,
     blackhole_ptos: u8 = 0,
+    oversized_losses: u8 = 0,
+    raise_at: ?Duration = null,
     done: bool = false,
 
     fn init(enabled: bool, max_datagram: u32) Pmtud {
@@ -557,11 +568,18 @@ events: EventQueue,
 effective_max_datagram: u32,
 /// Where the next packet's stream scan starts, so no stream is always first.
 send_rr_cursor: usize,
+/// Consecutive packets where an interactive stream preempted a waiting bulk
+/// stream at the same explicit priority (prevents 100% bulk starvation).
+interactive_streak: u8,
 cid_prefix: [max_cid_prefix]u8,
 cid_prefix_len: u8,
 /// Single-datagram stash held in `storage.stash` for `pollTransmitBatch`.
 stash_len: u32,
 stash_dest: Address,
+stash_is_probe: bool,
+/// True when the most recent `pollTransmit` returned a DPLPMTUD probe so
+/// `pollTransmitBatch` emits it solo without coalescing data into the same GSO.
+last_tx_was_probe: bool,
 pmtud: Pmtud,
 
 /// Initialize in place. `recovery` borrows `self.recovery_spaces`, so `Driver`
@@ -625,10 +643,13 @@ pub fn init(self: *Driver, options: Options) void {
         .events = .init(storage.events),
         .effective_max_datagram = initial_dg,
         .send_rr_cursor = 0,
+        .interactive_streak = 0,
         .cid_prefix = options.cid_prefix,
         .cid_prefix_len = options.cid_prefix_len,
         .stash_len = 0,
         .stash_dest = Address.unspecified,
+        .stash_is_probe = false,
+        .last_tx_was_probe = false,
         .pmtud = Pmtud.init(options.enable_pmtud, storage.max_datagram),
     };
     self.recovery = .init(options.loss.shared, &self.recovery_spaces);
@@ -702,8 +723,11 @@ pub fn reset(self: *Driver, loss: Conn.Loss) void {
     self.pacer = .init(initial_dg);
     self.effective_max_datagram = initial_dg;
     self.send_rr_cursor = 0;
+    self.interactive_streak = 0;
     self.stash_len = 0;
     self.stash_dest = Address.unspecified;
+    self.stash_is_probe = false;
+    self.last_tx_was_probe = false;
     self.pmtud = Pmtud.init(self.pmtud.enabled, self.storage.max_datagram);
 }
 
@@ -727,8 +751,11 @@ pub fn begin(
         self.storage.max_datagram;
     self.effective_max_datagram = initial_dg;
     self.send_rr_cursor = 0;
+    self.interactive_streak = 0;
     self.stash_len = 0;
     self.stash_dest = Address.unspecified;
+    self.stash_is_probe = false;
+    self.last_tx_was_probe = false;
     self.pmtud = Pmtud.init(self.pmtud.enabled, self.storage.max_datagram);
     self.received_at = now;
     self.keepalive_sent_at = 0;
@@ -971,8 +998,20 @@ pub fn advance(self: *Driver, now: Duration, scratch: *Scratch) void {
             self.pmtud.probe_pn = null;
             self.pmtud.probe_deadline = null;
             if (self.pmtud.attempts >= pmtud_max_probes) {
-                self.pmtud.done = true;
+                self.finishPmtudProbing(now);
             }
+        }
+    }
+    if (self.pmtud.enabled and self.pmtud.done) {
+        if (self.pmtud.raise_at) |raise_at| {
+            if (now >= raise_at) {
+                self.pmtud.done = false;
+                self.pmtud.step = 0;
+                self.pmtud.attempts = 0;
+                self.pmtud.raise_at = null;
+            }
+        } else if (self.effective_max_datagram < self.pmtud.max_size) {
+            self.pmtud.raise_at = now +| pmtud_raise_interval;
         }
     }
     self.pacer.refillWithGain(
@@ -984,6 +1023,38 @@ pub fn advance(self: *Driver, now: Duration, scratch: *Scratch) void {
     const due = self.recovery.deadline(self.conn.recoveryOptions());
     if (due.kind != .none and !self.recoveryAffordable(due)) return;
     self.pollRecovery(now, scratch) catch |err| self.fail(err);
+}
+
+/// React to a kernel-reported path UDP payload limit (for example `IP_MTU`
+/// minus IP+UDP header overhead on a connected UDP socket where an ICMP
+/// Fragmentation Needed error latches `EMSGSIZE` in `sk_err` and surfaces on
+/// any subsequent syscall).
+///
+/// - If `path_payload_limit < effective_max_datagram`: reverts
+///   `effective_max_datagram` to `max(min_initial_datagram, limit)`, updates
+///   congestion/pacing MDS, drops oversized stashed packets, and immediately
+///   re-queues oversized in-flight 1-RTT packets in 0 RTTs without reducing
+///   `cwnd`.
+/// - If `path_payload_limit >= effective_max_datagram`: keeps the validated
+///   datagram size intact, cancels any in-flight DPLPMTUD probe larger than
+///   `path_payload_limit`, and stops probing past that limit.
+pub fn onPathMtu(self: *Driver, path_payload_limit: u32) void {
+    if (self.phase == .closed) return;
+    const clamped: u32 = @max(
+        @as(u32, Conn.min_initial_datagram),
+        @min(self.storage.max_datagram, path_payload_limit),
+    );
+    if (clamped < self.effective_max_datagram) {
+        self.revertPathMtu(clamped, self.received_at);
+        return;
+    }
+    if (self.pmtud.probe_size > clamped) {
+        self.pmtud.probe_pn = null;
+        self.pmtud.probe_deadline = null;
+    }
+    if (clamped <= self.effective_max_datagram) {
+        self.finishPmtudProbing(self.received_at);
+    }
 }
 
 /// React to a local socket `EMSGSIZE` error after sending a datagram (or GSO
@@ -1003,7 +1074,7 @@ pub fn onPathMtuExceeded(self: *Driver, failed_size: u32) void {
     if (failed_size > self.effective_max_datagram) {
         self.pmtud.probe_pn = null;
         self.pmtud.probe_deadline = null;
-        self.pmtud.done = true;
+        self.finishPmtudProbing(self.received_at);
         return;
     }
     const fallback: u32 = if (self.effective_max_datagram > Defaults.standard_datagram)
@@ -1011,16 +1082,29 @@ pub fn onPathMtuExceeded(self: *Driver, failed_size: u32) void {
     else
         @min(self.storage.max_datagram, Conn.min_initial_datagram);
     if (fallback >= self.effective_max_datagram) return;
+    self.revertPathMtu(fallback, self.received_at);
+}
 
+fn finishPmtudProbing(self: *Driver, now: Duration) void {
+    self.pmtud.done = true;
+    if (self.pmtud.enabled and self.effective_max_datagram < self.pmtud.max_size and now > 0) {
+        self.pmtud.raise_at = now +| pmtud_raise_interval;
+    }
+}
+
+fn revertPathMtu(self: *Driver, fallback: u32, now: Duration) void {
+    assert(fallback < self.effective_max_datagram);
     self.effective_max_datagram = fallback;
     self.congestion.setMaxDatagramSize(fallback);
     self.pacer.setMaxDatagramSize(fallback);
     self.pmtud.probe_pn = null;
     self.pmtud.probe_deadline = null;
     self.pmtud.blackhole_ptos = 0;
-    self.pmtud.done = true;
+    self.pmtud.oversized_losses = 0;
+    self.finishPmtudProbing(now);
     if (self.stash_len > fallback) {
         self.stash_len = 0;
+        self.stash_is_probe = false;
     }
 
     const space = self.conn.app orelse return;
@@ -1065,11 +1149,14 @@ pub fn pollTransmit(
     scratch: *Scratch,
 ) TransmitError!?Transmit {
     if (out.len < self.storage.max_datagram) return error.BufferTooSmall;
+    self.last_tx_was_probe = false;
 
     if (self.stash_len > 0) {
         const n = self.stash_len;
         @memcpy(out[0..n], self.storage.stash[0..n]);
         self.stash_len = 0;
+        self.last_tx_was_probe = self.stash_is_probe;
+        self.stash_is_probe = false;
         return .{ .len = n, .dest = self.stash_dest };
     }
 
@@ -1099,6 +1186,7 @@ pub fn pollTransmit(
         if (self.path_validation) |*pv| {
             if (self.peer.eql(pv.peer)) pv.bytes_sent +|= n;
         }
+        self.last_tx_was_probe = true;
         return .{ .len = n, .dest = self.peer };
     }
 
@@ -1149,6 +1237,7 @@ pub fn pollTransmitBatch(
     const dest = first.dest;
 
     if (!options.allow_gso or
+        self.last_tx_was_probe or
         options.max_segments <= 1 or
         seg_size < options.min_gso_segment or
         self.storage.stash.len < max_tx or
@@ -1166,7 +1255,11 @@ pub fn pollTransmitBatch(
         if (self.phase == .closed) break;
         if (total + max_tx <= out.len) {
             const pkt = (try self.pollTransmit(now, out[total..][0..max_tx], scratch)) orelse break;
-            if (pkt.dest.eql(dest) and total + pkt.len <= limit and pkt.len <= seg_size) {
+            if (!self.last_tx_was_probe and
+                pkt.dest.eql(dest) and
+                total + pkt.len <= limit and
+                pkt.len <= seg_size)
+            {
                 total += pkt.len;
                 segments += 1;
                 if (pkt.len < seg_size) break;
@@ -1175,13 +1268,18 @@ pub fn pollTransmitBatch(
             @memcpy(self.storage.stash[0..pkt.len], out[total..][0..pkt.len]);
             self.stash_len = pkt.len;
             self.stash_dest = pkt.dest;
+            self.stash_is_probe = self.last_tx_was_probe;
             break;
         }
         // `out` has room for another `seg_size` packet (e.g. `out.len == 65507`
         // with `effective_max_datagram < max_tx`), so poll into `storage.stash`
         // and copy into `out` if it fits.
         const pkt = (try self.pollTransmit(now, self.storage.stash[0..max_tx], scratch)) orelse break;
-        if (pkt.dest.eql(dest) and total + pkt.len <= limit and pkt.len <= seg_size) {
+        if (!self.last_tx_was_probe and
+            pkt.dest.eql(dest) and
+            total + pkt.len <= limit and
+            pkt.len <= seg_size)
+        {
             @memcpy(out[total..][0..pkt.len], self.storage.stash[0..pkt.len]);
             total += pkt.len;
             segments += 1;
@@ -1190,6 +1288,7 @@ pub fn pollTransmitBatch(
         }
         self.stash_len = pkt.len;
         self.stash_dest = pkt.dest;
+        self.stash_is_probe = self.last_tx_was_probe;
         break;
     }
 
@@ -1249,7 +1348,11 @@ fn pollPmtudProbe(
     self.pmtud.probe_pn = pn;
     self.pmtud.probe_size = len;
     self.pmtud.attempts += 1;
-    self.pmtud.probe_deadline = now +| @max(self.recovery.shared.rtt.ptoBase(), Recovery.ms(25));
+    const peer_mad = self.conn.recoveryOptions().max_ack_delay;
+    self.pmtud.probe_deadline = now +| @max(
+        self.recovery.shared.rtt.ptoBase() +| peer_mad,
+        Recovery.ms(25),
+    );
     return len;
 }
 
@@ -1277,6 +1380,9 @@ pub fn nextDeadline(self: *const Driver) ?Duration {
     }
     if (self.pmtud.probe_deadline) |probe_at| {
         at = if (at) |existing| @min(existing, probe_at) else probe_at;
+    }
+    if (self.pmtud.raise_at) |raise_at| {
+        at = if (at) |existing| @min(existing, raise_at) else raise_at;
     }
     if (self.pacer.deadlineWithGain(
         self.congestion.window,
@@ -1362,12 +1468,13 @@ fn hasCongestionControlledWork(self: *const Driver, cc_cap: u32) bool {
     }
     const stream_cap = self.streamPayloadCap();
     if (stream_cap > 0) {
+        const credit = self.conn.send_window.available();
         for (self.conn.stream_table.iterator()) |slot| {
             const send = slot.send orelse continue;
             const seg = send.peekSegment(1) orelse continue;
             const overhead = streamFrameOverhead(slot.id, seg.offset);
             if (stream_cap <= overhead) continue;
-            if (seg.retransmit or seg.data.len == 0 or self.conn.send_window.available() > overhead) {
+            if (seg.retransmit or seg.data.len == 0 or credit > 0) {
                 return true;
             }
         }
@@ -1881,11 +1988,15 @@ fn hasStreamOffer(self: *const Driver, out_len: usize) bool {
     if (!self.sentHasRoom(.app)) return false;
     const active = self.conn.stream_table.iterator();
     if (active.len == 0) return false;
+    const credit = self.conn.send_window.available();
     const start = self.send_rr_cursor % active.len;
     for (0..active.len) |step| {
         const slot = &active[(start + step) % active.len];
         const send = slot.send orelse continue;
-        if (send.peekSegment(@intCast(out_len)) != null) return true;
+        if (send.sent == send.written and send.lost_len == 0 and
+            !send.fin_lost and send.final_size == null) continue;
+        const seg = send.peekSegment(@intCast(out_len)) orelse continue;
+        if (seg.retransmit or seg.data.len == 0 or credit > 0) return true;
     }
     return false;
 }
@@ -1997,11 +2108,14 @@ fn pollAppStreamProbe(
 ) Failure!?u32 {
     const cap = self.payloadCap();
     if (cap == 0) return null;
-    // 1. Prefer unsent or already-declared-lost STREAM data (bypassing cwnd/pacer).
+    // 1. Prefer unsent or already-declared-lost STREAM data (bypassing cwnd/pacer),
+    //    skipping new-data offers that are blocked on zero connection credit.
+    const credit = self.conn.send_window.available();
     var count: usize = 0;
     for (self.conn.stream_table.iterator()) |slot| {
         const send = slot.send orelse continue;
-        if (send.peekSegment(@intCast(out.len)) == null) continue;
+        const seg = send.peekSegment(@intCast(out.len)) orelse continue;
+        if (!seg.retransmit and seg.data.len > 0 and credit == 0) continue;
         if (count >= scratch.offers.len) break;
         scratch.offers[count] = .{ .stream_id = slot.id, .length = @intCast(out.len) };
         count += 1;
@@ -2115,34 +2229,66 @@ fn pollStreamPacket(
     scratch: *Scratch,
 ) Failure!?u32 {
     if (!self.sentHasRoom(.app)) return null;
-    // RFC 9000 §2.3 & RFC 9218: schedule the highest-priority ready tier
-    // (lowest `priority`, and within the same priority, interactive streams
-    // with `written - acked <= effective_max_datagram` ahead of bulk streams),
-    // round-robining from `send_rr_cursor` inside the winning tier.
+    // RFC 9000 §2.3 & §13.3 & RFC 9218:
+    // - Skip new-data heads blocked on zero connection credit so retransmits
+    //   and zero-length FINs behind them never wedge the connection.
+    // - Schedule retransmissions ahead of new data.
+    // - Within each class, pick the highest-priority tier (lowest `priority`,
+    //   and within the same priority, interactive streams with
+    //   `written - acked <= effective_max_datagram` ahead of bulk streams),
+    //   with lightweight aging (`interactive_aging_limit`) so saturated
+    //   interactive traffic cannot 100% starve waiting bulk streams.
     const active = self.conn.stream_table.iterator();
     if (active.len == 0) return null;
+    const credit = self.conn.send_window.available();
     const wanted = @min(scratch.offers.len, Conn.stream_frames_per_packet * 2);
     const start = self.send_rr_cursor % active.len;
+    const aged_out = self.interactive_streak >= interactive_aging_limit;
     var best_rank: u16 = math.maxInt(u16);
+    var bulk_waiting_at_best_prio = false;
+    var best_is_interactive = false;
     var count: usize = 0;
-    for (0..active.len) |step| {
-        const slot = &active[(start + step) % active.len];
-        const send = slot.send orelse continue;
-        if (send.peekSegment(@intCast(out.len)) == null) continue;
-        const entry: *const Conn.Stream = @fieldParentPtr("send", send);
-        const idx = self.indexOf(entry);
-        const prio: u16 = self.storage.slots[idx].priority;
-        const is_bulk: u16 = @intFromBool(send.written - send.acked > self.effective_max_datagram);
-        const rank: u16 = (prio << 1) | is_bulk;
-        if (rank < best_rank) {
-            best_rank = rank;
-            count = 0;
-        } else if (rank > best_rank) {
-            continue;
-        }
-        if (count < wanted) {
-            scratch.offers[count] = .{ .stream_id = slot.id, .length = @intCast(out.len) };
-            count += 1;
+
+    if (active.len == 1) {
+        const slot = &active[0];
+        const send = slot.send orelse return null;
+        const seg = send.peekSegment(@intCast(out.len)) orelse return null;
+        if (!seg.retransmit and seg.data.len > 0 and credit == 0) return null;
+        scratch.offers[0] = .{ .stream_id = slot.id, .length = @intCast(out.len) };
+        count = 1;
+    } else {
+        for (0..active.len) |step| {
+            const slot = &active[(start + step) % active.len];
+            const send = slot.send orelse continue;
+            if (send.sent == send.written and send.lost_len == 0 and
+                !send.fin_lost and send.final_size == null) continue;
+            const seg = send.peekSegment(@intCast(out.len)) orelse continue;
+            if (!seg.retransmit and seg.data.len > 0 and credit == 0) continue;
+
+            const entry: *const Conn.Stream = @fieldParentPtr("send", send);
+            const idx = self.indexOf(entry);
+            const prio: u16 = self.storage.slots[idx].priority;
+            const is_new: u16 = @intFromBool(!seg.retransmit);
+            const raw_bulk = send.written - send.acked > self.effective_max_datagram;
+            const is_bulk: u16 = if (aged_out) 0 else @intFromBool(raw_bulk);
+            const rank: u16 = (is_new << 4) | (prio << 1) | is_bulk;
+
+            if (rank < best_rank) {
+                const same_tier_bulk = !raw_bulk and best_rank == (rank | 1);
+                best_rank = rank;
+                best_is_interactive = !raw_bulk;
+                bulk_waiting_at_best_prio = same_tier_bulk;
+                count = 0;
+            } else if (rank > best_rank) {
+                if (raw_bulk and best_is_interactive and rank == (best_rank | 1)) {
+                    bulk_waiting_at_best_prio = true;
+                }
+                continue;
+            }
+            if (count < wanted) {
+                scratch.offers[count] = .{ .stream_id = slot.id, .length = @intCast(out.len) };
+                count += 1;
+            }
         }
     }
     if (count == 0) return null;
@@ -2155,6 +2301,12 @@ fn pollStreamPacket(
         .now = now,
     })) orelse return null;
     self.notePacedSend(now, pkt.length);
+
+    if (aged_out or !best_is_interactive) {
+        self.interactive_streak = 0;
+    } else if (bulk_waiting_at_best_prio) {
+        self.interactive_streak +|= 1;
+    }
 
     // Resume just past the last stream the packet touched. Frames are written
     // in offer order, so that is the last frame's stream.
@@ -2297,8 +2449,24 @@ fn onPeerAddressChange(
     const same_ip = self.peer.sameIp(new_peer);
     self.peer = new_peer;
 
-    // RFC 9000 §9.3.3: retain cwnd/RTT on NAT port rebinding (same IP); reset
-    // congestion state when the IP address changes.
+    // RFC 9000 §9.3.3 & §14.3 / RFC 8899 §5.2: retain cwnd/RTT on NAT port
+    // rebinding (same IP); reset congestion state when the IP changes; and
+    // reset DPLPMTUD to base MTU on any new path so a validated jumbo MTU from
+    // the old path is never carried blindly onto an unvalidated path.
+    if (self.pmtud.enabled) {
+        const base = @min(self.storage.max_datagram, Defaults.standard_datagram);
+        if (self.effective_max_datagram > base) {
+            self.revertPathMtu(base, now);
+        }
+        self.pmtud.step = 0;
+        self.pmtud.attempts = 0;
+        self.pmtud.probe_pn = null;
+        self.pmtud.probe_deadline = null;
+        self.pmtud.blackhole_ptos = 0;
+        self.pmtud.oversized_losses = 0;
+        self.pmtud.raise_at = null;
+        self.pmtud.done = self.pmtud.max_size <= self.effective_max_datagram;
+    }
     if (!same_ip) {
         self.congestion = .initWith(self.effective_max_datagram, self.congestion.algorithm);
         self.pacer = .init(self.effective_max_datagram);
@@ -2433,28 +2601,46 @@ fn onAcked(
     }
     if (id != .app) return;
     if (packets.len > 0) {
-        self.pmtud.blackhole_ptos = 0;
-        if (self.pmtud.probe_pn) |probe_pn| {
-            for (packets) |pkt| {
-                if (pkt.packet_number == probe_pn) {
-                    const promoted = self.pmtud.probe_size;
-                    self.pmtud.probe_pn = null;
-                    self.pmtud.probe_deadline = null;
-                    self.pmtud.attempts = 0;
-                    self.pmtud.step += 1;
-                    if (promoted > self.effective_max_datagram and
-                        promoted <= self.pmtud.max_size)
-                    {
-                        self.effective_max_datagram = promoted;
-                        self.congestion.setMaxDatagramSize(promoted);
-                        self.pacer.setMaxDatagramSize(promoted);
-                    }
-                    if (self.effective_max_datagram >= self.pmtud.max_size) {
-                        self.pmtud.done = true;
-                    }
-                    break;
-                }
+        var max_acked_bytes: u32 = 0;
+        var probe_acked = false;
+        for (packets) |pkt| {
+            if (pkt.sent_bytes > max_acked_bytes) max_acked_bytes = pkt.sent_bytes;
+            if (self.pmtud.probe_pn) |probe_pn| {
+                if (pkt.packet_number == probe_pn) probe_acked = true;
             }
+        }
+        // RFC 8899 §5.2: only an ACK of an oversized packet (> standard_datagram)
+        // clears blackhole counters; small interactive ACKs must not mask a
+        // silent >1500 B blackhole on mixed traffic.
+        if (max_acked_bytes > Defaults.standard_datagram) {
+            self.pmtud.blackhole_ptos = 0;
+            self.pmtud.oversized_losses = 0;
+        }
+        // Promote on ACK of any packet larger than `effective_max_datagram`
+        // (including an earlier probe acknowledged after a retry went out).
+        if (self.pmtud.enabled and
+            max_acked_bytes > self.effective_max_datagram and
+            max_acked_bytes <= self.pmtud.max_size)
+        {
+            self.effective_max_datagram = max_acked_bytes;
+            self.congestion.setMaxDatagramSize(max_acked_bytes);
+            self.pacer.setMaxDatagramSize(max_acked_bytes);
+            self.pmtud.probe_pn = null;
+            self.pmtud.probe_deadline = null;
+            self.pmtud.attempts = 0;
+            self.pmtud.raise_at = null;
+            while (self.pmtud.step < pmtud_steps.len and
+                @min(pmtud_steps[self.pmtud.step], self.pmtud.max_size) <= self.effective_max_datagram)
+            {
+                self.pmtud.step += 1;
+            }
+            if (self.effective_max_datagram >= self.pmtud.max_size) {
+                self.pmtud.done = true;
+            }
+        } else if (probe_acked) {
+            self.pmtud.probe_pn = null;
+            self.pmtud.probe_deadline = null;
+            self.pmtud.attempts = 0;
         }
     }
     if (self.active_records > 0) {
@@ -2508,9 +2694,22 @@ fn onLost(self: *Driver, id: Conn.SpaceId, now: Duration, events: *const Recover
                 self.pmtud.probe_pn = null;
                 self.pmtud.probe_deadline = null;
                 if (self.pmtud.attempts >= pmtud_max_probes) {
-                    self.pmtud.done = true;
+                    self.finishPmtudProbing(now);
                 }
                 break;
+            }
+        }
+    }
+    if (self.pmtud.enabled and self.effective_max_datagram > Defaults.standard_datagram) {
+        for (packets) |pkt| {
+            if (pkt.in_flight and pkt.sent_bytes > Defaults.standard_datagram) {
+                self.pmtud.oversized_losses +|= 1;
+            }
+        }
+        if (self.pmtud.oversized_losses >= pmtud_blackhole_losses) {
+            const fallback = @min(self.storage.max_datagram, Defaults.standard_datagram);
+            if (fallback < self.effective_max_datagram) {
+                self.revertPathMtu(fallback, now);
             }
         }
     }
@@ -2710,12 +2909,9 @@ fn pollRecovery(self: *Driver, now: Duration, scratch: *Scratch) Failure!void {
                 self.pmtud.blackhole_ptos +|= 1;
                 if (self.pmtud.blackhole_ptos >= pmtud_blackhole_ptos) {
                     const fallback = @min(self.storage.max_datagram, Defaults.standard_datagram);
-                    self.effective_max_datagram = fallback;
-                    self.congestion.setMaxDatagramSize(fallback);
-                    self.pacer.setMaxDatagramSize(fallback);
-                    self.pmtud.probe_pn = null;
-                    self.pmtud.probe_deadline = null;
-                    self.pmtud.done = true;
+                    if (fallback < self.effective_max_datagram) {
+                        self.revertPathMtu(fallback, now);
+                    }
                 }
             }
             self.pending_probe = .{ .space = id, .remaining = @max(fired.probes, 1) };
@@ -5780,4 +5976,225 @@ test "Driver: resizeSendStream and resizeRecvStream grow and shrink live rings c
     const old_big = try pair.client_driver.resizeSendStream(ch, old_send);
     try testing.expectEqual(@as(usize, 16 * 1024), old_big.len);
     try testing.expectEqual(@as(usize, 4096), try pair.client_driver.streamSendCap(ch));
+}
+
+test "Driver: zero connection credit with interactive data never wedges retransmits or FINs" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 135_000_000_000;
+    try pair.init(60_000, 4, t0);
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+
+    // Open a bulk stream (will have a lost hole), an interactive stream (new
+    // data blocked on credit), and a FIN-only stream.
+    const bulk = try pair.client_driver.tryOpenStream(.bidi);
+    const small = try pair.client_driver.tryOpenStream(.bidi);
+    const fin_only = try pair.client_driver.tryOpenStream(.bidi);
+
+    const bulk_data: [2400]u8 = @splat('R');
+    _ = try pair.client_driver.writeStream(bulk, &bulk_data);
+
+    // Send one bulk packet, drop it, and mark it lost so bulk has a retransmit.
+    var sc = pair.scratch();
+    var wire: [TestPair.max_dg]u8 = undefined;
+    const lost_pkt = (try pair.client_driver.pollTransmit(
+        t0 + Recovery.ms(40),
+        &wire,
+        &sc,
+    )).?;
+    try testing.expect(lost_pkt.len > 0);
+    const app_space = pair.client_driver.conn.app.?;
+    const sent_copy = app_space.recovery.inFlight()[0];
+    pair.client_driver.conn.onPacketsLost(.app, &.{sent_copy});
+
+    // Exhaust connection flow-control credit to zero, then write small new data
+    // on the interactive stream and queue a zero-length FIN on fin_only.
+    pair.client_driver.conn.send_window.sent = pair.client_driver.conn.send_window.limit;
+    _ = try pair.client_driver.writeStream(small, "SELECT 1");
+    try pair.client_driver.finishSending(fin_only);
+
+    // Must NOT wedge: first packet must retransmit the lost bulk segment,
+    // second packet must deliver the zero-length FIN despite 0 credit.
+    const p1 = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(41), &wire, &sc)).?;
+    pair.server_driver.feed(t0 + Recovery.ms(42), TestPair.client_addr, wire[0..p1.len], &sc);
+    const p2 = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(43), &wire, &sc)).?;
+    pair.server_driver.feed(t0 + Recovery.ms(44), TestPair.client_addr, wire[0..p2.len], &sc);
+
+    // Verify both the bulk retransmit and the FIN arrived cleanly (never stuck).
+    var saw_bulk = false;
+    var saw_fin = false;
+    while (try pair.server_driver.acceptStream()) |sh| {
+        if (sh.id == bulk.id) {
+            const slice = try pair.server_driver.peekStream(sh);
+            try testing.expect(slice.len > 0);
+            saw_bulk = true;
+        } else if (sh.id == fin_only.id) {
+            try testing.expectEqual(@as(usize, 0), (try pair.server_driver.peekStream(sh)).len);
+            saw_fin = true;
+        }
+    }
+    try testing.expect(saw_bulk);
+    try testing.expect(saw_fin);
+}
+
+test "Driver: onPathMtu distinguishes probe EMSGSIZE from real shrink and keeps 1452 intact" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 140_000_000_000;
+    try pair.init(60_000, 2, t0);
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+
+    const jumbo_dg: u32 = Defaults.jumbo_datagram;
+    pair.client_driver.storage.max_datagram = jumbo_dg;
+    pair.client_driver.pmtud = Pmtud.init(true, jumbo_dg);
+    pair.client_driver.effective_max_datagram = Defaults.standard_datagram;
+    pair.client_driver.pmtud.probe_pn = 99;
+    pair.client_driver.pmtud.probe_size = 4096;
+
+    // Connected-socket sk_err reports IP_MTU - overhead = 1452 while probing 4096:
+    // must keep 1452 (NOT shrink 1452 -> 1200) and cancel the 4096 probe.
+    pair.client_driver.onPathMtu(Defaults.standard_datagram);
+    try testing.expectEqual(Defaults.standard_datagram, pair.client_driver.effective_max_datagram);
+    try testing.expect(pair.client_driver.pmtud.probe_pn == null);
+    try testing.expect(pair.client_driver.pmtud.done);
+    try testing.expect(pair.client_driver.pmtud.raise_at != null);
+
+    // Promote to 8952, then report path MTU 1452 -> immediately shrinks to 1452.
+    pair.client_driver.effective_max_datagram = jumbo_dg;
+    pair.client_driver.onPathMtu(Defaults.standard_datagram);
+    try testing.expectEqual(Defaults.standard_datagram, pair.client_driver.effective_max_datagram);
+
+    // RFC 8899 raise timer re-arms probing after 600 s on a live connection.
+    var sc = pair.scratch();
+    const raise_at = pair.client_driver.pmtud.raise_at.?;
+    pair.client_driver.received_at = raise_at;
+    pair.client_driver.advance(raise_at, &sc);
+    try testing.expect(!pair.client_driver.pmtud.done);
+    try testing.expect(pair.client_driver.pmtud.raise_at == null);
+}
+
+test "Driver: DPLPMTUD mixed-traffic blackhole, solo probe batch, oversized ACK, and path migration" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 145_000_000_000;
+    try pair.init(60_000, 2, t0);
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+
+    const jumbo_dg: u32 = Defaults.jumbo_datagram;
+    pair.client_driver.storage.max_datagram = jumbo_dg;
+    pair.client_driver.pmtud = Pmtud.init(true, jumbo_dg);
+    pair.client_driver.effective_max_datagram = Defaults.standard_datagram;
+    var stash_buf: [Defaults.jumbo_datagram]u8 = undefined;
+    pair.client_driver.storage.stash = &stash_buf;
+
+    // 1. M2: pollTransmitBatch must emit a DPLPMTUD probe solo, never coalesced
+    //    with queued stream data.
+    const ch = try pair.client_driver.tryOpenStream(.bidi);
+    _ = try pair.client_driver.writeStream(ch, "hello");
+    var jumbo_out: [Defaults.jumbo_datagram * 2]u8 = undefined;
+    var jumbo_sc_buf: [Defaults.jumbo_datagram]u8 = undefined;
+    var jumbo_pl_buf: [Defaults.jumbo_datagram]u8 = undefined;
+    var sc = pair.scratch();
+    sc.scratch = &jumbo_sc_buf;
+    sc.plaintext = &jumbo_pl_buf;
+
+    const probe_batch = (try pair.client_driver.pollTransmitBatch(
+        t0 + Recovery.ms(40),
+        &jumbo_out,
+        &sc,
+        .{ .allow_gso = true, .max_segments = 16, .max_bytes = jumbo_out.len },
+    )).?;
+    try testing.expectEqual(@as(u16, 1), probe_batch.segments);
+    try testing.expectEqual(@as(u32, 4096), probe_batch.len);
+
+    // 2. M3: ACK of an earlier 4096 B probe promotes even if probe_pn moved on.
+    pair.client_driver.pmtud.probe_pn = 9999;
+    const acked_probe = [_]Recovery.SentPacket{.{
+        .packet_number = 50,
+        .time_sent = t0 + Recovery.ms(40),
+        .ack_eliciting = true,
+        .in_flight = false,
+        .sent_bytes = 4096,
+    }};
+    try pair.client_driver.onAcked(.app, t0 + Recovery.ms(45), &acked_probe);
+    try testing.expectEqual(@as(u32, 4096), pair.client_driver.effective_max_datagram);
+
+    // 3. H3: small ACKs (<= 1452 B) do NOT clear oversized_losses; 6 lost
+    //    oversized packets revert to 1452 even while small traffic succeeds.
+    var small_ack = [_]Recovery.SentPacket{.{
+        .packet_number = 51,
+        .time_sent = t0 + Recovery.ms(46),
+        .ack_eliciting = true,
+        .in_flight = true,
+        .sent_bytes = 200,
+    }};
+    var lost_pkts: [pmtud_blackhole_losses]Recovery.SentPacket = undefined;
+    for (&lost_pkts, 0..) |*pkt, i| {
+        pkt.* = .{
+            .packet_number = 60 + i,
+            .time_sent = t0 + Recovery.ms(47),
+            .ack_eliciting = true,
+            .in_flight = true,
+            .sent_bytes = 4096,
+        };
+    }
+    var ev_acked: [8]Recovery.SentPacket = undefined;
+    var ev_lost: [8]Recovery.SentPacket = undefined;
+    var ev: Recovery.Events = .init(&ev_acked, &ev_lost);
+    // Lose half, ACK a small packet (must NOT reset oversized_losses), lose rest.
+    @memcpy(ev_lost[0..3], lost_pkts[0..3]);
+    ev.lost_len = 3;
+    pair.client_driver.onLost(.app, t0 + Recovery.ms(50), &ev);
+    try testing.expectEqual(@as(u32, 4096), pair.client_driver.effective_max_datagram);
+    try pair.client_driver.onAcked(.app, t0 + Recovery.ms(51), &small_ack);
+    try testing.expectEqual(@as(u8, 3), pair.client_driver.pmtud.oversized_losses);
+    ev.clear();
+    @memcpy(ev_lost[0..3], lost_pkts[3..]);
+    ev.lost_len = 3;
+    pair.client_driver.onLost(.app, t0 + Recovery.ms(52), &ev);
+    try testing.expectEqual(Defaults.standard_datagram, pair.client_driver.effective_max_datagram);
+
+    // 4. H3: peer address change resets jumbo MTU back to 1452 and re-arms DPLPMTUD.
+    pair.client_driver.effective_max_datagram = jumbo_dg;
+    pair.client_driver.pmtud.done = true;
+    pair.client_driver.onPeerAddressChange(
+        .ip4(.{ 127, 0, 0, 9 }, 49999),
+        100,
+        1200,
+        t0 + Recovery.ms(60),
+    );
+    try testing.expectEqual(Defaults.standard_datagram, pair.client_driver.effective_max_datagram);
+    try testing.expect(!pair.client_driver.pmtud.done);
+}
+
+test "Driver: interactive preemption aging prevents 100% bulk starvation" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 150_000_000_000;
+    try pair.init(60_000, 4, t0);
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+
+    const bulk = try pair.client_driver.tryOpenStream(.bidi);
+    const small = try pair.client_driver.tryOpenStream(.bidi);
+    const bulk_data: [3000]u8 = @splat('B');
+    _ = try pair.client_driver.writeStream(bulk, &bulk_data);
+
+    var sc = pair.scratch();
+    var wire: [TestPair.max_dg]u8 = undefined;
+    var bulk_served = false;
+    var now = t0 + Recovery.ms(40);
+    for (0..interactive_aging_limit + 2) |_| {
+        _ = try pair.client_driver.writeStream(small, "q");
+        const pkt = (try pair.client_driver.pollTransmit(now, &wire, &sc)).?;
+        pair.server_driver.feed(now + Recovery.ms(1), TestPair.client_addr, wire[0..pkt.len], &sc);
+        while (try pair.server_driver.acceptStream()) |sh| {
+            if (sh.id == bulk.id) bulk_served = true;
+        }
+        now += Recovery.ms(2);
+    }
+    try testing.expect(bulk_served);
 }
