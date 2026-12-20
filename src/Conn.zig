@@ -3721,10 +3721,12 @@ pub fn writeStreams(self: *Conn, packing: Packing) Error!?Packet {
     // output buffer can carry after the header, the packet number, and the tag.
     // The peer's connection-wide credit (§4.1) bounds only new bytes, in
     // `Packer.bound`, because a retransmission spent its credit the first time.
-    const room: u32 = @intCast(@min(
-        @as(u64, packing.max_payload),
-        @min(@as(u64, packing.frames.len), payloadRoom(self, .app, packing.out)),
-    ));
+    const out_room = payloadRoom(self, .app, packing.out);
+    const raw_room: u32 = @intCast(@min(@as(u64, packing.max_payload), out_room));
+    // Align full 1-RTT STREAM payloads to a 16-byte AES-GCM block boundary
+    // (dropping 1..15 bytes out of >=512) so neither sender nor receiver pays
+    // an extra 10-round AES block + GHASH multiply for a dangling partial block.
+    const room: u32 = if (raw_room >= 512) raw_room & ~@as(u32, 15) else raw_room;
     if (room == 0) return null;
     // Both tables before any cursor moves (RFC 9002 A.5 records every packet
     // sent): a packet whose STREAM ranges cannot be recorded is one whose loss
@@ -3732,8 +3734,10 @@ pub fn writeStreams(self: *Conn, packing: Packing) Error!?Packet {
     if (!space.recovery.hasRoom()) return error.NoSpace;
     const number = space.next_packet_number;
     const record = self.freeRecord(number) orelse return error.NoSpace;
+    const header_len = 1 + self.destination_connection_id.len + @as(usize, self.packet_number_len);
+    const payload_dst = packing.out[header_len..][0..room];
     var packer: Packer = .{
-        .writer = .init(packing.frames),
+        .writer = .init(payload_dst),
         .room = room,
         .credit = self.send_window.available(),
         .frames_max = @min(stream_frames_per_packet, packing.written.len),
@@ -3884,18 +3888,18 @@ fn packOffer(self: *Conn, packer: *Packer, entry: *Stream, offer: Offer, written
         const offered = entry.send.peekSegment(offer.length - given) orelse break;
         if (packer.count == packer.frames_max) return packer.stop(given);
 
-        const overhead = streamFrameOverhead(offer.stream_id, offered.offset);
         const reach = packer.bound(offered.retransmit);
-        if (reach <= packer.writer.pos + overhead) return packer.stop(given);
-        const capacity = reach - packer.writer.pos - overhead;
+        const fixed = streamFrameFixedOverhead(offer.stream_id, offered.offset);
+        if (reach <= packer.writer.pos + fixed) return packer.stop(given);
+        const rem = reach - packer.writer.pos - fixed;
+        const capacity = streamPayloadCapacity(rem);
+        if (capacity == 0 and !offered.fin) return packer.stop(given);
         const length: u32 = @intCast(@min(@as(u64, offered.data.len), capacity));
 
         // §19.8: FIN rides only the frame that reaches the final size, which is
         // why trimming an offer can drop the flag and `nextSegment` decides.
         const segment = entry.send.nextSegment(length) orelse unreachable;
         assert(segment.retransmit == offered.retransmit);
-        // The overhead above is an upper bound on the frame's own bytes, and the
-        // data was clamped to what is left after it, so this cannot run out.
         frame.write(&packer.writer, .{ .stream = .{
             .id = offer.stream_id,
             .offset = segment.offset,
@@ -3920,6 +3924,21 @@ fn packOffer(self: *Conn, packer: *Packer, entry: *Stream, offer: Offer, written
         if (segment.data.len != offered.data.len) return packer.stop(given);
     }
     packer.taken += 1;
+}
+
+/// STREAM frame header bytes before the Length varint: type byte, stream ID,
+/// and offset (omitted when zero per RFC 9000 §19.8).
+fn streamFrameFixedOverhead(stream_id_value: u64, offset: u64) u32 {
+    const off_len: usize = if (offset == 0) 0 else varint.size(@intCast(offset));
+    return @intCast(1 + varint.size(@intCast(stream_id_value)) + off_len);
+}
+
+/// Largest STREAM payload length `L` such that `varint.size(L) + L <= rem`.
+fn streamPayloadCapacity(rem: u64) u64 {
+    if (rem >= 16384 + 4) return rem - 4;
+    if (rem >= 64 + 2) return @min(rem - 2, 16383);
+    if (rem >= 1) return @min(rem - 1, 63);
+    return 0;
 }
 
 /// The most a STREAM frame for `id` at `offset` costs before its data: the type
@@ -6298,7 +6317,8 @@ test "RFC 9000 §4.1, a packet that fits part of an offer says where to resume" 
     var datagram: [512]u8 = undefined;
 
     // A budget of 20 payload bytes: the frame's own header takes 11 at its
-    // widest, so nine bytes of the stream go in and the rest waits.
+    // One-byte type, one-byte stream id, zero-byte offset (offset 0), and
+    // one-byte length leave 17 bytes of data in a 20-byte payload budget.
     var offers = [_]Offer{.{ .stream_id = 0, .length = 20 }};
     const first = (try client.writeStreams(.{
         .offers = &offers,
@@ -6308,10 +6328,10 @@ test "RFC 9000 §4.1, a packet that fits part of an offer says where to resume" 
         .max_payload = 20,
         .now = 0,
     })) orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(u32, 9), first.frames[0].length);
+    try testing.expectEqual(@as(u32, 17), first.frames[0].length);
     // The offer was not finished, and the answer says exactly how much of it
-    // went: the caller re-offers the last eleven bytes rather than all twenty.
-    try testing.expectEqual(Consumed{ .taken = 0, .partial = 9 }, first.consumed);
+    // went: the caller re-offers the last three bytes rather than all twenty.
+    try testing.expectEqual(Consumed{ .taken = 0, .partial = 17 }, first.consumed);
     // The budget was spent to the byte, so the packet was not cut short by a
     // lack of data: the caller's congestion window bought something.
     try testing.expectEqual(@as(u32, 0), first.remaining);
@@ -6327,10 +6347,10 @@ test "RFC 9000 §4.1, a packet that fits part of an offer says where to resume" 
         .now = 0,
     })) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u64, 1), second.number);
-    try testing.expectEqual(@as(u32, 11), second.frames[0].length);
+    try testing.expectEqual(@as(u32, 3), second.frames[0].length);
     // §19.8: the offset is the stream's, not the caller's, so the peer sees the
     // second half exactly where the first ended.
-    try testing.expectEqual(@as(u64, 9), second.frames[0].offset);
+    try testing.expectEqual(@as(u64, 17), second.frames[0].offset);
     try testing.expectEqual(Consumed{ .taken = 1, .partial = 0 }, second.consumed);
     // Every byte the stream had went in and the offer list ended. The window
     // allowed 55 payload bytes here (the peer's 64 less the 9 already sent) and
@@ -7731,11 +7751,11 @@ test "RFC 9000 §7.4, the server's initial_max_data bounds the client's first ST
     })) orelse return error.TestUnexpectedResult;
 
     // The offer was 33 bytes and the server allowed 20 in all, so the frame is
-    // cut short. The machine reserves the frame's widest header (11 bytes) out
-    // of the allowance, which is why it is 9 and not 20.
+    // cut short. The machine reserves the 3-byte STREAM header (type, stream
+    // id, length; offset 0 is omitted) out of the allowance, leaving 17 bytes.
     try testing.expect(packet_out.length > 0);
-    try testing.expectEqual(@as(u32, 9), written[0].length);
-    try testing.expectEqual(@as(u64, 9), client.send_window.sent);
+    try testing.expectEqual(@as(u32, 17), written[0].length);
+    try testing.expectEqual(@as(u64, 17), client.send_window.sent);
 }
 
 test "RFC 9000 §4.6, initial_max_streams_bidi of zero refuses openStream" {

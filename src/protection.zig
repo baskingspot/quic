@@ -27,6 +27,7 @@
 //! time comparison inside the AEAD tag check is std's, not ours.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const crypto = std.crypto;
 const Aes128 = crypto.core.aes.Aes128;
 const ChaCha20Ietf = crypto.stream.chacha.ChaCha20IETF;
@@ -230,9 +231,31 @@ pub fn mask(keys: *const Keys, sample: [sample_length]u8) [mask_length]u8 {
     switch (keys.suite) {
         .aes_128_gcm => {
             // §5.4.3: AES-ECB over the sample.
-            var block: [16]u8 = undefined;
-            keys.hp_ctx.encrypt(&block, &sample);
-            @memcpy(&out, block[0..mask_length]);
+            if (comptime builtin.cpu.arch == .aarch64 and builtin.cpu.has(.aarch64, .aes)) {
+                const Vec = @Vector(2, u64);
+                var state: Vec = @bitCast(sample);
+                const rks = keys.hp_ctx.key_schedule.round_keys;
+                inline for (0..9) |r| {
+                    asm volatile (
+                        \\ aese %[s].16b, %[rk].16b
+                        \\ aesmc %[s].16b, %[s].16b
+                        : [s] "+x" (state),
+                        : [rk] "x" (rks[r].repr),
+                    );
+                }
+                asm volatile (
+                    \\ aese %[s].16b, %[rk].16b
+                    : [s] "+x" (state),
+                    : [rk] "x" (rks[9].repr),
+                );
+                state ^= rks[10].repr;
+                const block: [16]u8 = @bitCast(state);
+                @memcpy(&out, block[0..mask_length]);
+            } else {
+                var block: [16]u8 = undefined;
+                keys.hp_ctx.encrypt(&block, &sample);
+                @memcpy(&out, block[0..mask_length]);
+            }
         },
         .chacha20_poly1305 => {
             // §5.4.4: raw ChaCha20, counter from the first four bytes of the
@@ -308,16 +331,15 @@ pub fn seal(
     if (out.len < plaintext.len + tag_length) return error.NoSpace;
 
     const npub = nonce(keys, pn);
-    var tag: [tag_length]u8 = undefined;
+    const tag: *[tag_length]u8 = @ptrCast(out[plaintext.len..][0..tag_length]);
     backend.aead.encrypt(
         @constCast(&keys.aead_ctx),
         out[0..plaintext.len],
-        &tag,
+        tag,
         plaintext,
         header,
         &npub,
     ) catch unreachable;
-    @memcpy(out[plaintext.len..][0..tag_length], &tag);
 }
 
 /// §5.3, receiving side: verify and decrypt. `out` holds the plaintext.
@@ -338,6 +360,33 @@ pub fn open(
         out[0..ciphertext.len],
         ciphertext,
         &tag,
+        header,
+        &npub,
+    ) catch |err| switch (err) {
+        error.AuthenticationFailed => return error.AuthenticationFailed,
+        else => unreachable,
+    };
+}
+
+/// §5.3, receiving side: verify and decrypt using a caller-owned tag pointer
+/// (avoids copying the 16-byte tag on the hot path).
+pub fn openTagPtr(
+    keys: *const Keys,
+    pn: u64,
+    header: []const u8,
+    ciphertext: []const u8,
+    tag: *const [tag_length]u8,
+    out: []u8,
+) Error!void {
+    if (out.len < ciphertext.len) return error.NoSpace;
+    if (ciphertext.len + tag_length > std.math.maxInt(u32)) return error.NoSpace;
+
+    const npub = nonce(keys, pn);
+    backend.aead.decrypt(
+        @constCast(&keys.aead_ctx),
+        out[0..ciphertext.len],
+        ciphertext,
+        tag,
         header,
         &npub,
     ) catch |err| switch (err) {
@@ -426,10 +475,9 @@ pub fn decryptPayload(
 ) Error!Opened {
     const ciphertext = packet[header.header_len .. packet.len - tag_length];
     if (plaintext.len < ciphertext.len) return error.NoSpace;
-    var tag: [tag_length]u8 = undefined;
-    @memcpy(&tag, packet[packet.len - tag_length ..]);
+    const tag: *const [tag_length]u8 = @ptrCast(packet[packet.len - tag_length ..][0..tag_length]);
 
-    try open(keys, header.packet_number, packet[0..header.header_len], ciphertext, tag, plaintext[0..ciphertext.len]);
+    try openTagPtr(keys, header.packet_number, packet[0..header.header_len], ciphertext, tag, plaintext[0..ciphertext.len]);
 
     return .{
         .packet_number = header.packet_number,
