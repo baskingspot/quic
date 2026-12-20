@@ -1051,9 +1051,17 @@ pub fn onPathMtu(self: *Driver, path_payload_limit: u32) void {
     if (self.pmtud.probe_size > clamped) {
         self.pmtud.probe_pn = null;
         self.pmtud.probe_deadline = null;
+        self.finishPmtudProbing(self.received_at);
+        return;
     }
     if (clamped <= self.effective_max_datagram) {
         self.finishPmtudProbing(self.received_at);
+        return;
+    }
+    if (self.pmtudNextProbeSize()) |next_probe| {
+        if (next_probe > clamped) {
+            self.finishPmtudProbing(self.received_at);
+        }
     }
 }
 
@@ -6053,8 +6061,20 @@ test "Driver: onPathMtu distinguishes probe EMSGSIZE from real shrink and keeps 
     pair.client_driver.pmtud.probe_pn = 99;
     pair.client_driver.pmtud.probe_size = 4096;
 
-    // Connected-socket sk_err reports IP_MTU - overhead = 1452 while probing 4096:
-    // must keep 1452 (NOT shrink 1452 -> 1200) and cancel the 4096 probe.
+    // Connected-socket sk_err reports IP_MTU - 28 = 1472 (> 1452!) while probing
+    // 4096: must keep 1452, cancel the 4096 probe, and set pmtud.done so we do
+    // not enter a 4096-byte probe/ICMP storm.
+    pair.client_driver.onPathMtu(1472);
+    try testing.expectEqual(Defaults.standard_datagram, pair.client_driver.effective_max_datagram);
+    try testing.expect(pair.client_driver.pmtud.probe_pn == null);
+    try testing.expect(pair.client_driver.pmtud.done);
+    try testing.expect(pair.client_driver.pmtud.raise_at != null);
+    try testing.expect(pair.client_driver.pmtudNextProbeSize() == null);
+
+    // Same for exact 1452 (e.g. IPv6 1500 - 48).
+    pair.client_driver.pmtud.done = false;
+    pair.client_driver.pmtud.probe_pn = 100;
+    pair.client_driver.pmtud.probe_size = 4096;
     pair.client_driver.onPathMtu(Defaults.standard_datagram);
     try testing.expectEqual(Defaults.standard_datagram, pair.client_driver.effective_max_datagram);
     try testing.expect(pair.client_driver.pmtud.probe_pn == null);
