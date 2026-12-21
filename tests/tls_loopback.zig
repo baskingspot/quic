@@ -1063,7 +1063,7 @@ const client_cid = [_]u8{0x7a};
 /// The caller's loss-recovery storage: the estimator, one slot per packet
 /// number space, and the sent tables (RFC 9002 §5, §6).
 const Loss = struct {
-    shared: quic.Recovery = quic.Recovery.init(),
+    shared: quic.Recovery = quic.Recovery.init,
     spaces: [3]quic.Recovery.Space = undefined,
     sent_initial: [16]quic.Recovery.SentPacket = undefined,
     sent_handshake: [16]quic.Recovery.SentPacket = undefined,

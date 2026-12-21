@@ -349,7 +349,7 @@ pub fn Sizing(comptime limits_given: SizingLimits) type {
 
         fn prepare(self: *Self) void {
             for (0..connections) |index| {
-                self.loss_state[index] = Recovery.init();
+                self.loss_state[index] = Recovery.init;
                 self.tls[index].init();
             }
         }
@@ -370,7 +370,7 @@ pub fn Sizing(comptime limits_given: SizingLimits) type {
         }
 
         fn resetLoss(self: *Self, index: usize) void {
-            self.loss_state[index] = Recovery.init();
+            self.loss_state[index] = Recovery.init;
         }
 
         /// `Conn.Config.crypto`: where each level's CRYPTO data is reassembled.
@@ -1915,7 +1915,7 @@ fn budgetParameters() []const u8 {
     return &bytes;
 }
 
-var budget_client_recovery: Recovery = Recovery.init();
+var budget_client_recovery: Recovery = Recovery.init;
 var budget_client_spaces: [3]Recovery.Space = undefined;
 var budget_client_sent_initial: [16]Recovery.SentPacket = undefined;
 var budget_client_sent_handshake: [16]Recovery.SentPacket = undefined;

@@ -6734,7 +6734,7 @@ test "RFC 9000 §4.1, a window with no room is a different answer from a used on
 /// every `Conn` in this file is built the way a caller must build one, including
 /// the three tables `Recovery.Space` records into.
 const LossTables = struct {
-    shared: Recovery = Recovery.init(),
+    shared: Recovery = Recovery.init,
     spaces: [3]Recovery.Space = undefined,
     sent_initial: [16]Recovery.SentPacket = undefined,
     sent_handshake: [16]Recovery.SentPacket = undefined,
@@ -11569,7 +11569,7 @@ test "RFC 9002 §6.2.1, a probe timeout is armed over the machine's own space" {
 }
 
 test "a loss configuration with an empty table is refused" {
-    var shared: Recovery = Recovery.init();
+    var shared: Recovery = Recovery.init;
     var first: [4]Recovery.SentPacket = undefined;
     var second: [4]Recovery.SentPacket = undefined;
     var third: [4]Recovery.SentPacket = undefined;

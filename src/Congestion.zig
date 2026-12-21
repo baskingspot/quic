@@ -654,7 +654,7 @@ test "RFC 9002 §7.3.2, Recovery's loss event halves the window exactly once" {
     const frame = @import("frame.zig");
     const ms = Recovery.ms;
 
-    var estimate: Recovery = Recovery.init();
+    var estimate: Recovery = Recovery.init;
     var sent: [16]Recovery.SentPacket = undefined;
     var space = estimate.space(&sent);
     var cc: Congestion = .init(1200);

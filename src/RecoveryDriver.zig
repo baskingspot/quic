@@ -149,7 +149,7 @@ pub fn onKeysDiscarded(self: *RecoveryDriver, space: *Recovery.Space) void {
 }
 
 const Harness = struct {
-    shared: Recovery = Recovery.init(),
+    shared: Recovery = Recovery.init,
     sent_a: [16]Recovery.SentPacket = undefined,
     sent_b: [16]Recovery.SentPacket = undefined,
     space_a: Recovery.Space = undefined,
@@ -318,7 +318,7 @@ test "RFC 9002 §6.4, discarding a space removes its timer and keeps the RTT" {
 // handshake confirmation, and client anti-deadlock anchors on latest_send and
 // respects `has_handshake_keys`.
 test "RFC 9002 A.8, three-space PTO arbitration skips empty spaces and unconfirmed app space" {
-    var shared: Recovery = .init();
+    var shared: Recovery = .init;
     var sent_i: [8]Recovery.SentPacket = undefined;
     var sent_h: [8]Recovery.SentPacket = undefined;
     var sent_a: [8]Recovery.SentPacket = undefined;

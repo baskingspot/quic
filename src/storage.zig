@@ -233,7 +233,7 @@ pub fn Storage(comptime limits_given: Limits) type {
 
         /// Point what `config` hands out at its own storage.
         fn prepare(self: *Self) void {
-            self.loss_state = .init();
+            self.loss_state = .init;
             self.space_pointers = .{ &self.spaces[0], &self.spaces[1], &self.spaces[2] };
             self.events = .init(&self.acked, &self.lost);
             for (&self.streams, &self.send_buffers, &self.recv_buffers) |*entry, *send, *recv| {

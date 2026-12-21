@@ -287,16 +287,14 @@ pub const Rtt = struct {
 
     /// §5.3's initial state: no sample, and the estimator at kInitialRtt with
     /// a variance of half of it.
-    pub fn init() Rtt {
-        return .{
-            .latest = 0,
-            .smoothed = initial_rtt,
-            .variance = initial_rtt / 2,
-            .min_rtt = 0,
-            .first = false,
-            .first_sample_time = 0,
-        };
-    }
+    pub const init: Rtt = .{
+        .latest = 0,
+        .smoothed = initial_rtt,
+        .variance = initial_rtt / 2,
+        .min_rtt = 0,
+        .first = false,
+        .first_sample_time = 0,
+    };
 
     /// §5.3 read through A.7's pseudocode. `ack_delay` is already scaled by the
     /// peer's `ack_delay_exponent`; the caller decodes it from the ACK frame.
@@ -402,18 +400,16 @@ reordering_delay_floor: Duration,
 min_pn_to_relax: ?u64,
 
 /// A connection's loss recovery with nothing measured and no timeout taken.
-pub fn init() Recovery {
-    return .{
-        .rtt = .init(),
-        .pto_count = 0,
-        .lost_history = undefined,
-        .lost_history_len = 0,
-        .packet_threshold_disabled = false,
-        .time_threshold_eighths = @intCast(time_threshold_numerator),
-        .reordering_delay_floor = 0,
-        .min_pn_to_relax = null,
-    };
-}
+pub const init: Recovery = .{
+    .rtt = .init,
+    .pto_count = 0,
+    .lost_history = undefined,
+    .lost_history_len = 0,
+    .packet_threshold_disabled = false,
+    .time_threshold_eighths = @intCast(time_threshold_numerator),
+    .reordering_delay_floor = 0,
+    .min_pn_to_relax = null,
+};
 
 fn recordLost(
     self: *Recovery,
@@ -1265,7 +1261,7 @@ fn expectNumbers(records: []const SentPacket, expected: []const u64) !void {
 }
 
 const Harness = struct {
-    conn: Recovery = Recovery.init(),
+    conn: Recovery = Recovery.init,
     sent: [64]SentPacket = undefined,
 
     fn space(self: *Harness) Space {
@@ -1274,7 +1270,7 @@ const Harness = struct {
 };
 
 test "RFC 9002 §5.3, one sample initializes the estimator and ignores the delay" {
-    var rtt: Rtt = Rtt.init();
+    var rtt: Rtt = Rtt.init;
     try testing.expectEqual(initial_rtt, rtt.smoothed);
     try testing.expectEqual(initial_rtt / 2, rtt.variance);
 
@@ -1288,7 +1284,7 @@ test "RFC 9002 §5.3, one sample initializes the estimator and ignores the delay
 }
 
 test "RFC 9002 Appendix A.7, three samples move the average and the variance" {
-    var rtt: Rtt = Rtt.init();
+    var rtt: Rtt = Rtt.init;
 
     // First sample 80ms: smoothed 80, variance 40, min 80.
     rtt.onSample(0, ms(80), 0, .{});
@@ -1307,7 +1303,7 @@ test "RFC 9002 Appendix A.7, three samples move the average and the variance" {
 }
 
 test "RFC 9002 §5.3, a delay is subtracted only when it is plausible" {
-    var rtt: Rtt = Rtt.init();
+    var rtt: Rtt = Rtt.init;
     rtt.onSample(0, ms(80), 0, .{});
 
     // 100ms with a 10ms delay, handshake confirmed and max_ack_delay 25ms: the
@@ -1319,7 +1315,7 @@ test "RFC 9002 §5.3, a delay is subtracted only when it is plausible" {
 
     // A delay that would take the sample below min_rtt is not subtracted:
     // 60ms with a 50ms delay stays 60ms.
-    var second: Rtt = Rtt.init();
+    var second: Rtt = Rtt.init;
     second.onSample(0, ms(80), 0, .{});
     second.onSample(0, ms(60), ms(50), .{ .max_ack_delay = ms(25), .handshake_confirmed = true });
     try testing.expectEqual(ms(60), second.min_rtt);
@@ -1327,14 +1323,14 @@ test "RFC 9002 §5.3, a delay is subtracted only when it is plausible" {
 
     // Before the handshake is confirmed, max_ack_delay does not clamp the
     // delay, so a 200ms delay on a 300ms sample is subtracted in full.
-    var unconfirmed: Rtt = Rtt.init();
+    var unconfirmed: Rtt = Rtt.init;
     unconfirmed.onSample(0, ms(80), 0, .{});
     unconfirmed.onSample(0, ms(300), ms(200), .{ .max_ack_delay = ms(25) });
     try testing.expectEqual((7 * ms(80) + ms(100)) / 8, unconfirmed.smoothed);
 }
 
 test "RFC 9002 §6.1.2, the loss delay is 9/8 of the larger RTT and never rounds down" {
-    var rtt: Rtt = Rtt.init();
+    var rtt: Rtt = Rtt.init;
     rtt.onSample(0, ms(80), 0, .{});
     // smoothed 80, latest 80, so 9/8 of 80 is 90.
     try testing.expectEqual(ms(90), rtt.lossDelay());
@@ -1345,13 +1341,13 @@ test "RFC 9002 §6.1.2, the loss delay is 9/8 of the larger RTT and never rounds
 
     // A 1ns RTT scales to 1.125ns, which rounds up to 2, but the threshold
     // never goes below the 1ms timer granularity (§6.1.2).
-    var tiny: Rtt = Rtt.init();
+    var tiny: Rtt = Rtt.init;
     tiny.onSample(0, 1, 0, .{});
     try testing.expectEqual(granularity, tiny.lossDelay());
 
     // 1_000_003ns scales to 1_125_003.375ns. Truncating gives 1_125_003, which
     // would let a loss timer fire early; rounding up gives 1_125_004.
-    var awkward: Rtt = Rtt.init();
+    var awkward: Rtt = Rtt.init;
     awkward.onSample(0, 1_000_003, 0, .{});
     try testing.expectEqual(@as(Duration, 1_125_004), awkward.lossDelay());
 }
@@ -1745,7 +1741,7 @@ test "RFC 9000 §19.3.1, an ACK is read through its ranges" {
 }
 
 test "RFC 9002 §7.6.1, the persistent congestion duration always includes max_ack_delay" {
-    var rtt: Rtt = Rtt.init();
+    var rtt: Rtt = Rtt.init;
     rtt.smoothed = ms(1);
     rtt.variance = 0;
     // 1ms + max(0, 1ms granularity) + 1ms, times the threshold of 3.
@@ -1861,7 +1857,7 @@ test "RFC 9002 §5.1, RTT sample succeeds when largest acknowledged is an untrac
 }
 
 test "RFC 9002 §6.1, sliding-window prefix strip compacts on capacity and keeps ack-eliciting count exact" {
-    var conn: Recovery = .init();
+    var conn: Recovery = .init;
     var sent_buf: [8]SentPacket = undefined;
     var sp = conn.space(&sent_buf);
     var acked_buf: [8]SentPacket = undefined;
@@ -2022,7 +2018,7 @@ test "RFC 9002 §6.1.1, spurious loss disables packet threshold and relaxes time
 }
 
 test "Recovery: >128-packet false-loss wave coalesces into one LostRange and splits on partial ACK" {
-    var conn: Recovery = .init();
+    var conn: Recovery = .init;
     var sent_buf: [256]SentPacket = undefined;
     var sp = conn.space(&sent_buf);
     sp.adapt_reordering = true;
@@ -2085,7 +2081,7 @@ test "Recovery: >128-packet false-loss wave coalesces into one LostRange and spl
 }
 
 test "Recovery: 200 single-packet loss ticks in one episode coalesce via tagLostEpisode" {
-    var conn: Recovery = .init();
+    var conn: Recovery = .init;
     var sent_buf: [256]SentPacket = undefined;
     var sp = conn.space(&sent_buf);
     sp.adapt_reordering = true;
@@ -2125,7 +2121,7 @@ test "Recovery: 200 single-packet loss ticks in one episode coalesce via tagLost
 }
 
 test "Recovery: collapsed shortcut RTT does not prune lost_history before normal-path packets arrive" {
-    var conn: Recovery = .init();
+    var conn: Recovery = .init;
     var sent_buf: [64]SentPacket = undefined;
     var sp = conn.space(&sent_buf);
     sp.adapt_reordering = true;

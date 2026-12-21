@@ -3461,8 +3461,8 @@ const TestPair = struct {
     }
 
     fn init(self: *TestPair, idle_ms: u64, peer_bidi: u64, now: Duration) !void {
-        self.client_shared = .init();
-        self.server_shared = .init();
+        self.client_shared = .init;
+        self.server_shared = .init;
         for (0..3) |i| {
             self.client_spaces[i] = self.client_shared.space(&self.client_sent[i]);
             self.server_spaces[i] = self.server_shared.space(&self.server_sent[i]);

@@ -1034,7 +1034,8 @@ All notable changes to quic are recorded here. The format follows
   `StreamTable.Slot.empty` and `io.Core.Slot.empty` a free slot,
   `io.Core.Record.empty` a free record, `CryptoStream.Delivery.empty` a
   delivery with nothing in it, `Recovery.Rtt.init` a fresh estimator,
-  `Recovery.init` a connection's loss state, `Recovery.Timer.unarmed` and
+  `Recovery.init` a connection's loss state (both constants, not functions),
+  `Recovery.Timer.unarmed` and
   `RecoveryDriver.Deadline.unarmed` a timer with nothing to fire,
   `Recovery.Timeout.loss` a loss timeout, and `Conn.StreamLimits.empty`,
   `Conn.PeerStreamLimits.empty`, `Conn.SentStreams.empty`,
