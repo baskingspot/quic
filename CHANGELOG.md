@@ -85,6 +85,10 @@ All notable changes to quic are recorded here. The format follows
     `error.TooManyGaps`.
   - Hardening and RFC compliance fixes across stream scheduling, flow control,
     DPLPMTUD, recovery, and UDP offload:
+    - `quic-tls` (`Config.client.key_log`) and `io.Endpoint.Connect.key_log`
+      expose `tls.traffic_secrets.KeyLog` to export QUIC handshake and 1-RTT
+      traffic secrets in NSS `SSLKEYLOGFILE` format without coupling the TLS
+      seam to filesystem I/O.
     - Directional AEAD contexts and clean key teardown: `protection.SendKeys`
       and `protection.ReceiveKeys` wrap `crypto.aead.EncryptContext` and
       `DecryptContext` (halving OpenSSL `EVP_CIPHER_CTX` allocations per

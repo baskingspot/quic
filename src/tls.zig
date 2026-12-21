@@ -67,6 +67,9 @@ pub const HybridPolicy = tls.ClientHandshake.HybridPolicy;
 /// TLS 1.3 named key-exchange group (RFC 8446 §4.2.7, RFC 10024).
 pub const NamedGroup = tls.kex.NamedGroup;
 
+/// Optional NSS Key Log callback (`SSLKEYLOGFILE` format for Wireshark).
+pub const KeyLog = tls.traffic_secrets.KeyLog;
+
 /// What each role has to be told. A client must have a verification policy —
 /// there is no default, so no caller can compile a handshake that verifies
 /// nothing by omission — and a server must have credentials, because a
@@ -90,6 +93,8 @@ pub const Config = union(Role) {
         /// Replaces the first flight's key_share entries, in order. Null
         /// shares one entry per advertised group this client can key.
         key_share_groups: ?[]const NamedGroup = null,
+        /// Optional NSS Key Log callback (`SSLKEYLOGFILE` format for Wireshark).
+        key_log: ?KeyLog = null,
     },
     server: struct {
         credentials: Credentials,
@@ -670,6 +675,8 @@ pub const Tls = struct {
     /// not to be reused yet, and as an authentication failure everywhere else.
     handshake_secrets: SecretPair,
     app_secrets: SecretPair,
+    key_log: ?KeyLog,
+    keylog_emitted: u8,
 
     const Engine = union(Role) {
         client: core.Client,
@@ -739,6 +746,8 @@ pub const Tls = struct {
             .kex_policy_rejected = false,
             .handshake_secrets = .{},
             .app_secrets = .{},
+            .key_log = null,
+            .keylog_emitted = 0,
         };
 
         errdefer self.keypairs.secureZero();
@@ -778,6 +787,7 @@ pub const Tls = struct {
                 client.credentials = client_config.credentials;
                 self.server_name = client_config.server_name;
                 self.offer_alpn = client_config.alpn;
+                self.key_log = client_config.key_log;
                 // The encoder is the core's, so the ClientHello exists once:
                 // it needs the transport parameters, which arrive before the
                 // first `next`.
@@ -985,7 +995,27 @@ pub const Tls = struct {
             .handshake => &self.handshake_secrets,
             .app => &self.app_secrets,
         };
-        return storage.take(secrets);
+        const taken = storage.take(secrets);
+        self.emitKeyLog(level, taken);
+        return taken;
+    }
+
+    fn emitKeyLog(self: *Tls, level: seam.Level, secrets: seam.Secrets) void {
+        const cb = self.key_log orelse return;
+        if (self.role != .client) return;
+        switch (level) {
+            .initial => {},
+            .handshake => if ((self.keylog_emitted & 0x01) == 0) {
+                cb.logLine(.client_handshake_traffic_secret, &self.random, secrets.client);
+                cb.logLine(.server_handshake_traffic_secret, &self.random, secrets.server);
+                self.keylog_emitted |= 0x01;
+            },
+            .app => if ((self.keylog_emitted & 0x02) == 0) {
+                cb.logLine(.client_traffic_secret_0, &self.random, secrets.client);
+                cb.logLine(.server_traffic_secret_0, &self.random, secrets.server);
+                self.keylog_emitted |= 0x02;
+            },
+        }
     }
 
     fn setParameters(ctx: *anyopaque, bytes: []const u8) seam.Error!void {
@@ -1970,4 +2000,70 @@ test "RFC 8446 §4.2.7, explicit secp384r1 policy derives P-384 keypairs" {
     try testing.expect(server.fixed.engine.done());
     try testing.expectEqual(@as(?NamedGroup, .secp384r1), client.fixed.engine.negotiatedGroup());
     try testing.expectEqual(@as(?NamedGroup, .secp384r1), server.fixed.engine.negotiatedGroup());
+}
+
+test "client key_log emits all four NSS TLS 1.3 / QUIC traffic secret lines" {
+    const Capture = struct {
+        const Self = @This();
+        buf: [1024]u8 = undefined,
+        len: usize = 0,
+        lines: usize = 0,
+
+        fn onWrite(ctx: *anyopaque, line: []const u8) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            @memcpy(self.buf[self.len..][0..line.len], line);
+            self.len += line.len;
+            self.lines += 1;
+        }
+    };
+
+    const limits: Limits = .{ .chain = fixture.certificate_der, .alpn = 10, .parameters = 64 };
+    const insecure: Trust = .insecure;
+    var client: Storage(limits) = undefined;
+    var server: Storage(limits) = undefined;
+    client.init();
+    defer client.deinit();
+    server.init();
+    defer server.deinit();
+
+    var cap: Capture = .{};
+    const credentials = try server.credentials(fixture.certificate, fixture.key);
+    const server_driver = try server.start(.{ .server = .{
+        .credentials = credentials,
+        .alpn = &.{"postgresql"},
+    } }, @splat(0x22));
+    const client_driver = try client.start(.{ .client = .{
+        .policy = insecure.policy(),
+        .alpn = &.{"postgresql"},
+        .key_log = .{ .context = &cap, .write = Capture.onWrite },
+    } }, @splat(0x11));
+
+    try client_driver.setTransportParameters("client");
+    try server_driver.setTransportParameters("server");
+    try exchange(client_driver, server_driver);
+    try testing.expect(client.fixed.engine.done());
+    try testing.expect(server.fixed.engine.done());
+
+    // Query secrets the way Conn.installSpaces does.
+    try testing.expect((try client_driver.secrets(.handshake)) != null);
+    try testing.expect((try client_driver.secrets(.app)) != null);
+    // Repeated queries must not duplicate lines.
+    try testing.expect((try client_driver.secrets(.handshake)) != null);
+    try testing.expect((try client_driver.secrets(.app)) != null);
+
+    const out = cap.buf[0..cap.len];
+    try testing.expectEqual(@as(usize, 4), cap.lines);
+    const cr_hex = "1111111111111111111111111111111111111111111111111111111111111111";
+    try testing.expect(
+        std.mem.find(u8, out, "CLIENT_HANDSHAKE_TRAFFIC_SECRET " ++ cr_hex ++ " ") != null,
+    );
+    try testing.expect(
+        std.mem.find(u8, out, "SERVER_HANDSHAKE_TRAFFIC_SECRET " ++ cr_hex ++ " ") != null,
+    );
+    try testing.expect(
+        std.mem.find(u8, out, "CLIENT_TRAFFIC_SECRET_0 " ++ cr_hex ++ " ") != null,
+    );
+    try testing.expect(
+        std.mem.find(u8, out, "SERVER_TRAFFIC_SECRET_0 " ++ cr_hex ++ " ") != null,
+    );
 }

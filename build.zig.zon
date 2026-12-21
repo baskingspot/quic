@@ -22,12 +22,12 @@
             .hash = "stdx-0.9.0-CcWegtThFwARvox8LunoU1ss7b8GUI_gb_ci1qrwTxyJ",
         },
         .tls = .{
-            .url = "git+https://github.com/baskingspot/tls#6355b71a0b656c466f46d8b8246bdc773f3c444b",
-            .hash = "tls-0.10.0-nf2MKHGungBi_FErKNgyVWJb_cO5YauPGetzSmEadNNg",
+            .url = "git+https://github.com/baskingspot/tls#f152c1b4ec2f27fed9fdffd15c0519bf8c8d62a3",
+            .hash = "tls-0.10.0-nf2MKFIBnwBLCLL1_hz3SgkAiIHZBQ3qQcf0fCV-0uzb",
         },
         .crypto = .{
-            .url = "git+https://github.com/baskingspot/crypto#dce605d6071d6fd1731ec12ec5bcba2bb0d9ee83",
-            .hash = "crypto-0.0.0-9YYe0vhofACaFYtVWydLb8G6Y6XM2fjuXRw8hZGhn1So",
+            .url = "git+https://github.com/baskingspot/crypto#8bf72b329b11ad9c9116c018dc07bf0f113c1e70",
+            .hash = "crypto-0.0.0-9YYe0u9lfgAf2llpOwhXvMTsTlHdvcivbQ_t-w8YJkup",
         },
     },
     .paths = .{

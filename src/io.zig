@@ -64,6 +64,8 @@ pub const ShutdownHow = Io.net.ShutdownHow;
 pub const Direction = quic.stream_id.Direction;
 /// RFC 10024 hybrid key-exchange policy for a client handshake.
 pub const HybridPolicy = driver.HybridPolicy;
+/// Optional NSS Key Log callback (`SSLKEYLOGFILE` format for Wireshark).
+pub const KeyLog = driver.KeyLog;
 /// TLS 1.3 named key-exchange group (RFC 8446 §4.2.7, RFC 10024).
 pub const NamedGroup = driver.NamedGroup;
 /// How a client decides whether to believe a server's certificate.
@@ -553,6 +555,8 @@ pub fn Endpoint(comptime S: type) type {
             keep_alive_ms: u64 = 0,
             /// Enable RFC 8899 DPLPMTUD probing up to `SizingLimits.max_datagram`.
             enable_pmtud: bool = false,
+            /// Optional NSS Key Log callback (`SSLKEYLOGFILE` format for Wireshark).
+            key_log: ?KeyLog = null,
         };
 
         /// Start listening on `config.socket`, with the certificate and key
@@ -717,6 +721,7 @@ pub fn Endpoint(comptime S: type) type {
                 .hybrid = config.hybrid,
                 .advertised_groups = config.advertised_groups,
                 .key_share_groups = config.key_share_groups,
+                .key_log = config.key_log,
             } });
             const sizing = &self.sizing;
             const storage = &core.storage;
