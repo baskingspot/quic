@@ -3217,7 +3217,7 @@ pub fn joinStream(self: *Conn, id: u64) Error!*Stream {
 
     const existing = streamOf(slot);
     assert(existing.halves == .recv_only);
-    existing.send = SendStream.init(id, existing.send_buffer, self.send_streams.bidi_local);
+    existing.send = .init(id, existing.send_buffer, self.send_streams.bidi_local);
     existing.send.attachPool(&self.range_pool);
     existing.halves = .both;
     slot.send = &existing.send;
@@ -6830,7 +6830,7 @@ test "RFC 9000 §8.1, an opening is proven by opening its packet, and the datagr
     const sent = try client.writeFrames(.initial, &payload, &datagram, .data(0));
 
     var id_storage: [40]u8 = undefined;
-    const opening = try Opening.fromDatagram(datagram[0..sent], &id_storage, false);
+    const opening: Opening = try .fromDatagram(datagram[0..sent], &id_storage, false);
     var copy: [512]u8 = undefined;
     var plaintext: [512]u8 = undefined;
     const before = datagram;
@@ -6874,7 +6874,7 @@ test "RFC 9000 §7.2, a server is built from the datagram that called it" {
     // The server reads the identity out of those bytes, and calls itself
     // something the client has never seen.
     var id_storage: [40]u8 = undefined;
-    const opening = try Opening.fromDatagram(datagram[0..sent], &id_storage, false);
+    const opening: Opening = try .fromDatagram(datagram[0..sent], &id_storage, false);
     try testing.expectEqualSlices(u8, &named_server, opening.destination_connection_id);
     try testing.expectEqualSlices(u8, &.{ 0xc1, 0xc2 }, opening.source_connection_id);
 
@@ -6976,7 +6976,7 @@ test "RFC 9369 §3, a version 2 connection writes and opens version 2 Initials" 
     try testing.expectEqual(@as(u8, 0x01), (datagram[0] >> 4) & 0x03);
 
     var id_storage: [40]u8 = undefined;
-    const opening = try Opening.fromDatagram(datagram[0..sent], &id_storage, false);
+    const opening: Opening = try .fromDatagram(datagram[0..sent], &id_storage, false);
     try testing.expectEqual(packet.Version.v2, opening.version);
 
     const own_name = [_]u8{ 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08 };

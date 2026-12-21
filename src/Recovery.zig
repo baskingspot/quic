@@ -404,7 +404,7 @@ min_pn_to_relax: ?u64,
 /// A connection's loss recovery with nothing measured and no timeout taken.
 pub fn init() Recovery {
     return .{
-        .rtt = Rtt.init(),
+        .rtt = .init(),
         .pto_count = 0,
         .lost_history = undefined,
         .lost_history_len = 0,
@@ -664,7 +664,7 @@ pub const Space = struct {
         const single_range = ack.range_count == 0;
         const first_smallest = ack.largest - ack.first_range;
         var parsed_ranges: AckRanges = undefined;
-        if (!single_range) parsed_ranges = AckRanges.decode(ack);
+        if (!single_range) parsed_ranges = .decode(ack);
 
         var index = self.sent_head;
         var acked_largest_eliciting = false;
@@ -2022,7 +2022,7 @@ test "RFC 9002 §6.1.1, spurious loss disables packet threshold and relaxes time
 }
 
 test "Recovery: >128-packet false-loss wave coalesces into one LostRange and splits on partial ACK" {
-    var conn = Recovery.init();
+    var conn: Recovery = .init();
     var sent_buf: [256]SentPacket = undefined;
     var sp = conn.space(&sent_buf);
     sp.adapt_reordering = true;
@@ -2085,7 +2085,7 @@ test "Recovery: >128-packet false-loss wave coalesces into one LostRange and spl
 }
 
 test "Recovery: 200 single-packet loss ticks in one episode coalesce via tagLostEpisode" {
-    var conn = Recovery.init();
+    var conn: Recovery = .init();
     var sent_buf: [256]SentPacket = undefined;
     var sp = conn.space(&sent_buf);
     sp.adapt_reordering = true;
@@ -2125,7 +2125,7 @@ test "Recovery: 200 single-packet loss ticks in one episode coalesce via tagLost
 }
 
 test "Recovery: collapsed shortcut RTT does not prune lost_history before normal-path packets arrive" {
-    var conn = Recovery.init();
+    var conn: Recovery = .init();
     var sent_buf: [64]SentPacket = undefined;
     var sp = conn.space(&sent_buf);
     sp.adapt_reordering = true;

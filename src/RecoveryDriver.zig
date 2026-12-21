@@ -17,10 +17,10 @@ const testing = std.testing;
 const frame = @import("frame.zig");
 const Recovery = @import("Recovery.zig");
 
-const RecoveryDriver = @This();
-
 pub const Duration = Recovery.Duration;
 pub const Options = Recovery.Options;
+
+const RecoveryDriver = @This();
 
 /// One timer for every space: the earliest loss time, or failing that the
 /// earliest probe timeout (§6.2.1: with ack-eliciting packets in several

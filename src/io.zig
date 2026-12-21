@@ -2251,7 +2251,7 @@ fn testHandshake() !void {
     )).?;
 
     server.own_id[0] = @splat(0x5e);
-    const opening = try Conn.Opening.fromDatagram(client.datagram_out[0..first], &server.connection_ids[0], false);
+    const opening: Conn.Opening = try .fromDatagram(client.datagram_out[0..first], &server.connection_ids[0], false);
     // The endpoint under test advertises nothing it does not also accept, so the
     // flag above and `server_config.grease_quic_bit` below are the same value.
     var server_config = opening.serverConfig(&server.own_id[0], server.loss(0));

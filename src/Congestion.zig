@@ -845,14 +845,14 @@ test "Congestion: stacked undo restores slow start across back-to-back spurious 
 // a lowered datagram size, a shaped window is only held at the new floor, and
 // bytes in flight are untouched.
 test "RFC 9002 §7.2, a lowered datagram size resizes only an unshaped window" {
-    var fresh = Congestion.init(1452);
+    var fresh: Congestion = .init(1452);
     fresh.onPacketSent(1452, true);
     fresh.setMaxDatagramSize(1280);
     try testing.expectEqual(@as(u32, 1280), fresh.max_datagram_size);
     try testing.expectEqual(@as(u64, 10 * 1280), fresh.window);
     try testing.expectEqual(@as(u64, 1452), fresh.bytes_in_flight);
 
-    var shaped = Congestion.init(1452);
+    var shaped: Congestion = .init(1452);
     shaped.window = 5 * 1452;
     shaped.setMaxDatagramSize(1280);
     try testing.expectEqual(@as(u64, 5 * 1452), shaped.window);

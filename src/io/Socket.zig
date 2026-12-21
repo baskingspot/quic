@@ -184,7 +184,7 @@ pub fn init(self: *Socket, options: Options) void {
         .live = 0,
         .failure = null,
     };
-    self.routes = Routes.initContext(.{ .seed = options.seed });
+    self.routes = .initContext(.{ .seed = options.seed });
 }
 
 /// Spawn the socket's receive and send tasks.
@@ -503,7 +503,7 @@ test "a client refuses an unknown Initial, and a duplicate reaches its first cor
     socket.capacity = 4;
     socket.allow_accept = false;
     socket.live = 0;
-    socket.routes = Routes.initContext(.{ .seed = 0 });
+    socket.routes = .initContext(.{ .seed = 0 });
     switch (socket.route(&from, &data)) {
         .drop => {},
         else => return error.TestUnexpectedResult,
@@ -551,7 +551,7 @@ test "a first Initial with the QUIC bit clear is still an Initial" {
     socket.capacity = 4;
     socket.allow_accept = true;
     socket.live = 0;
-    socket.routes = Routes.initContext(.{ .seed = 0 });
+    socket.routes = .initContext(.{ .seed = 0 });
     switch (socket.route(&from, &data)) {
         .accept => {},
         else => return error.TestUnexpectedResult,
@@ -578,7 +578,7 @@ test "two connections share a socket, a duplicate reaches its own core, and a fu
 
     var socket: Socket = undefined;
     socket.id_len = 8;
-    socket.routes = Routes.initContext(.{ .seed = 0 });
+    socket.routes = .initContext(.{ .seed = 0 });
     var cores: [2]Core = undefined;
     for (&cores) |*core| {
         core.phase = .listening;

@@ -18,12 +18,11 @@ const Congestion = @import("Congestion.zig");
 const Defaults = @import("Defaults.zig");
 const Recovery = @import("Recovery.zig");
 
+/// RFC 9002 §7.7: maximum packets allowed in a single unpaced burst.
+pub const max_burst_packets: u64 = Congestion.initial_window_packets;
 pub const Duration = Recovery.Duration;
 
 const Pacer = @This();
-
-/// RFC 9002 §7.7: maximum packets allowed in a single unpaced burst.
-pub const max_burst_packets: u64 = Congestion.initial_window_packets;
 
 /// RFC 9002 §7.7: pacing rate gain (N = 1.25 = 5/4) in congestion avoidance so
 /// timer granularity does not under-utilize the congestion window.
@@ -548,7 +547,7 @@ test "Pacer: jumbo datagram scales max_burst to one 64 KiB GSO batch while keepi
 // RFC 9000 §18.2: a lowered datagram size lowers the burst ceiling, and tokens
 // above it are dropped.
 test "RFC 9002 §7.7, a lowered datagram size shrinks the burst ceiling and tokens" {
-    var pacer = Pacer.init(1452);
+    var pacer: Pacer = .init(1452);
     try testing.expectEqual(@as(u64, 10 * 1452), pacer.max_burst);
     pacer.setMaxDatagramSize(1280);
     try testing.expectEqual(@as(u32, 1280), pacer.max_datagram_size);

@@ -46,9 +46,9 @@ const TransportParameters = @import("TransportParameters.zig");
 const varint = @import("varint.zig");
 const Writer = @import("Writer.zig");
 
-const Driver = @This();
-
 pub const Duration = Conn.Duration;
+
+const Driver = @This();
 
 /// The width of the connection IDs this driver assumes when sizing framing
 /// overhead.
@@ -652,7 +652,7 @@ pub fn init(self: *Driver, options: Options) void {
         .stash_is_probe = false,
         .last_tx_was_probe = false,
         .conn_initialized = false,
-        .pmtud = Pmtud.init(options.enable_pmtud, storage.max_datagram),
+        .pmtud = .init(options.enable_pmtud, storage.max_datagram),
     };
     self.recovery = .init(options.loss.shared, &self.recovery_spaces);
 }
@@ -734,7 +734,7 @@ pub fn reset(self: *Driver, loss: Conn.Loss) void {
     self.stash_dest = Address.unspecified;
     self.stash_is_probe = false;
     self.last_tx_was_probe = false;
-    self.pmtud = Pmtud.init(self.pmtud.enabled, self.storage.max_datagram);
+    self.pmtud = .init(self.pmtud.enabled, self.storage.max_datagram);
 }
 
 /// Release any live `Conn` AEAD contexts held by this driver. Call when
@@ -773,7 +773,7 @@ pub fn begin(
     self.stash_dest = Address.unspecified;
     self.stash_is_probe = false;
     self.last_tx_was_probe = false;
-    self.pmtud = Pmtud.init(self.pmtud.enabled, self.storage.max_datagram);
+    self.pmtud = .init(self.pmtud.enabled, self.storage.max_datagram);
     self.received_at = now;
     self.keepalive_sent_at = 0;
     self.keepalive_owed = false;
@@ -2530,7 +2530,7 @@ fn generateChallengeToken(
 ) [8]u8 {
     self.path_challenge_seq +%= 1;
     const key: [16]u8 = self.conn.app_keys.receive_secret[0..16].*;
-    var mac = std.crypto.auth.siphash.SipHash64(2, 4).init(&key);
+    var mac: std.crypto.auth.siphash.SipHash64(2, 4) = .init(&key);
     mac.update(self.conn.source_connection_id);
     mac.update(&peer_addr.ip);
     mac.update(&mem.toBytes(peer_addr.port));
@@ -2872,7 +2872,7 @@ fn deriveLocalCid(self: *const Driver, sequence: u64, cid_out: []u8, token_out: 
     var offset: usize = 0;
     var chunk_index: u8 = 0;
     while (offset < cid_out.len) : (chunk_index += 1) {
-        var mac = std.crypto.auth.siphash.SipHash64(2, 4).init(&key);
+        var mac: std.crypto.auth.siphash.SipHash64(2, 4) = .init(&key);
         mac.update("cid");
         mac.update(&[_]u8{chunk_index});
         mac.update(self.conn.source_connection_id);
@@ -2889,7 +2889,7 @@ fn deriveLocalCid(self: *const Driver, sequence: u64, cid_out: []u8, token_out: 
         @memcpy(cid_out[0..self.cid_prefix_len], self.cid_prefix[0..self.cid_prefix_len]);
     }
     inline for (0..2) |half| {
-        var mac = std.crypto.auth.siphash.SipHash64(2, 4).init(&key);
+        var mac: std.crypto.auth.siphash.SipHash64(2, 4) = .init(&key);
         mac.update("srt");
         mac.update(&[_]u8{@intCast(half)});
         mac.update(self.conn.source_connection_id);

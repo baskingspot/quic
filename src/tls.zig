@@ -710,7 +710,7 @@ pub const Tls = struct {
         var self: Tls = .{
             .role = undefined,
             .engine = undefined,
-            .keypairs = try tls.KeyPairs.init(tls.x25519.KeyPair.generate()),
+            .keypairs = try .init(tls.x25519.KeyPair.generate()),
             .credentials = null,
             .in = .{
                 .{ .buf = storage.peer_bytes.initial },
@@ -765,7 +765,7 @@ pub const Tls = struct {
                 };
                 try validate_config.validate();
 
-                var client = core.Client.init(storage.slots, client_config.policy);
+                var client: core.Client = .init(storage.slots, client_config.policy);
                 client.useKeypairs(self.keypairs);
                 client.useLeafKeyStorage(storage.leaf_key);
                 client.receiveExtensions(&allowed_extensions, self.extension_sink.items);
@@ -796,7 +796,7 @@ pub const Tls = struct {
                 };
                 try server_policy.validate(&self.keypairs);
 
-                var server = core.Server.init(storage.slots);
+                var server: core.Server = .init(storage.slots);
                 server.useKeypairs(self.keypairs);
                 server.usePeerShareStorage(storage.peer_shares);
                 server.useLeafKeyStorage(storage.leaf_key);
@@ -1308,7 +1308,7 @@ const test_storage = struct {
 
 test "RFC 9000 §20.1, a peer alert becomes a CRYPTO_ERROR code" {
     const storage = test_storage.storage();
-    var driver = try Tls.init(storage, .{ .client = .{ .policy = .init } }, test_random);
+    var driver: Tls = try .init(storage, .{ .client = .{ .policy = .init } }, test_random);
     defer driver.deinit();
     const seam_driver = driver.driver();
 
@@ -1322,7 +1322,7 @@ test "RFC 9000 §20.1, a peer alert becomes a CRYPTO_ERROR code" {
 
 test "RFC 8446 §4, a message split across CRYPTO frames is put back together" {
     const storage = test_storage.storage();
-    var driver = try Tls.init(storage, .{ .client = .{ .policy = .init } }, test_random);
+    var driver: Tls = try .init(storage, .{ .client = .{ .policy = .init } }, test_random);
     defer driver.deinit();
     const seam_driver = driver.driver();
 
@@ -1337,7 +1337,7 @@ test "RFC 8446 §4, a message split across CRYPTO frames is put back together" {
 
 test "RFC 9001 §8.2, transport parameters are refused after the first message" {
     const storage = test_storage.storage();
-    var driver = try Tls.init(storage, .{ .client = .{ .policy = .init } }, test_random);
+    var driver: Tls = try .init(storage, .{ .client = .{ .policy = .init } }, test_random);
     defer driver.deinit();
     const seam_driver = driver.driver();
 
