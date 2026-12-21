@@ -11,10 +11,11 @@
 
 const std = @import("std");
 const testing = std.testing;
-const quic = @import("quic");
-const data = @import("rfc9001_data.zig");
 
+const quic = @import("quic");
 const protection = quic.protection;
+
+const data = @import("rfc9001_data.zig");
 
 test "RFC 9001 A.1, the Initial secrets come from the connection ID" {
     const secrets = protection.initialSecrets(.v1, &data.dcid);
@@ -211,7 +212,7 @@ test "RFC 9001 A.2, one bit of the packet and the tag does not verify" {
 test "RFC 9001 A.2, the machine reproduces the client Initial byte for byte" {
     // The golden gate for the connection machine: given the RFC's own payload
     // and packet number, its `writeFrames` must produce the printed packet.
-    var loss: quic.Recovery = quic.Recovery.init;
+    var loss: quic.Recovery = .init;
     var spaces: [3]quic.Recovery.Space = undefined;
     var sent_initial: [4]quic.Recovery.SentPacket = undefined;
     var sent_handshake: [4]quic.Recovery.SentPacket = undefined;

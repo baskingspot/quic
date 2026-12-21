@@ -11,6 +11,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Io = std.Io;
+const testing = std.testing;
 const builtin = @import("builtin");
 
 const quic = @import("quic");
@@ -1005,10 +1006,6 @@ const recoveryFits = Driver.recoveryFits;
 const packet_overhead = Driver.packet_overhead;
 const max_crypto_frame_overhead = 1 + 8 + 8;
 
-// -- Tests -------------------------------------------------------------------
-
-const testing = std.testing;
-
 /// A client core with 1-RTT keys from a stub driver, no tasks, and a socket
 /// whose peer is `observer`, beside a server machine with the same keys that
 /// the test feeds by hand. Built in place: the machines pin their addresses.
@@ -1021,8 +1018,8 @@ const LossFixture = struct {
     server: Conn = undefined,
     client_stub: quic.handshake.Stub = undefined,
     server_stub: quic.handshake.Stub = undefined,
-    client_loss: Recovery = Recovery.init,
-    server_loss: Recovery = Recovery.init,
+    client_loss: Recovery = .init,
+    server_loss: Recovery = .init,
     spaces: [2][3]Recovery.Space = undefined,
     sent: [2][3][128]Recovery.SentPacket = undefined,
     sent_streams: [2][128]Conn.SentStreams = @splat(@splat(Conn.SentStreams.empty)),

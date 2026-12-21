@@ -149,7 +149,7 @@ pub fn onKeysDiscarded(self: *RecoveryDriver, space: *Recovery.Space) void {
 }
 
 const Harness = struct {
-    shared: Recovery = Recovery.init,
+    shared: Recovery = .init,
     sent_a: [16]Recovery.SentPacket = undefined,
     sent_b: [16]Recovery.SentPacket = undefined,
     space_a: Recovery.Space = undefined,

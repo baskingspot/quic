@@ -349,7 +349,7 @@ pub fn Sizing(comptime limits_given: SizingLimits) type {
 
         fn prepare(self: *Self) void {
             for (0..connections) |index| {
-                self.loss_state[index] = Recovery.init;
+                self.loss_state[index] = .init;
                 self.tls[index].init();
             }
         }
@@ -370,7 +370,7 @@ pub fn Sizing(comptime limits_given: SizingLimits) type {
         }
 
         fn resetLoss(self: *Self, index: usize) void {
-            self.loss_state[index] = Recovery.init;
+            self.loss_state[index] = .init;
         }
 
         /// `Conn.Config.crypto`: where each level's CRYPTO data is reassembled.

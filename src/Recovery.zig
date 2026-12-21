@@ -1261,7 +1261,7 @@ fn expectNumbers(records: []const SentPacket, expected: []const u64) !void {
 }
 
 const Harness = struct {
-    conn: Recovery = Recovery.init,
+    conn: Recovery = .init,
     sent: [64]SentPacket = undefined,
 
     fn space(self: *Harness) Space {
@@ -1270,7 +1270,7 @@ const Harness = struct {
 };
 
 test "RFC 9002 §5.3, one sample initializes the estimator and ignores the delay" {
-    var rtt: Rtt = Rtt.init;
+    var rtt: Rtt = .init;
     try testing.expectEqual(initial_rtt, rtt.smoothed);
     try testing.expectEqual(initial_rtt / 2, rtt.variance);
 
@@ -1284,7 +1284,7 @@ test "RFC 9002 §5.3, one sample initializes the estimator and ignores the delay
 }
 
 test "RFC 9002 Appendix A.7, three samples move the average and the variance" {
-    var rtt: Rtt = Rtt.init;
+    var rtt: Rtt = .init;
 
     // First sample 80ms: smoothed 80, variance 40, min 80.
     rtt.onSample(0, ms(80), 0, .{});
@@ -1303,7 +1303,7 @@ test "RFC 9002 Appendix A.7, three samples move the average and the variance" {
 }
 
 test "RFC 9002 §5.3, a delay is subtracted only when it is plausible" {
-    var rtt: Rtt = Rtt.init;
+    var rtt: Rtt = .init;
     rtt.onSample(0, ms(80), 0, .{});
 
     // 100ms with a 10ms delay, handshake confirmed and max_ack_delay 25ms: the
@@ -1315,7 +1315,7 @@ test "RFC 9002 §5.3, a delay is subtracted only when it is plausible" {
 
     // A delay that would take the sample below min_rtt is not subtracted:
     // 60ms with a 50ms delay stays 60ms.
-    var second: Rtt = Rtt.init;
+    var second: Rtt = .init;
     second.onSample(0, ms(80), 0, .{});
     second.onSample(0, ms(60), ms(50), .{ .max_ack_delay = ms(25), .handshake_confirmed = true });
     try testing.expectEqual(ms(60), second.min_rtt);
@@ -1323,14 +1323,14 @@ test "RFC 9002 §5.3, a delay is subtracted only when it is plausible" {
 
     // Before the handshake is confirmed, max_ack_delay does not clamp the
     // delay, so a 200ms delay on a 300ms sample is subtracted in full.
-    var unconfirmed: Rtt = Rtt.init;
+    var unconfirmed: Rtt = .init;
     unconfirmed.onSample(0, ms(80), 0, .{});
     unconfirmed.onSample(0, ms(300), ms(200), .{ .max_ack_delay = ms(25) });
     try testing.expectEqual((7 * ms(80) + ms(100)) / 8, unconfirmed.smoothed);
 }
 
 test "RFC 9002 §6.1.2, the loss delay is 9/8 of the larger RTT and never rounds down" {
-    var rtt: Rtt = Rtt.init;
+    var rtt: Rtt = .init;
     rtt.onSample(0, ms(80), 0, .{});
     // smoothed 80, latest 80, so 9/8 of 80 is 90.
     try testing.expectEqual(ms(90), rtt.lossDelay());
@@ -1341,13 +1341,13 @@ test "RFC 9002 §6.1.2, the loss delay is 9/8 of the larger RTT and never rounds
 
     // A 1ns RTT scales to 1.125ns, which rounds up to 2, but the threshold
     // never goes below the 1ms timer granularity (§6.1.2).
-    var tiny: Rtt = Rtt.init;
+    var tiny: Rtt = .init;
     tiny.onSample(0, 1, 0, .{});
     try testing.expectEqual(granularity, tiny.lossDelay());
 
     // 1_000_003ns scales to 1_125_003.375ns. Truncating gives 1_125_003, which
     // would let a loss timer fire early; rounding up gives 1_125_004.
-    var awkward: Rtt = Rtt.init;
+    var awkward: Rtt = .init;
     awkward.onSample(0, 1_000_003, 0, .{});
     try testing.expectEqual(@as(Duration, 1_125_004), awkward.lossDelay());
 }
@@ -1741,7 +1741,7 @@ test "RFC 9000 §19.3.1, an ACK is read through its ranges" {
 }
 
 test "RFC 9002 §7.6.1, the persistent congestion duration always includes max_ack_delay" {
-    var rtt: Rtt = Rtt.init;
+    var rtt: Rtt = .init;
     rtt.smoothed = ms(1);
     rtt.variance = 0;
     // 1ms + max(0, 1ms granularity) + 1ms, times the threshold of 3.

@@ -15,11 +15,10 @@ const std = @import("std");
 const testing = std.testing;
 
 const quic = @import("quic");
+const Conn = quic.Conn;
 const driver = @import("quic-tls");
 const tls = @import("tls");
 const core = tls.handshake_core;
-
-const Conn = quic.Conn;
 
 const server_cert_pem = @embedFile("tls_server_crt");
 const server_key_pem = @embedFile("tls_server_key");
@@ -1063,7 +1062,7 @@ const client_cid = [_]u8{0x7a};
 /// The caller's loss-recovery storage: the estimator, one slot per packet
 /// number space, and the sent tables (RFC 9002 §5, §6).
 const Loss = struct {
-    shared: quic.Recovery = quic.Recovery.init,
+    shared: quic.Recovery = .init,
     spaces: [3]quic.Recovery.Space = undefined,
     sent_initial: [16]quic.Recovery.SentPacket = undefined,
     sent_handshake: [16]quic.Recovery.SentPacket = undefined,
