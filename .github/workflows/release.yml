@@ -13,6 +13,6 @@ jobs:
   release:
     permissions:
       contents: write
-    uses: baskingspot/gh-actions/.github/workflows/release-library.yml@a8c8fd0d7e28ac1ceffd1c0eb4dc642f09756c60 # v0.13.3
+    uses: baskingspot/gh-actions/.github/workflows/release-library.yml@02946f9220720b306daebbcba201bbdebc0ed87d # v0.16.0
     with:
       version: ${{ inputs.version }}
