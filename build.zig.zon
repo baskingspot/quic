@@ -18,8 +18,8 @@
         // `stdx.bounded_array_hash_map`. stdx is the org's extended std, not an
         // optional package.
         .stdx = .{
-            .url = "https://baskingspot.dev/stdx/v0.9.0.tar.gz",
-            .hash = "stdx-0.9.0-CcWegtThFwARvox8LunoU1ss7b8GUI_gb_ci1qrwTxyJ",
+            .url = "https://baskingspot.dev/stdx/v0.10.0.tar.gz",
+            .hash = "stdx-0.10.0-CcWegm2UGACWmASE5OlTYptLDigU1dXf1qcrBuZW6Lm7",
         },
         .tls = .{
             .url = "git+https://github.com/baskingspot/tls#3757be866e9988b1f29de4d38d58ed038f1dd201",
