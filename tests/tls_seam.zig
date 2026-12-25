@@ -34,8 +34,8 @@ const ClientAtEncryptedExtensions = struct {
     }
 
     fn init(self: *ClientAtEncryptedExtensions) !void {
-        self.keypairs = try tls.KeyPairs.init(tls.x25519.KeyPair.generate());
-        self.server_keypair = tls.x25519.KeyPair.generate();
+        self.keypairs = try tls.KeyPairs.init(try tls.x25519.KeyPair.generate());
+        self.server_keypair = try tls.x25519.KeyPair.generate();
 
         var policy: tls.certificate.Policy = .init;
         policy.insecure_no_chain_anchor = true;
@@ -169,7 +169,7 @@ test "RFC 8446 §4.2.8: the keypairs the core takes are a public type" {
 // reachable and keeps the bytes verbatim; the server's own use of it is
 // `Server.receiveExtensions`.
 test "RFC 9001 §8.2: the ClientHello parser keeps a listed extension verbatim" {
-    var keypairs = try tls.KeyPairs.init(tls.x25519.KeyPair.generate());
+    var keypairs = try tls.KeyPairs.init(try tls.x25519.KeyPair.generate());
     defer keypairs.secureZero();
     const parameters = [_]u8{ 0xca, 0xfe, 0xba, 0xbe };
     const sent = [_]tls.extension_type.ExtraExtension{
