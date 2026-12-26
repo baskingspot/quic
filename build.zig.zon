@@ -22,8 +22,8 @@
             .hash = "stdx-0.11.0-CcWegjHbGAAN1ghNnJlXKWPI3Hv_2E1Tk9AUE9uJIuUR",
         },
         .tls = .{
-            .url = "https://baskingspot.dev/tls/v0.11.1.tar.gz",
-            .hash = "tls-0.11.1-nf2MKHkjPQA0dBWfzsobRsokO1V-AMhffQ6GYp0qXxz6",
+            .url = "https://baskingspot.dev/tls/v0.12.0.tar.gz",
+            .hash = "tls-0.12.0-nf2MKDuSPQD1si030EMv1B3HM4O9i0svP6gXGxKy5-3S",
         },
         .crypto = .{
             .url = "https://baskingspot.dev/crypto/v0.1.0.tar.gz",
