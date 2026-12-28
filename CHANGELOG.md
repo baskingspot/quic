@@ -1168,6 +1168,10 @@ All notable changes to quic are recorded here. The format follows
 
 ### Fixed
 
+- A Retry's token now shares the Initial datagram with the replayed ClientHello
+  without turning the replay into `error.NoSpace`. The driver sizes replay
+  chunks against the actual long header, token included, and pads an Initial to
+  the 1,200-byte floor with the same header.
 - A delayed or reordered RESET_STREAM for a locally initiated bidirectional
   stream that was already closed no longer reopens the stream or panics on an
   unarmed receive buffer. The frame is ignored when the stream was previously

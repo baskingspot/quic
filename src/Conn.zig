@@ -2693,7 +2693,7 @@ pub const min_initial_datagram: u32 = 1200;
 /// step. Grow to the target, then give back whatever a wider field cost, which
 /// settles in two passes. A payload that overshoots is legal under §14.1 — the
 /// rule is a floor — so a loop that never settles leaves the overshoot alone.
-fn paddedInitialPayload(self: *Conn, written: u32) Error!u32 {
+pub fn paddedInitialPayload(self: *Conn, written: u32) Error!u32 {
     const pn_len = self.packet_number_len;
     var payload = written;
     var attempt: u8 = 0;
@@ -4131,7 +4131,7 @@ const max_four_byte_body: u32 = (1 << 30) - 1;
 /// A caller with no §8.1 budget is bounded by this and nothing else, so this is
 /// also what makes a message larger than one datagram go out in chunks rather
 /// than into a buffer it cannot fit.
-fn payloadRoom(self: *const Conn, id: SpaceId, out: []u8) u32 {
+pub fn payloadRoom(self: *const Conn, id: SpaceId, out: []u8) u32 {
     const overhead: usize = switch (id) {
         .initial, .handshake => @as(usize, packet.longHeaderLen(.{
             .kind = if (id == .initial) .initial else .handshake,

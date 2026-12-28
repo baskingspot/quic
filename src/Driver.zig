@@ -2056,7 +2056,7 @@ fn pollReplayChunk(
         return null;
     }
     const cap = if (replay.bypass_congestion) self.payloadCap() else self.congestionPayloadCap();
-    const packet_room: usize = out.len -| packet_overhead;
+    const packet_room: usize = self.conn.payloadRoom(id, out);
     const bound = @min(@as(usize, cap), @min(scratch.scratch.len, packet_room));
     const room = bound -| max_crypto_frame_overhead;
     if (room == 0) return null;
@@ -2066,7 +2066,7 @@ fn pollReplayChunk(
         .offset = replay.offset,
         .data = bytes[replay.offset..][0..chunk],
     } });
-    const payload = self.padded(id, &writer, scratch.scratch, cap) orelse return null;
+    const payload = self.padded(id, &writer, scratch.scratch, out, bound) orelse return null;
     const length = try self.conn.writeFrames(id, payload, out, .data(now));
     if (replay.bypass_congestion) {
         self.congestion.onPacketSentAt(length, true, now);
@@ -2118,7 +2118,7 @@ fn pollProbePacket(
     }
     var writer: Writer = .init(scratch.scratch);
     try frame.write(&writer, .ping);
-    const payload = self.padded(id, &writer, scratch.scratch, self.payloadCap()) orelse return null;
+    const payload = self.padded(id, &writer, scratch.scratch, out, self.payloadCap()) orelse return null;
     const length = try self.conn.writeFrames(id, payload, out, .data(now));
     self.congestion.onPacketSentAt(length, true, now);
     probe_state.remaining -= 1;
@@ -2961,13 +2961,17 @@ pub fn queueReplay(self: *Driver, id: Conn.SpaceId) void {
     self.pending_replay = .{ .space = id, .offset = 0, .bypass_congestion = false };
 }
 
-fn padded(self: *const Driver, id: Conn.SpaceId, writer: *const Writer, buf: []u8, cap: u32) ?[]const u8 {
-    _ = self;
-    if (writer.pos > cap) return null;
-    if (id != .initial or writer.pos >= initial_payload_floor) return writer.written();
-    if (cap < initial_payload_floor) return null;
-    @memset(buf[writer.pos..initial_payload_floor], 0);
-    return buf[0..initial_payload_floor];
+fn padded(self: *const Driver, id: Conn.SpaceId, writer: *const Writer, buf: []u8, out: []u8, cap: usize) ?[]const u8 {
+    const packet_room: usize = self.conn.payloadRoom(id, out);
+    if (writer.pos > cap or writer.pos > packet_room) return null;
+    if (id != .initial) return writer.written();
+    // §14.1: reach 1,200 bytes with this connection's token and packet number.
+    // The floor is a packet, not a payload, so a token leaves less of the
+    // datagram for the payload and a fixed floor would ask for too many bytes.
+    const target: usize = self.conn.paddedInitialPayload(@intCast(writer.pos)) catch return null;
+    if (target > cap or target > packet_room or target > buf.len) return null;
+    if (target > writer.pos) @memset(buf[writer.pos..target], 0);
+    return buf[0..target];
 }
 
 fn reowe(self: *Driver, owed: Entry) void {
@@ -4238,6 +4242,64 @@ test "Driver: Retry clears prior Initial bytes from bytes_in_flight" {
         totalRecoveryInFlight(&pair.client_driver),
         pair.client_driver.congestion.bytes_in_flight,
     );
+}
+
+// RFC 9000 §17.2.5.3 and §14.1 — after a Retry, the token shares the Initial
+// datagram with the replayed CRYPTO frame, so the replay chunk must be sized
+// against the header that actually carries the token and padded to the 1,200
+// byte floor with that same header.
+test "Driver: a Retry token leaves room for a large replay in fitting Initial packets" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 51_000_000_000;
+    try pair.init(5_000, 2, t0);
+
+    var retry_storage: [1024]u8 = undefined;
+    pair.client_driver.conn.retry_storage = &retry_storage;
+    pair.client_stub.app_secrets = null;
+
+    var token: [400]u8 = undefined;
+    for (&token, 0..) |*byte, index| byte.* = @intCast(index % 251);
+    var flight: [1024]u8 = undefined;
+    for (&flight, 0..) |*byte, index| byte.* = @intCast((index + 7) % 251);
+    pair.client_stub.outbox = &.{.{ .level = .initial, .bytes = &flight }};
+    pair.client_stub.outbox_at = 0;
+
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    const init_tx = (try pair.client_driver.pollTransmit(t0, &out, &sc)).?;
+    try testing.expect(init_tx.len >= Conn.min_initial_datagram);
+    try testing.expectEqualSlices(u8, &flight, pair.client_driver.conn.replayCrypto(.initial));
+
+    const retry_scid = [_]u8{ 0x7a, 0x7b, 0x7c, 0x7d };
+    var retry_pkt: [1024]u8 = undefined;
+    const rlen = try connection_setup.Retry.write(
+        &retry_pkt,
+        &pair.orig_dcid,
+        .{
+            .destination_connection_id = pair.client_driver.conn.source_connection_id,
+            .source_connection_id = &retry_scid,
+            .token = &token,
+        },
+    );
+    pair.client_driver.feed(t0 + Recovery.ms(1), TestPair.server_addr, retry_pkt[0..rlen], &sc);
+    try testing.expectEqual(@as(u64, 0), pair.client_driver.congestion.bytes_in_flight);
+    try testing.expect(pair.client_driver.pending_replay != null);
+
+    var packets: usize = 0;
+    while (pair.client_driver.pending_replay != null) {
+        const tx = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(2 + packets), &out, &sc)) orelse break;
+        packets += 1;
+        try testing.expect(tx.len <= TestPair.max_dg);
+        const long = try packet.parseLong(out[0..tx.len]);
+        try testing.expectEqual(packet.Kind.initial, long.kind);
+        try testing.expectEqualSlices(u8, &token, long.token);
+        if (packets > 8) return error.TestUnexpectedResult;
+    }
+    try testing.expect(pair.client_driver.phase != .closing and pair.client_driver.phase != .closed);
+    try testing.expect(pair.client_driver.pending_replay == null);
+    try testing.expect(packets >= 2);
+    try testing.expectEqual(@as(usize, flight.len), pair.client_driver.conn.crypto_sent[0].sent);
 }
 
 // RFC 9002 §7.7 — at a large cwnd (1 MiB), Driver caps the unpaced burst to
