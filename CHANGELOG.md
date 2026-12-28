@@ -1168,6 +1168,11 @@ All notable changes to quic are recorded here. The format follows
 
 ### Fixed
 
+- A second `Endpoint.listen` or `Endpoint.connect` on the same endpoint now
+  stops the previous attempt's socket tasks, closes its socket, and frees its
+  stream pool, certificate chain, handshake flights, and stream tables before
+  allocating the next attempt's buffers. The previous allocations were
+  overwritten and leaked.
 - A Retry's token now shares the Initial datagram with the replayed ClientHello
   without turning the replay into `error.NoSpace`. The driver sizes replay
   chunks against the actual long header, token included, and pads an Initial to

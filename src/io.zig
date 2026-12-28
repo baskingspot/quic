@@ -492,6 +492,17 @@ pub fn Endpoint(comptime S: type) type {
         /// First datagrams consumed by the direct `receiveFirst` compatibility
         /// path. The socket's `received` count includes every processed drop.
         first_received: u64,
+        owned_prev: ?*Self,
+        owned_next: ?*Self,
+
+        /// The live endpoint list, keyed by identity. Callers build an
+        /// `Endpoint` with `undefined`, so a flag stored in it cannot tell the
+        /// first `prepare` from a repeated one. The list holds only addresses
+        /// written by `prepare`, and a node is touched only after a match.
+        const Registry = struct {
+            var mutex: Io.Mutex = .init;
+            var head: ?*Self = null;
+        };
 
         // ast-grep-ignore: public-struct-field-default -- options bag: passed to `Endpoint.listen`
         pub const Listen = struct {
@@ -754,10 +765,9 @@ pub fn Endpoint(comptime S: type) type {
             };
         }
 
-        /// Cancel the socket's tasks, return once neither runs, close the
-        /// socket, and give back everything the allocator supplied. No
-        /// CONNECTION_CLOSE: that is `Connection.close`.
-        pub fn deinit(self: *Self, io: Io) void {
+        /// Stop the socket's tasks, close it, and give back everything the
+        /// allocator supplied. No CONNECTION_CLOSE: that is `Connection.close`.
+        fn release(self: *Self, io: Io) void {
             self.socket.stop(io);
             self.sizing.deinit();
             self.socket.close(io);
@@ -776,6 +786,40 @@ pub fn Endpoint(comptime S: type) type {
                 self.allocator.free(flight.out);
             }
             self.allocator.free(self.chain);
+        }
+
+        /// Remove this endpoint from the registered list, if it is on it.
+        /// Only nodes that were registered are dereferenced, so an endpoint
+        /// the caller built with `undefined` is safe here.
+        fn unregister(self: *Self, io: Io) bool {
+            Registry.mutex.lockUncancelable(io);
+            defer Registry.mutex.unlock(io);
+            var it = Registry.head;
+            while (it) |node| : (it = node.owned_next) {
+                if (node != self) continue;
+                if (node.owned_prev) |prev| prev.owned_next = node.owned_next else Registry.head = node.owned_next;
+                if (node.owned_next) |next| next.owned_prev = node.owned_prev;
+                node.owned_prev = null;
+                node.owned_next = null;
+                return true;
+            }
+            return false;
+        }
+
+        fn register(self: *Self, io: Io) void {
+            Registry.mutex.lockUncancelable(io);
+            defer Registry.mutex.unlock(io);
+            self.owned_prev = null;
+            self.owned_next = Registry.head;
+            if (Registry.head) |head| head.owned_prev = self;
+            Registry.head = self;
+        }
+
+        /// Cancel the socket's tasks, return once neither runs, close the
+        /// socket, and give back everything the allocator supplied. No
+        /// CONNECTION_CLOSE: that is `Connection.close`.
+        pub fn deinit(self: *Self, io: Io) void {
+            if (self.unregister(io)) self.release(io);
             self.* = undefined;
         }
 
@@ -790,6 +834,10 @@ pub fn Endpoint(comptime S: type) type {
             enable_pmtud: bool,
             allow_accept: bool,
         ) void {
+            // A second `listen` or `connect` on the same endpoint replaces
+            // the socket and every allocation. Nothing may still be running
+            // on the storage, and what the last attempt took goes back first.
+            if (self.unregister(io)) self.release(io);
             self.sizing.prepare();
             self.parameters = S.advertised(parameters);
             // §4.6: credit the table cannot back turns a legal peer into a
@@ -842,6 +890,7 @@ pub fn Endpoint(comptime S: type) type {
                     .peer_streams = .{ .bidi = bidi, .uni = uni },
                 });
             }
+            self.register(io);
         }
 
         /// Decode the certificate chain into exactly the bytes it takes, and
@@ -2200,6 +2249,84 @@ test "RFC 9000 §10.1, a connect that times out stops the endpoint's tasks" {
     // If the receive task is still parked in `receive`, the `threaded.deinit`
     // below waits for it forever: a dropped handshake has to fail, not hang.
     try testing.expect(!endpoint.socket.started);
+}
+
+test "a second connect frees the previous attempt before allocating again" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const any: IpAddress = .{ .ip4 = .loopback(0) };
+
+    const silent = try any.bind(io, .{ .mode = .dgram });
+    defer silent.close(io);
+    const silent_peer = silent.address;
+
+    var counted: testing.FailingAllocator = .init(testing.allocator, .{});
+    var endpoint: Endpoint(Sizing(.{})) = undefined;
+    defer endpoint.deinit(io);
+    const parameters: TransportParameters = .{
+        .max_idle_timeout = 50,
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
+    };
+
+    try testing.expectError(error.IdleTimeout, endpoint.connect(counted.allocator(), .{
+        .io = io,
+        .socket = try any.bind(io, .{ .mode = .dgram }),
+        .peer = silent_peer,
+        .trust = .insecure,
+        .parameters = parameters,
+    }));
+    const first_live = counted.allocated_bytes - counted.freed_bytes;
+    try testing.expect(first_live > 0);
+
+    try testing.expectError(error.IdleTimeout, endpoint.connect(counted.allocator(), .{
+        .io = io,
+        .socket = try any.bind(io, .{ .mode = .dgram }),
+        .peer = silent_peer,
+        .trust = .insecure,
+        .parameters = parameters,
+    }));
+    const second_live = counted.allocated_bytes - counted.freed_bytes;
+    try testing.expectEqual(first_live, second_live);
+
+    endpoint.deinit(io);
+    try testing.expectEqual(@as(usize, 0), counted.allocated_bytes - counted.freed_bytes);
+    try testing.expectEqual(counted.allocations, counted.deallocations);
+}
+
+test "a second listen frees the previous chain and handshake buffers" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const any: IpAddress = .{ .ip4 = .loopback(0) };
+
+    var counted: testing.FailingAllocator = .init(testing.allocator, .{});
+    var endpoint: Endpoint(Sizing(.{})) = undefined;
+    defer endpoint.deinit(io);
+
+    try endpoint.listen(counted.allocator(), .{
+        .io = io,
+        .socket = try any.bind(io, .{ .mode = .dgram }),
+        .certificate = test_certificate,
+        .key = test_key,
+    });
+    const first_live = counted.allocated_bytes - counted.freed_bytes;
+    try testing.expect(first_live > 0);
+    try testing.expectEqual(test_chain, endpoint.chain.len);
+
+    try endpoint.listen(counted.allocator(), .{
+        .io = io,
+        .socket = try any.bind(io, .{ .mode = .dgram }),
+        .certificate = test_certificate,
+        .key = test_key,
+    });
+    const second_live = counted.allocated_bytes - counted.freed_bytes;
+    try testing.expectEqual(first_live, second_live);
+
+    endpoint.deinit(io);
+    try testing.expectEqual(@as(usize, 0), counted.allocated_bytes - counted.freed_bytes);
+    try testing.expectEqual(counted.allocations, counted.deallocations);
 }
 
 // -- The application level's CRYPTO buffers ----------------------------------
