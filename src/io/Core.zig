@@ -135,6 +135,9 @@ pub const Options = struct {
     pool: Pool,
     /// The stream counts this endpoint advertised, per direction.
     peer_streams: Conn.StreamLimits,
+    /// The generation this core starts with. A re-prepared endpoint passes the
+    /// previous generation plus one, so old handles go stale.
+    generation: u64 = 0,
 };
 
 /// Build the core in place: `driver` pins pointers into itself.
@@ -156,7 +159,7 @@ pub fn init(self: *Core, options: Options) void {
         .alias_keys = @splat(null),
         .synced_cid_gen = 0,
         .initial_id = &.{},
-        .generation = 0,
+        .generation = options.generation,
         .accept_state = .none,
         .conn = options.conn,
         .driver = undefined,

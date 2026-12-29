@@ -1168,6 +1168,11 @@ All notable changes to quic are recorded here. The format follows
 
 ### Fixed
 
+- A second `Endpoint.connect` or `Endpoint.listen` on the same endpoint no
+  longer reuses a connection generation. `prepare` carries each core's
+  generation across the re-init and bumps it, so a `Connection` or `Stream`
+  handle from the previous connection returns `error.ConnectionClosed` instead
+  of naming the new one.
 - A second `Endpoint.listen` or `Endpoint.connect` on the same endpoint now
   stops the previous attempt's socket tasks, closes its socket, and frees its
   stream pool, certificate chain, handshake flights, and stream tables before

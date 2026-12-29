@@ -837,7 +837,8 @@ pub fn Endpoint(comptime S: type) type {
             // A second `listen` or `connect` on the same endpoint replaces
             // the socket and every allocation. Nothing may still be running
             // on the storage, and what the last attempt took goes back first.
-            if (self.unregister(io)) self.release(io);
+            const reused = self.unregister(io);
+            if (reused) self.release(io);
             self.sizing.prepare();
             self.parameters = S.advertised(parameters);
             // §4.6: credit the table cannot back turns a legal peer into a
@@ -875,6 +876,7 @@ pub fn Endpoint(comptime S: type) type {
                 .id_len = own_id_len,
             });
             for (0..S.limits.connections) |index| {
+                const generation: u64 = if (reused) self.cores[index].generation +% 1 else 0;
                 self.cores[index].init(.{
                     .socket = &self.socket,
                     .peer = peer,
@@ -888,6 +890,7 @@ pub fn Endpoint(comptime S: type) type {
                     .enable_pmtud = enable_pmtud,
                     .pool = .{ .context = self, .create = createSlot, .destroy = destroySlot },
                     .peer_streams = .{ .bidi = bidi, .uni = uni },
+                    .generation = generation,
                 });
             }
             self.register(io);
@@ -2327,6 +2330,79 @@ test "a second listen frees the previous chain and handshake buffers" {
     endpoint.deinit(io);
     try testing.expectEqual(@as(usize, 0), counted.allocated_bytes - counted.freed_bytes);
     try testing.expectEqual(counted.allocations, counted.deallocations);
+}
+
+var gen_server_endpoint: Endpoint(Sizing(.{})) = undefined;
+var gen_client_endpoint: Endpoint(Sizing(.{})) = undefined;
+
+test "a second connect bumps the generation and rejects the old handle" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var address: IpAddress = undefined;
+    const server_socket = bound: {
+        var port: u16 = 47901;
+        while (port < 47951) : (port += 1) {
+            address = .{ .ip4 = .loopback(port) };
+            break :bound address.bind(io, .{ .mode = .dgram, .protocol = .udp }) catch continue;
+        }
+        return error.NoFreePort;
+    };
+    const alpn = "t";
+    try gen_server_endpoint.listen(testing.allocator, .{
+        .io = io,
+        .socket = server_socket,
+        .certificate = test_certificate,
+        .key = test_key,
+        .alpn = &.{alpn},
+    });
+    defer gen_server_endpoint.deinit(io);
+
+    const local: IpAddress = .{ .ip4 = .loopback(0) };
+    var accepting = try io.concurrent(Endpoint(Sizing(.{})).accept, .{ &gen_server_endpoint, io });
+    const first = try gen_client_endpoint.connect(testing.allocator, .{
+        .io = io,
+        .socket = try local.bind(io, .{ .mode = .dgram }),
+        .peer = address,
+        .server_name = "localhost",
+        .alpn = &.{alpn},
+        .trust = .insecure,
+    });
+    defer gen_client_endpoint.deinit(io);
+    const first_server = try accepting.await(io);
+    const first_generation = first.generation;
+    const first_stream = try first.openStream(io, .bidi);
+
+    first.close(io);
+    first_server.close(io);
+
+    var next_accepting = try io.concurrent(Endpoint(Sizing(.{})).accept, .{ &gen_server_endpoint, io });
+    const second = try gen_client_endpoint.connect(testing.allocator, .{
+        .io = io,
+        .socket = try local.bind(io, .{ .mode = .dgram }),
+        .peer = address,
+        .server_name = "localhost",
+        .alpn = &.{alpn},
+        .trust = .insecure,
+    });
+    const second_generation = second.generation;
+    try testing.expect(first_generation != second_generation);
+
+    // The old connection and stream handles name no connection on this core.
+    try testing.expectError(error.ConnectionClosed, first.openStream(io, .bidi));
+    try testing.expectError(error.ConnectionClosed, first.acceptStream(io));
+    var buffer: [4]u8 = undefined;
+    var slices = [_][]u8{&buffer};
+    try testing.expectError(error.ConnectionClosed, first_stream.read(io, &slices));
+    first.close(io);
+
+    // Closing the stale handle did not close the new connection.
+    const second_stream = try second.openStream(io, .bidi);
+    second_stream.close(io);
+    const second_server = try next_accepting.await(io);
+    second.close(io);
+    second_server.close(io);
 }
 
 // -- The application level's CRYPTO buffers ----------------------------------
