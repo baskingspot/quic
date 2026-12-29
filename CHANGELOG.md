@@ -7,6 +7,12 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- `Driver.Options.measure: ?*quic.Measure` opts in to zero-allocation ACK
+  measurement: emitted and opened ACK-only vs piggyback ACK packets, ACK frames,
+  and `rx_stream_readable_bytes` (bytes made contiguous and readable). Null
+  disables writes. `Driver.nextDeadlineInfo` reports whether the earliest timer
+  is the 1-RTT ACK deadline (`ack_only`), another deadline (`other`), or both
+  (`mixed`).
 - `Driver.Options.stop_sending_mapper` and `Conn.Config.stop_sending_mapper`
   select the application error code for the `RESET_STREAM` answering a peer's
   `STOP_SENDING` synchronously in Ready, Send, and Data Sent, before any

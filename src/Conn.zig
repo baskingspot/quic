@@ -45,6 +45,7 @@ const error_code = @import("error_code.zig");
 const FlowControl = @import("FlowControl.zig");
 const frame = @import("frame.zig");
 const seam = @import("handshake.zig");
+const Measure = @import("Measure.zig");
 const packet = @import("packet.zig");
 const packet_number = @import("packet_number.zig");
 const protection = @import("protection.zig");
@@ -571,6 +572,7 @@ pub const Config = struct {
     /// §3.5: optional application selection of the RESET_STREAM code that
     /// answers STOP_SENDING. Null copies the peer's code.
     stop_sending_mapper: ?SendStream.StopSendingMapper = null,
+
     /// Reassembly storage for the CRYPTO stream at each level (§19.6). The
     /// caller sizes it for the largest handshake it expects; a frame that would
     /// reach past what it holds is `error.NoSpace`.
@@ -1242,6 +1244,11 @@ tls: ?seam.Driver,
 transport_parameters: []const u8,
 /// §3.5: the application's synchronous STOP_SENDING response-code mapper.
 stop_sending_mapper: ?SendStream.StopSendingMapper,
+/// Optional caller-owned ACK measurement counters; null disables writes.
+measure: ?*Measure,
+/// Classification of the most recently sealed packet, read by `Driver` at the
+/// output boundary only when measurement is enabled.
+last_tx_kind: Measure.TxKind,
 /// Incremented when ALPN selection replaces this server's transport parameters.
 own_parameters_revision: u32,
 /// RFC 9287 §3: this endpoint advertised `grease_quic_bit`, so the peer may
@@ -1388,6 +1395,8 @@ pub fn init(config: Config) Conn {
         .tls = config.tls,
         .transport_parameters = config.transport_parameters,
         .stop_sending_mapper = config.stop_sending_mapper,
+        .measure = null,
+        .last_tx_kind = .other,
         .own_parameters_revision = 0,
         .crypto = .{
             .init(config.crypto.initial),
@@ -1953,6 +1962,8 @@ fn finish(
     var ack_eliciting = false;
     var non_probing = false;
     var unbookable = false;
+    var ack_count: u32 = 0;
+    var non_ack_frame = false;
     while (!cursor.atEnd()) {
         const start = cursor.pos;
         const parsed_frame = try frame.read(&cursor);
@@ -1962,6 +1973,11 @@ fn finish(
         switch (parsed_frame) {
             .padding, .ack, .connection_close => {},
             else => ack_eliciting = true,
+        }
+        switch (parsed_frame) {
+            .padding => {},
+            .ack => ack_count += 1,
+            else => non_ack_frame = true,
         }
         switch (parsed_frame) {
             .padding, .path_challenge, .path_response, .new_connection_id => {},
@@ -2035,6 +2051,18 @@ fn finish(
                 frames[count] = parsed;
                 count += 1;
             },
+        }
+    }
+
+    if (self.measure) |measure| {
+        if (ack_count > 0) {
+            measure.rx_ack_frames += ack_count;
+            if (non_ack_frame) {
+                measure.rx_piggyback_ack_packets += 1;
+            } else {
+                measure.rx_ack_only_packets += 1;
+                if (raw.id == .app) measure.rx_ack_only_app_packets += 1;
+            }
         }
     }
 
@@ -3500,6 +3528,10 @@ fn onStreamFrame(
     try self.receive_window.onStreamProgress(entry.recv.highest - before);
     if (conn_before == 0 and self.receive_window.used > 0) self.receive_window.noteDataReceived(now);
 
+    if (self.measure) |measure| {
+        measure.rx_stream_readable_bytes += entry.recv.contiguous_end - readable_before;
+    }
+
     const news: StreamEvent = .{
         .stream_id = frame_stream.id,
         .readable = entry.recv.contiguous_end > readable_before,
@@ -4008,6 +4040,7 @@ pub fn writeStreams(self: *Conn, packing: Packing) Error!?Packet {
 
     const length = try self.writeFrames(.app, packer.writer.written(), packing.out, .data(packing.now));
     if (piggybacked_ack) {
+        if (self.measure != null) self.last_tx_kind = .piggyback_ack;
         space.acked_through = space.largest_received;
         self.recordSentAck(number, space.ranges[0].largest);
     }
@@ -4093,6 +4126,7 @@ pub fn writeStreamProbe(
     const piggybacked_ack = self.appendAppAck(space, &writer, room, now);
     const length = try self.writeFrames(.app, writer.written(), out, .data(now));
     if (piggybacked_ack) {
+        if (self.measure != null) self.last_tx_kind = .piggyback_ack;
         space.acked_through = space.largest_received;
         self.recordSentAck(number, space.ranges[0].largest);
     }
@@ -4444,6 +4478,7 @@ pub fn writeFlowControl(
     const number = space.next_packet_number;
     const length = try self.writeFrames(.app, writer.written(), out, .data(now));
     if (piggybacked_ack) {
+        if (self.measure != null) self.last_tx_kind = .piggyback_ack;
         space.acked_through = space.largest_received;
         self.recordSentAck(number, space.ranges[0].largest);
     }
@@ -4837,6 +4872,7 @@ fn sealFrames(self: *Conn, id: SpaceId, frames: []const u8, out: []u8, write: Wr
 
     const sealed = try protection.sealPacketWith(&space.send_keys, pn, pn_offset, pn_len, frames, out);
     assert(sealed == total);
+    if (self.measure != null) self.last_tx_kind = .other;
     self.bytes_sent += total;
 
     if (tracked) try space.recovery.onPacketSent(
@@ -4898,6 +4934,7 @@ fn sealAppFrames2(
         out,
     );
     assert(sealed == total);
+    if (self.measure != null) self.last_tx_kind = .other;
     self.bytes_sent += total;
 
     if (tracked) try space.recovery.onPacketSent(
@@ -4973,6 +5010,9 @@ pub fn writeAck(self: *Conn, id: SpaceId, out: []u8, max_payload: u32, now: Dura
     // ack-eliciting nor in flight, so nothing will ever report it lost.
     const number = space.next_packet_number;
     const total = try self.writeFrames(id, bytes, out, .{ .now = now, .ack_eliciting = false, .in_flight = false });
+    if (self.measure != null) {
+        self.last_tx_kind = if (id == .app) .ack_only_app else .ack_only;
+    }
     space.acked_through = space.largest_received;
     if (id == .app) self.recordSentAck(number, space.ranges[0].largest);
     return total;

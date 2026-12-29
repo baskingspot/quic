@@ -31,6 +31,7 @@ pub const FlowControl = @import("FlowControl.zig");
 pub const frame = @import("frame.zig");
 pub const handshake = @import("handshake.zig");
 pub const hkdf = @import("hkdf.zig");
+pub const Measure = @import("Measure.zig");
 pub const Pacer = @import("Pacer.zig");
 pub const packet = @import("packet.zig");
 pub const packet_number = @import("packet_number.zig");
@@ -67,6 +68,7 @@ test {
     _ = frame;
     _ = handshake;
     _ = hkdf;
+    _ = @import("Measure.zig");
     _ = Pacer;
     _ = protection;
     _ = RangePool;

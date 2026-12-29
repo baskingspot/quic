@@ -34,6 +34,7 @@ const Defaults = @import("Defaults.zig");
 const error_code = @import("error_code.zig");
 const frame = @import("frame.zig");
 const handshake = @import("handshake.zig");
+const Measure = @import("Measure.zig");
 const Pacer = @import("Pacer.zig");
 const packet = @import("packet.zig");
 const protection = @import("protection.zig");
@@ -420,6 +421,10 @@ pub const Options = struct {
     /// `min(storage.max_datagram, 1452)` and promotes only after padded PING
     /// probes are acknowledged, reverting on blackhole detection.
     enable_pmtud: bool = false,
+    /// Optional caller-owned ACK measurement counters. Null disables every
+    /// counter write. The pointer is also handed to the `Conn` on `begin`, so
+    /// both halves share caller storage, never storage inside `Driver`.
+    measure: ?*Measure = null,
 };
 
 /// Events the driver queues inline when `Storage.events` is empty.
@@ -715,6 +720,7 @@ active_records: u16,
 opened: Conn.StreamLimits,
 pool: ?Pool,
 stop_sending_mapper: ?SendStream.StopSendingMapper,
+measure: ?*Measure,
 peer_opened: Conn.StreamLimits,
 peer_backlog: Conn.StreamLimits,
 own_parameters_revision: u32,
@@ -748,6 +754,7 @@ cid_prefix_len: u8,
 stash_len: u32,
 stash_dest: Address,
 stash_is_probe: bool,
+stash_kind: Measure.TxKind,
 /// True when the most recent `pollTransmit` returned a DPLPMTUD probe so
 /// `pollTransmitBatch` emits it solo without coalescing data into the same GSO.
 last_tx_was_probe: bool,
@@ -799,6 +806,7 @@ pub fn init(self: *Driver, options: Options) void {
         .opened = Conn.StreamLimits.empty,
         .pool = options.pool,
         .stop_sending_mapper = options.stop_sending_mapper,
+        .measure = options.measure,
         .peer_opened = Conn.StreamLimits.empty,
         .peer_backlog = options.peer_streams,
         .own_parameters_revision = 0,
@@ -826,6 +834,7 @@ pub fn init(self: *Driver, options: Options) void {
         .stash_len = 0,
         .stash_dest = Address.unspecified,
         .stash_is_probe = false,
+        .stash_kind = .other,
         .last_tx_was_probe = false,
         .conn_initialized = false,
         .pmtud = .init(options.enable_pmtud, storage.max_datagram),
@@ -911,6 +920,7 @@ pub fn reset(self: *Driver, loss: Conn.Loss) void {
     self.stash_len = 0;
     self.stash_dest = Address.unspecified;
     self.stash_is_probe = false;
+    self.stash_kind = .other;
     self.last_tx_was_probe = false;
     self.pmtud = .init(self.pmtud.enabled, self.storage.max_datagram);
 }
@@ -955,6 +965,7 @@ pub fn begin(
     self.stash_is_probe = false;
     self.last_tx_was_probe = false;
     self.pmtud = .init(self.pmtud.enabled, self.storage.max_datagram);
+    self.conn.measure = self.measure;
     self.received_at = now;
     self.keepalive_sent_at = 0;
     self.keepalive_owed = false;
@@ -1347,6 +1358,12 @@ pub fn setStreamPriority(self: *Driver, h: Held, priority: u8) error{StreamClose
     self.storage.slots[h.index].priority = @min(priority, max_stream_priority);
 }
 
+const RawTransmit = struct {
+    len: u32,
+    dest: Address,
+    kind: Measure.TxKind,
+};
+
 /// Seal and return at most one outgoing datagram into `out`.
 ///
 /// Checks `out.len >= maxTransmit()` before mutating any state. Returns null
@@ -1357,6 +1374,43 @@ pub fn pollTransmit(
     out: []u8,
     scratch: *Scratch,
 ) TransmitError!?Transmit {
+    const raw = (try self.pollTransmitRaw(now, out, scratch)) orelse return null;
+    self.noteMeasuredTx(raw.kind);
+    return .{ .len = raw.len, .dest = raw.dest };
+}
+
+fn noteMeasuredTx(self: *Driver, kind: Measure.TxKind) void {
+    const measure = self.measure orelse return;
+    switch (kind) {
+        .other => {},
+        .ack_only => measure.tx_ack_only_packets += 1,
+        .ack_only_app => {
+            measure.tx_ack_only_packets += 1;
+            measure.tx_ack_only_app_packets += 1;
+        },
+        .piggyback_ack => {
+            measure.tx_piggyback_ack_packets += 1;
+            measure.tx_ack_frames_piggybacked += 1;
+        },
+    }
+}
+
+fn emittedKind(self: *const Driver) Measure.TxKind {
+    if (self.measure == null) return .other;
+    return self.conn.last_tx_kind;
+}
+
+fn rawFromTx(self: *const Driver, tx: ?Transmit) ?RawTransmit {
+    const value = tx orelse return null;
+    return .{ .len = value.len, .dest = value.dest, .kind = self.emittedKind() };
+}
+
+fn pollTransmitRaw(
+    self: *Driver,
+    now: Duration,
+    out: []u8,
+    scratch: *Scratch,
+) TransmitError!?RawTransmit {
     if (out.len < self.storage.max_datagram) return error.BufferTooSmall;
     self.last_tx_was_probe = false;
 
@@ -1366,43 +1420,43 @@ pub fn pollTransmit(
         self.stash_len = 0;
         self.last_tx_was_probe = self.stash_is_probe;
         self.stash_is_probe = false;
-        return .{ .len = n, .dest = self.stash_dest };
+        return .{ .len = n, .dest = self.stash_dest, .kind = self.stash_kind };
     }
 
     const buf = out[0..self.effective_max_datagram];
 
     if (self.phase == .idle or self.phase == .closed) return null;
-    if (self.phase == .closing) return self.emitPendingClose(now, buf, scratch);
+    if (self.phase == .closing) return self.rawFromTx(self.emitPendingClose(now, buf, scratch));
     self.syncOwnParameters();
 
     if (self.pollPathPacket(now, buf, scratch) catch |err| {
         self.fail(err);
-        if (self.phase == .closing) return self.emitPendingClose(now, buf, scratch);
+        if (self.phase == .closing) return self.rawFromTx(self.emitPendingClose(now, buf, scratch));
         return null;
     }) |tx| {
         if (self.path_validation) |*pv| {
             if (tx.dest.eql(pv.peer)) pv.bytes_sent +|= tx.len;
         }
-        return tx;
+        return .{ .len = tx.len, .dest = tx.dest, .kind = self.emittedKind() };
     }
 
     // RFC 8899 DPLPMTUD probe: emits a padded 1-RTT PING up to `pmtud.max_size`
     // (which exceeds `effective_max_datagram` while probing, so pass `out`).
     if (self.pollPmtudProbe(now, out, scratch) catch |err| {
         self.fail(err);
-        if (self.phase == .closing) return self.emitPendingClose(now, buf, scratch);
+        if (self.phase == .closing) return self.rawFromTx(self.emitPendingClose(now, buf, scratch));
         return null;
     }) |n| {
         if (self.path_validation) |*pv| {
             if (self.peer.eql(pv.peer)) pv.bytes_sent +|= n;
         }
         self.last_tx_was_probe = true;
-        return .{ .len = n, .dest = self.peer };
+        return .{ .len = n, .dest = self.peer, .kind = self.emittedKind() };
     }
 
     const len = self.pollOnePacket(now, buf, scratch) catch |err| {
         self.fail(err);
-        if (self.phase == .closing) return self.emitPendingClose(now, buf, scratch);
+        if (self.phase == .closing) return self.rawFromTx(self.emitPendingClose(now, buf, scratch));
         return null;
     };
     if (!self.conn.ackOwed(.app)) {
@@ -1414,7 +1468,7 @@ pub fn pollTransmit(
         if (self.path_validation) |*pv| {
             if (self.peer.eql(pv.peer)) pv.bytes_sent +|= n;
         }
-        return .{ .len = n, .dest = self.peer };
+        return .{ .len = n, .dest = self.peer, .kind = self.emittedKind() };
     }
     return null;
 }
@@ -1440,7 +1494,8 @@ pub fn pollTransmitBatch(
     const limit: usize = @min(@as(usize, options.max_bytes), out.len);
     if (limit < max_tx) return error.BufferTooSmall;
 
-    const first = (try self.pollTransmit(now, out[0..max_tx], scratch)) orelse return null;
+    const first = (try self.pollTransmitRaw(now, out[0..max_tx], scratch)) orelse return null;
+    self.noteMeasuredTx(first.kind);
     var total: usize = first.len;
     const seg_size: usize = first.len;
     var segments: u16 = 1;
@@ -1464,12 +1519,13 @@ pub fn pollTransmitBatch(
     while (segments < options.max_segments and total + seg_size <= limit) {
         if (self.phase == .closed) break;
         if (total + max_tx <= out.len) {
-            const pkt = (try self.pollTransmit(now, out[total..][0..max_tx], scratch)) orelse break;
+            const pkt = (try self.pollTransmitRaw(now, out[total..][0..max_tx], scratch)) orelse break;
             if (!self.last_tx_was_probe and
                 pkt.dest.eql(dest) and
                 total + pkt.len <= limit and
                 pkt.len <= seg_size)
             {
+                self.noteMeasuredTx(pkt.kind);
                 total += pkt.len;
                 segments += 1;
                 if (pkt.len < seg_size) break;
@@ -1479,17 +1535,19 @@ pub fn pollTransmitBatch(
             self.stash_len = pkt.len;
             self.stash_dest = pkt.dest;
             self.stash_is_probe = self.last_tx_was_probe;
+            self.stash_kind = pkt.kind;
             break;
         }
         // `out` has room for another `seg_size` packet (e.g. `out.len == 65507`
         // with `effective_max_datagram < max_tx`), so poll into `storage.stash`
         // and copy into `out` if it fits.
-        const pkt = (try self.pollTransmit(now, self.storage.stash[0..max_tx], scratch)) orelse break;
+        const pkt = (try self.pollTransmitRaw(now, self.storage.stash[0..max_tx], scratch)) orelse break;
         if (!self.last_tx_was_probe and
             pkt.dest.eql(dest) and
             total + pkt.len <= limit and
             pkt.len <= seg_size)
         {
+            self.noteMeasuredTx(pkt.kind);
             @memcpy(out[total..][0..pkt.len], self.storage.stash[0..pkt.len]);
             total += pkt.len;
             segments += 1;
@@ -1499,6 +1557,7 @@ pub fn pollTransmitBatch(
         self.stash_len = pkt.len;
         self.stash_dest = pkt.dest;
         self.stash_is_probe = self.last_tx_was_probe;
+        self.stash_kind = pkt.kind;
         break;
     }
 
@@ -1566,45 +1625,85 @@ fn pollPmtudProbe(
     return len;
 }
 
-/// Next monotonic deadline (in the same units as `now`), or null when no timer
-/// is pending. Includes idle, recovery (loss/PTO), delayed-ACK, path-validation,
-/// and send-pacing deadlines when congestion-controlled data is waiting to leave.
-pub fn nextDeadline(self: *const Driver) ?Duration {
+/// Attribution for the earliest deadline: whether the 1-RTT delayed-ACK timer
+/// is the sole earliest deadline, another timer is earliest, or both tie.
+pub const DeadlineKind = enum { ack_only, other, mixed };
+
+pub const DeadlineInfo = struct {
+    at: Duration,
+    kind: DeadlineKind,
+};
+
+/// The next deadline plus whether it is strictly the ACK deadline, another
+/// timer, or a tie. `nextDeadline` returns the same timestamp.
+pub fn nextDeadlineInfo(self: *const Driver) ?DeadlineInfo {
     if (self.phase == .idle or self.phase == .closed) return null;
-    var at = self.idleDeadline();
-    if (self.keepaliveDeadline()) |ka_at| {
-        at = if (at) |existing| @min(existing, ka_at) else ka_at;
+    var earliest: ?Duration = null;
+    var ack_at: ?Duration = null;
+    var other_at: ?Duration = null;
+
+    if (self.idleDeadline()) |at| {
+        earliest = at;
+        other_at = at;
+    }
+    if (self.keepaliveDeadline()) |at| {
+        earliest = if (earliest) |existing| @min(existing, at) else at;
+        other_at = if (other_at) |existing| @min(existing, at) else at;
     }
     const due = self.recovery.deadline(self.conn.recoveryOptions());
     if (due.kind != .none and self.recoveryAffordable(due)) {
-        at = if (at) |idle| @min(idle, due.at) else due.at;
+        earliest = if (earliest) |existing| @min(existing, due.at) else due.at;
+        other_at = if (other_at) |existing| @min(existing, due.at) else due.at;
     }
     if (self.conn.ackOwed(.app)) {
-        if (self.app_ack_deadline) |ack_at| {
-            at = if (at) |existing| @min(existing, ack_at) else ack_at;
+        if (self.app_ack_deadline) |at| {
+            ack_at = at;
+            earliest = if (earliest) |existing| @min(existing, at) else at;
         }
     }
     if (self.path_validation) |pv| {
-        const pv_at = @min(pv.retry_at, pv.abandon_at);
-        at = if (at) |existing| @min(existing, pv_at) else pv_at;
+        const at = @min(pv.retry_at, pv.abandon_at);
+        earliest = if (earliest) |existing| @min(existing, at) else at;
+        other_at = if (other_at) |existing| @min(existing, at) else at;
     }
-    if (self.pmtud.probe_deadline) |probe_at| {
-        at = if (at) |existing| @min(existing, probe_at) else probe_at;
+    if (self.pmtud.probe_deadline) |at| {
+        earliest = if (earliest) |existing| @min(existing, at) else at;
+        other_at = if (other_at) |existing| @min(existing, at) else at;
     }
-    if (self.pmtud.raise_at) |raise_at| {
-        at = if (at) |existing| @min(existing, raise_at) else raise_at;
+    if (self.pmtud.raise_at) |at| {
+        earliest = if (earliest) |existing| @min(existing, at) else at;
+        other_at = if (other_at) |existing| @min(existing, at) else at;
     }
     if (self.pacer.deadlineWithGain(
         self.congestion.window,
         self.smoothedRtt(),
         self.congestion.inSlowStart(),
-    )) |pace_at| {
+    )) |at| {
         const cc_cap = self.congestionPayloadCap();
         if (cc_cap > 0 and self.hasCongestionControlledWork(cc_cap)) {
-            at = if (at) |existing| @min(existing, pace_at) else pace_at;
+            earliest = if (earliest) |existing| @min(existing, at) else at;
+            other_at = if (other_at) |existing| @min(existing, at) else at;
         }
     }
-    return at;
+    const at = earliest orelse return null;
+    var kind: DeadlineKind = .other;
+    if (ack_at) |ack| {
+        if (ack <= at) {
+            kind = .ack_only;
+            if (other_at) |other| {
+                if (other == ack) kind = .mixed;
+            }
+        }
+    }
+    return .{ .at = at, .kind = kind };
+}
+
+/// Next monotonic deadline (in the same units as `now`), or null when no timer
+/// is pending. Includes idle, recovery (loss/PTO), delayed-ACK, path-validation,
+/// and send-pacing deadlines when congestion-controlled data is waiting to leave.
+pub fn nextDeadline(self: *const Driver) ?Duration {
+    const info = self.nextDeadlineInfo() orelse return null;
+    return info.at;
 }
 
 /// Whether the pacer currently lacks burst credit for another datagram, so
@@ -3673,6 +3772,8 @@ const TestPair = struct {
     app_client_secret: [protection.secret_length]u8 = @splat(0x31),
     app_server_secret: [protection.secret_length]u8 = @splat(0x42),
 
+    client_stash: [max_dg]u8 = undefined,
+    server_stash: [max_dg]u8 = undefined,
     scratch_buf: [max_dg]u8 = undefined,
     plaintext_buf: [max_dg]u8 = undefined,
     frames_buf: [64]frame.Frame = undefined,
@@ -3694,6 +3795,9 @@ const TestPair = struct {
     server_event_buf: [128]Event = undefined,
     /// Set before `init`: maps a peer's STOP_SENDING code to the reset response.
     client_stop_sending_mapper: ?SendStream.StopSendingMapper = null,
+    /// Set before `init`: optional opt-in ACK measurement counters per side.
+    client_measure: ?*Measure = null,
+    server_measure: ?*Measure = null,
     /// Set before `init`: the client's connection MAX_DATA and uni stream credit.
     client_initial_max_data: ?u64 = null,
     client_peer_uni: u64 = 0,
@@ -3793,6 +3897,7 @@ const TestPair = struct {
                 .slots = &self.client_slots,
                 .records = &self.client_records,
                 .max_datagram = max_dg,
+                .stash = &self.client_stash,
             },
             .loss = c_loss,
             .idle_timeout_ms = idle_ms,
@@ -3800,6 +3905,7 @@ const TestPair = struct {
             .pool = null,
             .peer_streams = .{ .bidi = 1, .uni = self.client_peer_uni },
             .stop_sending_mapper = self.client_stop_sending_mapper,
+            .measure = self.client_measure,
         });
         self.server_driver.init(.{
             .peer = client_addr,
@@ -3811,6 +3917,7 @@ const TestPair = struct {
                 .records = &self.server_records,
                 .max_datagram = max_dg,
                 .events = if (self.server_events_external) &self.server_event_buf else &.{},
+                .stash = &self.server_stash,
             },
             .loss = s_loss,
             .idle_timeout_ms = idle_ms,
@@ -3819,6 +3926,7 @@ const TestPair = struct {
             .peer_streams = .{ .bidi = @intCast(peer_bidi), .uni = self.server_peer_uni },
             .cid_prefix = self.server_cid_prefix,
             .cid_prefix_len = self.server_cid_prefix_len,
+            .measure = self.server_measure,
         });
 
         var c_cfg = Conn.clientConfig(&self.orig_dcid, &self.client_cid, c_loss);
@@ -7648,4 +7756,278 @@ test "Conn.refuseInitial rejects client Initial statelessly and closes client im
     pair.client_driver.feed(t0 + Recovery.ms(1), TestPair.server_addr, reply[0..refused_len], &sc);
     try testing.expectEqual(Phase.closed, pair.client_driver.phase);
     try testing.expectEqual(error.ConnectionClosed, pair.client_driver.failure);
+}
+
+test "Driver: Measure defaults to null and opt-in classifies emitted ACK-only vs piggyback" {
+    // RFC 9000 §13.2.1: ACK-only packets carry ACK and PADDING; an ACK beside
+    // STREAM data is a piggyback ACK. Null measure writes nothing.
+    const pair = &test_pair;
+    pair.* = .{};
+    try pair.init(60_000, 1, Recovery.ms(160));
+    try testing.expectEqual(@as(?*Measure, null), pair.client_driver.measure);
+    try testing.expectEqual(@as(?*Measure, null), pair.server_driver.measure);
+
+    var c_measure: Measure = .empty;
+    var s_measure: Measure = .empty;
+    pair.client_measure = &c_measure;
+    pair.server_measure = &s_measure;
+    const t0: Duration = Recovery.ms(160);
+    try pair.init(60_000, 1, t0);
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+    c_measure = .empty;
+    s_measure = .empty;
+
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    const h = try pair.client_driver.tryOpenStream(.bidi);
+    _ = try pair.client_driver.writeStream(h, "hello");
+    const c_tx = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(40), &out, &sc)).?;
+    try testing.expectEqual(@as(u64, 0), c_measure.tx_ack_only_packets);
+    try testing.expectEqual(@as(u64, 0), c_measure.tx_piggyback_ack_packets);
+    pair.server_driver.feed(t0 + Recovery.ms(41), TestPair.client_addr, out[0..c_tx.len], &sc);
+    try testing.expectEqual(@as(u64, 5), s_measure.rx_stream_readable_bytes);
+
+    const sh = (try pair.server_driver.acceptStream()) orelse return error.TestUnexpectedResult;
+    _ = try pair.server_driver.writeStream(sh, "world");
+    var now = t0 + Recovery.ms(42);
+    var fed: usize = 0;
+    while (c_measure.rx_stream_readable_bytes < 5 and fed < 8) : (fed += 1) {
+        const s_tx = (try pair.server_driver.pollTransmit(now, &out, &sc)) orelse break;
+        pair.client_driver.feed(now + Recovery.ms(1), TestPair.server_addr, out[0..s_tx.len], &sc);
+        now += Recovery.ms(2);
+    }
+    try testing.expectEqual(@as(u64, 1), s_measure.tx_piggyback_ack_packets);
+    try testing.expectEqual(@as(u64, 1), s_measure.tx_ack_frames_piggybacked);
+    try testing.expectEqual(@as(u64, 1), c_measure.rx_piggyback_ack_packets);
+    try testing.expectEqual(@as(u64, 1), c_measure.rx_ack_frames);
+    try testing.expectEqual(@as(u64, 0), c_measure.rx_ack_only_packets);
+    try testing.expectEqual(@as(u64, 5), c_measure.rx_stream_readable_bytes);
+
+    const ack_at = (pair.client_driver.app_ack_deadline orelse now) +| pair.client_driver.max_ack_delay;
+    const a_tx = (try pair.client_driver.pollTransmit(ack_at, &out, &sc)).?;
+    try testing.expectEqual(@as(u64, 1), c_measure.tx_ack_only_packets);
+    try testing.expectEqual(@as(u64, 1), c_measure.tx_ack_only_app_packets);
+    pair.server_driver.feed(ack_at + Recovery.ms(1), TestPair.client_addr, out[0..a_tx.len], &sc);
+    try testing.expectEqual(@as(u64, 1), s_measure.rx_ack_only_app_packets);
+    try testing.expectEqual(@as(u64, 1), s_measure.rx_ack_frames);
+
+    // A later non-ACK data packet must not inherit the ACK-only kind.
+    _ = try pair.client_driver.writeStream(h, "again");
+    _ = (try pair.client_driver.pollTransmit(ack_at + Recovery.ms(2), &out, &sc)).?;
+    try testing.expectEqual(@as(u64, 1), c_measure.tx_ack_only_packets);
+    try testing.expectEqual(@as(u64, 0), c_measure.tx_piggyback_ack_packets);
+}
+
+test "Driver: Measure readable bytes count gap fill once, ignore duplicates, and count reset-before-read" {
+    const pair = &test_pair;
+    pair.* = .{};
+    var c_measure: Measure = .empty;
+    pair.client_measure = &c_measure;
+    const t0: Duration = Recovery.ms(170);
+    try pair.init(60_000, 1, t0);
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+    c_measure = .empty;
+
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    const sh = try pair.server_driver.tryOpenStream(.bidi);
+    _ = try pair.server_driver.writeStream(sh, "abc");
+    const p1 = (try pair.server_driver.pollTransmit(t0 + Recovery.ms(40), &out, &sc)).?;
+    var p1_copy: [TestPair.max_dg]u8 = undefined;
+    @memcpy(p1_copy[0..p1.len], out[0..p1.len]);
+    const p1_len = p1.len;
+    _ = try pair.server_driver.writeStream(sh, "def");
+    const p2 = (try pair.server_driver.pollTransmit(t0 + Recovery.ms(80), &out, &sc)).?;
+    var p2_copy: [TestPair.max_dg]u8 = undefined;
+    @memcpy(p2_copy[0..p2.len], out[0..p2.len]);
+    const p2_len = p2.len;
+
+    pair.client_driver.feed(t0 + Recovery.ms(81), TestPair.server_addr, p2_copy[0..p2_len], &sc);
+    try testing.expectEqual(@as(u64, 0), c_measure.rx_stream_readable_bytes);
+    pair.client_driver.feed(t0 + Recovery.ms(82), TestPair.server_addr, p1_copy[0..p1_len], &sc);
+    try testing.expectEqual(@as(u64, 6), c_measure.rx_stream_readable_bytes);
+    pair.client_driver.feed(t0 + Recovery.ms(83), TestPair.server_addr, p2_copy[0..p2_len], &sc);
+    try testing.expectEqual(@as(u64, 6), c_measure.rx_stream_readable_bytes);
+
+    try pair.server_driver.resetSending(sh, 0);
+    const reset_tx = (try pair.server_driver.pollTransmit(t0 + Recovery.ms(120), &out, &sc)).?;
+    pair.client_driver.feed(t0 + Recovery.ms(121), TestPair.server_addr, out[0..reset_tx.len], &sc);
+    try testing.expectEqual(@as(u64, 6), c_measure.rx_stream_readable_bytes);
+}
+
+test "Driver: Measure RX classifies ACK+PADDING, ACK+control, and ignores control-only" {
+    const pair = &test_pair;
+    pair.* = .{};
+    var c_measure: Measure = .empty;
+    var s_measure: Measure = .empty;
+    pair.client_measure = &c_measure;
+    pair.server_measure = &s_measure;
+    const t0: Duration = Recovery.ms(180);
+    try pair.init(60_000, 1, t0);
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+    c_measure = .empty;
+
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    const h = try pair.client_driver.tryOpenStream(.bidi);
+    _ = try pair.client_driver.writeStream(h, "x");
+    const x_tx = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(40), &out, &sc)).?;
+    pair.server_driver.feed(t0 + Recovery.ms(41), TestPair.client_addr, out[0..x_tx.len], &sc);
+
+    const ack_frame: frame.Frame = .{ .ack = .{
+        .largest = 0,
+        .delay = 0,
+        .first_range = 0,
+        .range_count = 0,
+        .bytes = "",
+        .ecn = null,
+    } };
+    var server_frames: [64]u8 = undefined;
+    var sw: Writer = .init(&server_frames);
+    try frame.write(&sw, ack_frame);
+    try frame.write(&sw, .{ .padding = 2 });
+    var srv_out: [TestPair.max_dg]u8 = undefined;
+    const padded_len = try pair.server_driver.conn.writeFrames(
+        .app,
+        sw.written(),
+        &srv_out,
+        .data(t0 + Recovery.ms(42)),
+    );
+    pair.client_driver.feed(t0 + Recovery.ms(43), TestPair.server_addr, srv_out[0..padded_len], &sc);
+    try testing.expectEqual(@as(u64, 1), c_measure.rx_ack_only_app_packets);
+    try testing.expectEqual(@as(u64, 1), c_measure.rx_ack_frames);
+    try testing.expectEqual(@as(u64, 0), c_measure.rx_piggyback_ack_packets);
+
+    sw = .init(&server_frames);
+    try frame.write(&sw, ack_frame);
+    try frame.write(&sw, .{ .ping = {} });
+    const piggy_len = try pair.server_driver.conn.writeFrames(
+        .app,
+        sw.written(),
+        &srv_out,
+        .data(t0 + Recovery.ms(44)),
+    );
+    pair.client_driver.feed(t0 + Recovery.ms(45), TestPair.server_addr, srv_out[0..piggy_len], &sc);
+    try testing.expectEqual(@as(u64, 1), c_measure.rx_piggyback_ack_packets);
+    try testing.expectEqual(@as(u64, 2), c_measure.rx_ack_frames);
+    try testing.expectEqual(@as(u64, 1), c_measure.rx_ack_only_app_packets);
+
+    sw = .init(&server_frames);
+    try frame.write(&sw, .{ .ping = {} });
+    const ping_len = try pair.server_driver.conn.writeFrames(
+        .app,
+        sw.written(),
+        &srv_out,
+        .data(t0 + Recovery.ms(46)),
+    );
+    pair.client_driver.feed(t0 + Recovery.ms(47), TestPair.server_addr, srv_out[0..ping_len], &sc);
+    try testing.expectEqual(@as(u64, 1), c_measure.rx_piggyback_ack_packets);
+    try testing.expectEqual(@as(u64, 2), c_measure.rx_ack_frames);
+
+    // A failed seal and a failed batch emit nothing and count nothing; the next
+    // successful non-ACK control packet is kind other, not the stale ACK kind.
+    pair.server_driver.conn.last_tx_kind = .ack_only;
+    var tiny: [8]u8 = undefined;
+    try testing.expectError(error.NoSpace, pair.server_driver.conn.writeFrames(
+        .app,
+        sw.written(),
+        &tiny,
+        .data(t0 + Recovery.ms(48)),
+    ));
+    try testing.expectEqual(Measure.TxKind.ack_only, pair.server_driver.conn.last_tx_kind);
+    const control_len = try pair.server_driver.conn.writeFrames(
+        .app,
+        sw.written(),
+        &srv_out,
+        .data(t0 + Recovery.ms(49)),
+    );
+    try testing.expect(control_len > 0);
+    try testing.expectEqual(Measure.TxKind.other, pair.server_driver.conn.last_tx_kind);
+    var small_batch: [100]u8 = undefined;
+    try testing.expectError(error.BufferTooSmall, pair.client_driver.pollTransmitBatch(
+        t0 + Recovery.ms(50),
+        &small_batch,
+        &sc,
+        .{},
+    ));
+    try testing.expectEqual(@as(u64, 1), c_measure.rx_ack_only_app_packets);
+    try testing.expectEqual(@as(u64, 1), c_measure.rx_piggyback_ack_packets);
+}
+
+test "Driver: nextDeadlineInfo distinguishes ACK deadline, other, mixed tie, and none" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = Recovery.ms(190);
+    try pair.init(60_000, 1, t0);
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+
+    // No ACK owed: the earliest deadline is another timer (idle/recovery).
+    const idle_info = pair.client_driver.nextDeadlineInfo() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(DeadlineKind.other, idle_info.kind);
+
+    // Receiving an ack-eliciting packet arms the ACK deadline before idle.
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    const h = try pair.server_driver.tryOpenStream(.bidi);
+    _ = try pair.server_driver.writeStream(h, "y");
+    const y_tx = (try pair.server_driver.pollTransmit(t0 + Recovery.ms(40), &out, &sc)).?;
+    pair.client_driver.feed(t0 + Recovery.ms(41), TestPair.server_addr, out[0..y_tx.len], &sc);
+    const ack_info = pair.client_driver.nextDeadlineInfo() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(DeadlineKind.ack_only, ack_info.kind);
+    try testing.expectEqual(pair.client_driver.app_ack_deadline.?, ack_info.at);
+
+    // A tie between the ACK deadline and the idle deadline is mixed.
+    pair.client_driver.app_ack_deadline = pair.client_driver.idleDeadline().?;
+    const mixed_info = pair.client_driver.nextDeadlineInfo() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(DeadlineKind.mixed, mixed_info.kind);
+    try testing.expectEqual(pair.client_driver.app_ack_deadline.?, mixed_info.at);
+
+    pair.client_driver.phase = .closed;
+    try testing.expect(pair.client_driver.nextDeadlineInfo() == null);
+}
+
+test "Driver: Measure counts a GSO batch per emitted segment, not per batch or poll" {
+    const pair = &test_pair;
+    pair.* = .{};
+    var s_measure: Measure = .empty;
+    pair.server_measure = &s_measure;
+    const t0: Duration = Recovery.ms(200);
+    try pair.init(60_000, 1, t0);
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+    s_measure = .empty;
+
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    const ch = try pair.client_driver.tryOpenStream(.bidi);
+    _ = try pair.client_driver.writeStream(ch, "q");
+    const c_tx = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(40), &out, &sc)).?;
+    pair.server_driver.feed(t0 + Recovery.ms(41), TestPair.client_addr, out[0..c_tx.len], &sc);
+    const sh = (try pair.server_driver.acceptStream()) orelse return error.TestUnexpectedResult;
+    var payload: [4096]u8 = @splat('s');
+    _ = try pair.server_driver.writeStream(sh, &payload);
+
+    var batch_out: [4 * TestPair.max_dg]u8 = undefined;
+    var now = t0 + Recovery.ms(42);
+    var saw_multi = false;
+    var tries: usize = 0;
+    while (tries < 8) : (tries += 1) {
+        const batch = (try pair.server_driver.pollTransmitBatch(
+            now,
+            &batch_out,
+            &sc,
+            .{ .max_segments = 4, .max_bytes = batch_out.len },
+        )) orelse break;
+        if (batch.segments > 1) saw_multi = true;
+        now += Recovery.ms(2);
+        if (saw_multi) break;
+    }
+    try testing.expect(saw_multi);
+    try testing.expectEqual(@as(u64, 1), s_measure.tx_piggyback_ack_packets);
+    try testing.expectEqual(@as(u64, 1), s_measure.tx_ack_frames_piggybacked);
+    try testing.expectEqual(@as(u64, 0), s_measure.tx_ack_only_packets);
 }
