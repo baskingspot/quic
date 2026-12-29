@@ -319,9 +319,28 @@ pub const StreamWriteError = Failure || error{
     WouldBlock,
 };
 
+/// Application-visible send completion, distinguishing FIN and reset ACKs.
+pub const SendAckState = enum {
+    open,
+    fin_queued,
+    data_acked,
+    reset_sent,
+    reset_acked,
+};
+
+/// The peer's CONNECTION_CLOSE, retained after the connection closes.
+pub const PeerClose = struct {
+    error_code: u64,
+    application: bool,
+    /// Null for an application close, which has no frame-type field (§19.19).
+    frame_type: ?u64,
+};
+
 /// Events produced by `feed`, `advance`, `pollTransmit`, `close`, and `fail`.
 pub const Event = union(enum) {
     established,
+    /// A client received HANDSHAKE_DONE, distinct from 1-RTT establishment.
+    handshake_done,
     stream_opened: u64,
     stream_readable: u64,
     stream_writable: u64,
@@ -554,6 +573,7 @@ peer_opened: Conn.StreamLimits,
 peer_backlog: Conn.StreamLimits,
 own_parameters_revision: u32,
 pending_close: ?PendingClose,
+peer_close: ?PeerClose,
 pending_replay: ?PendingReplay,
 pending_probe: ?PendingProbe,
 pending_path_response: ?PendingPathResponse,
@@ -637,6 +657,7 @@ pub fn init(self: *Driver, options: Options) void {
         .peer_backlog = options.peer_streams,
         .own_parameters_revision = 0,
         .pending_close = null,
+        .peer_close = null,
         .pending_replay = null,
         .pending_probe = null,
         .pending_path_response = null,
@@ -717,6 +738,7 @@ pub fn reset(self: *Driver, loss: Conn.Loss) void {
     self.peer_opened = Conn.StreamLimits.empty;
     self.own_parameters_revision = 0;
     self.pending_close = null;
+    self.peer_close = null;
     self.pending_replay = null;
     self.pending_probe = null;
     self.pending_path_response = null;
@@ -971,6 +993,9 @@ fn feedDatagram(
             }
         }
         self.onPacket(pkt, source, datagram.len, now, scratch) catch |err| return self.fail(err);
+        if (self.conn.role == .client and !prev_hs_done and self.conn.handshake_done) {
+            self.events.push(.handshake_done);
+        }
         // RFC 9002 §6.4: when Initial or Handshake keys are discarded, any
         // remaining unacknowledged/unlost packets from that space leave flight.
         if (prev_init > 0 and self.conn.initial == null) {
@@ -1508,13 +1533,12 @@ fn hasCongestionControlledWork(self: *const Driver, cc_cap: u32) bool {
     }
     const stream_cap = self.streamPayloadCap();
     if (stream_cap > 0) {
-        const credit = self.conn.send_window.available();
         for (self.conn.stream_table.iterator()) |slot| {
             const send = slot.send orelse continue;
             const seg = send.peekSegment(1) orelse continue;
             const overhead = streamFrameOverhead(slot.id, seg.offset);
             if (stream_cap <= overhead) continue;
-            if (seg.retransmit or seg.data.len == 0 or credit > 0) {
+            if (seg.retransmit or seg.data.len == 0 or self.conn.sendCreditFor(slot.id) > 0) {
                 return true;
             }
         }
@@ -2028,7 +2052,6 @@ fn hasStreamOffer(self: *const Driver, out_len: usize) bool {
     if (!self.sentHasRoom(.app)) return false;
     const active = self.conn.stream_table.iterator();
     if (active.len == 0) return false;
-    const credit = self.conn.send_window.available();
     const start = self.send_rr_cursor % active.len;
     for (0..active.len) |step| {
         const slot = &active[(start + step) % active.len];
@@ -2036,7 +2059,7 @@ fn hasStreamOffer(self: *const Driver, out_len: usize) bool {
         if (send.sent == send.written and send.lost_len == 0 and
             !send.fin_lost and send.final_size == null) continue;
         const seg = send.peekSegment(@intCast(out_len)) orelse continue;
-        if (seg.retransmit or seg.data.len == 0 or credit > 0) return true;
+        if (seg.retransmit or seg.data.len == 0 or self.conn.sendCreditFor(slot.id) > 0) return true;
     }
     return false;
 }
@@ -2150,12 +2173,11 @@ fn pollAppStreamProbe(
     if (cap == 0) return null;
     // 1. Prefer unsent or already-declared-lost STREAM data (bypassing cwnd/pacer),
     //    skipping new-data offers that are blocked on zero connection credit.
-    const credit = self.conn.send_window.available();
     var count: usize = 0;
     for (self.conn.stream_table.iterator()) |slot| {
         const send = slot.send orelse continue;
         const seg = send.peekSegment(@intCast(out.len)) orelse continue;
-        if (!seg.retransmit and seg.data.len > 0 and credit == 0) continue;
+        if (!seg.retransmit and seg.data.len > 0 and self.conn.sendCreditFor(slot.id) == 0) continue;
         if (count >= scratch.offers.len) break;
         scratch.offers[count] = .{ .stream_id = slot.id, .length = @intCast(out.len) };
         count += 1;
@@ -2286,7 +2308,6 @@ fn pollStreamPacket(
     //   interactive traffic cannot 100% starve waiting bulk streams.
     const active = self.conn.stream_table.iterator();
     if (active.len == 0) return null;
-    const credit = self.conn.send_window.available();
     const wanted = @min(scratch.offers.len, Conn.stream_frames_per_packet * 2);
     const start = self.send_rr_cursor % active.len;
     const aged_out = self.interactive_streak >= interactive_aging_limit;
@@ -2299,7 +2320,7 @@ fn pollStreamPacket(
         const slot = &active[0];
         const send = slot.send orelse return null;
         const seg = send.peekSegment(@intCast(out.len)) orelse return null;
-        if (!seg.retransmit and seg.data.len > 0 and credit == 0) return null;
+        if (!seg.retransmit and seg.data.len > 0 and self.conn.sendCreditFor(slot.id) == 0) return null;
         scratch.offers[0] = .{ .stream_id = slot.id, .length = @intCast(out.len) };
         count = 1;
     } else {
@@ -2309,7 +2330,7 @@ fn pollStreamPacket(
             if (send.sent == send.written and send.lost_len == 0 and
                 !send.fin_lost and send.final_size == null) continue;
             const seg = send.peekSegment(@intCast(out.len)) orelse continue;
-            if (!seg.retransmit and seg.data.len > 0 and credit == 0) continue;
+            if (!seg.retransmit and seg.data.len > 0 and self.conn.sendCreditFor(slot.id) == 0) continue;
 
             const entry: *const Conn.Stream = @fieldParentPtr("send", send);
             const idx = self.indexOf(entry);
@@ -2446,7 +2467,14 @@ fn onPacket(
     }
     for (opened.streams) |event| self.onStreamEvent(event);
     for (opened.frames) |value| switch (value) {
-        .connection_close => return self.fail(error.ConnectionClosed),
+        .connection_close => |close_value| {
+            self.peer_close = .{
+                .error_code = close_value.error_code,
+                .application = close_value.application,
+                .frame_type = close_value.frame_type,
+            };
+            return self.fail(error.ConnectionClosed);
+        },
         .path_challenge => |data| {
             // RFC 9000 §8.2.2: echo PATH_CHALLENGE on the path it arrived from.
             self.pending_path_response = .{ .data = data, .dest = source orelse self.peer };
@@ -2929,6 +2957,34 @@ pub fn isEstablished(self: *const Driver) bool {
     };
 }
 
+/// Whether a client received HANDSHAKE_DONE, not merely 1-RTT establishment.
+pub fn receivedHandshakeDone(self: *const Driver) bool {
+    return self.conn.role == .client and self.conn.handshake_done;
+}
+
+/// The validated peer transport parameters, or null before they arrive.
+pub fn peerTransportParameters(self: *const Driver) ?TransportParameters {
+    return self.conn.peer_transport_parameters;
+}
+
+/// The peer's close fields, preserved after `.closed` for protocol checks.
+pub fn peerClose(self: *const Driver) ?PeerClose {
+    return self.peer_close;
+}
+
+/// The send half's ACK state, with FIN and reset completion kept distinct.
+pub fn streamSendState(self: *Driver, h: Held) error{ StreamClosed, WrongDirection }!SendAckState {
+    const entry = try self.heldStream(h);
+    if (!entry.canSend()) return error.WrongDirection;
+    return switch (entry.send.state) {
+        .ready, .send => .open,
+        .data_sent => .fin_queued,
+        .data_recvd => .data_acked,
+        .reset_sent => .reset_sent,
+        .reset_recvd => .reset_acked,
+    };
+}
+
 /// Effective 1-RTT ACK packet threshold: keeps `ack_eliciting_threshold` (2)
 /// during startup and short request/response traffic, then steps up to 4
 /// during continuous bulk receives (matching `Pacer.min_burst_packets` so each
@@ -3179,6 +3235,15 @@ pub fn rearm(self: *Driver) void {
     self.arm(self.reserve()) catch |err| switch (err) {
         error.OutOfMemory => return,
     };
+}
+
+/// Change the peer-stream backlog and advertise the resulting new credit.
+pub fn setPeerStreamLimit(self: *Driver, direction: stream_id.Direction, backlog: u64) void {
+    switch (direction) {
+        .bidi => self.peer_backlog.bidi = backlog,
+        .uni => self.peer_backlog.uni = backlog,
+    }
+    self.replenish();
 }
 
 pub fn replenish(self: *Driver) void {
@@ -3473,6 +3538,13 @@ const TestPair = struct {
     server_event_buf: [128]Event = undefined,
     /// Set before `init`: maps a peer's STOP_SENDING code to the reset response.
     client_stop_sending_mapper: ?SendStream.StopSendingMapper = null,
+    /// Set before `init`: the client's connection MAX_DATA and uni stream credit.
+    client_initial_max_data: ?u64 = null,
+    client_peer_uni: u64 = 0,
+    /// Set before `init`: the server's advertised uni stream credit.
+    server_peer_uni: u64 = 0,
+    /// Set before `init`: reserve connection credit for server stream 3.
+    server_control_data_reserve: ?Conn.ControlDataReserve = null,
 
     const client_addr: Address = .ip4(.{ 127, 0, 0, 1 }, 40001);
     const server_addr: Address = .ip4(.{ 127, 0, 0, 1 }, 40002);
@@ -3522,10 +3594,12 @@ const TestPair = struct {
 
         var c_tp = TransportParameters.empty;
         c_tp.initial_source_connection_id = &self.client_cid;
-        c_tp.initial_max_data = 4 * 4096;
+        c_tp.initial_max_data = self.client_initial_max_data orelse 4 * 4096;
         c_tp.initial_max_stream_data_bidi_local = 4096;
         c_tp.initial_max_stream_data_bidi_remote = 4096;
+        c_tp.initial_max_stream_data_uni = 4096;
         c_tp.initial_max_streams_bidi = 1;
+        c_tp.initial_max_streams_uni = if (self.client_peer_uni == 0) null else self.client_peer_uni;
         c_tp.max_udp_payload_size = self.client_max_udp_payload;
         c_tp.max_idle_timeout = idle_ms;
         var cw: Writer = .init(&self.client_param_bytes);
@@ -3537,7 +3611,9 @@ const TestPair = struct {
         s_tp.initial_max_data = 4 * 4096;
         s_tp.initial_max_stream_data_bidi_local = 4096;
         s_tp.initial_max_stream_data_bidi_remote = 4096;
+        s_tp.initial_max_stream_data_uni = 4096;
         s_tp.initial_max_streams_bidi = peer_bidi;
+        s_tp.initial_max_streams_uni = if (self.server_peer_uni == 0) null else self.server_peer_uni;
         s_tp.max_idle_timeout = idle_ms;
         var sw: Writer = .init(&self.server_param_bytes);
         try TransportParameters.encode(&sw, s_tp, .server);
@@ -3566,7 +3642,7 @@ const TestPair = struct {
             .idle_timeout_ms = idle_ms,
             .max_ack_delay_ms = TransportParameters.default_max_ack_delay,
             .pool = null,
-            .peer_streams = .{ .bidi = 1, .uni = 0 },
+            .peer_streams = .{ .bidi = 1, .uni = self.client_peer_uni },
             .stop_sending_mapper = self.client_stop_sending_mapper,
         });
         self.server_driver.init(.{
@@ -3584,7 +3660,7 @@ const TestPair = struct {
             .idle_timeout_ms = idle_ms,
             .max_ack_delay_ms = TransportParameters.default_max_ack_delay,
             .pool = null,
-            .peer_streams = .{ .bidi = @intCast(peer_bidi), .uni = 0 },
+            .peer_streams = .{ .bidi = @intCast(peer_bidi), .uni = self.server_peer_uni },
             .cid_prefix = self.server_cid_prefix,
             .cid_prefix_len = self.server_cid_prefix_len,
         });
@@ -3606,8 +3682,9 @@ const TestPair = struct {
         };
         c_cfg.stream_slots = &self.client_stream_slots;
         c_cfg.streams = &self.client_streams;
-        c_cfg.receive_limit = 4 * 4096;
+        c_cfg.receive_limit = self.client_initial_max_data orelse 4 * 4096;
         c_cfg.max_streams_bidi = 1;
+        c_cfg.max_streams_uni = self.client_peer_uni;
 
         const s_cfg: Conn.Config = .{
             .role = .server,
@@ -3632,6 +3709,8 @@ const TestPair = struct {
             .streams = &self.server_streams,
             .receive_limit = 4 * 4096,
             .max_streams_bidi = peer_bidi,
+            .max_streams_uni = self.server_peer_uni,
+            .control_data_reserve = self.server_control_data_reserve,
         };
 
         var sc = self.scratch();
@@ -3654,6 +3733,32 @@ const TestPair = struct {
             }
             if (!moved) break;
         }
+    }
+};
+
+const TestBufferPool = struct {
+    sends: [TestPair.stream_cap][4096]u8 = undefined,
+    recvs: [TestPair.stream_cap][4096]u8 = undefined,
+    used: [TestPair.stream_cap]bool = @splat(false),
+
+    fn create(ctx: *anyopaque) error{OutOfMemory}!Buffers {
+        const self: *TestBufferPool = @ptrCast(@alignCast(ctx));
+        for (&self.used, 0..) |*used, index| {
+            if (used.*) continue;
+            used.* = true;
+            return .{ .send = &self.sends[index], .recv = &self.recvs[index], .recv_limit = 0 };
+        }
+        return error.OutOfMemory;
+    }
+
+    fn destroy(ctx: *anyopaque, buffers: Buffers) void {
+        const self: *TestBufferPool = @ptrCast(@alignCast(ctx));
+        for (&self.sends, 0..) |*send, index| {
+            if (buffers.send.ptr != send) continue;
+            self.used[index] = false;
+            return;
+        }
+        unreachable;
     }
 };
 
@@ -3925,6 +4030,215 @@ test "RFC 9001 §8.2, Driver adopts selected ALPN parameters on both sides" {
     try testing.expectEqual(@as(u64, 64), pair.client_conn.peer.?.stream_data.uni);
     try testing.expectEqual(@as(u64, 2), pair.client_conn.peer.?.max_streams.bidi);
     try testing.expectEqual(@as(u64, 3), pair.client_conn.peer.?.max_streams.uni);
+}
+
+test "RFC 9001 §4.1.2, Driver reports HANDSHAKE_DONE after establishment" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 5_000_000_000;
+    try pair.init(5_000, 1, t0);
+    pair.server_stub.confirmed = false;
+    try pair.pump(t0);
+
+    try testing.expectEqual(Phase.established, pair.client_driver.phase);
+    try testing.expect(!pair.client_driver.receivedHandshakeDone());
+    try testing.expect(!pair.server_driver.receivedHandshakeDone());
+    while (pair.client_driver.pollEvent()) |event| {
+        try testing.expect(event != .handshake_done);
+    }
+    const parameters = pair.client_driver.peerTransportParameters().?;
+    try testing.expectEqual(@as(?u64, 4 * 4096), parameters.initial_max_data);
+    try testing.expectEqual(@as(?u64, 1), parameters.initial_max_streams_bidi);
+    try testing.expectEqual(@as(?u64, 4096), parameters.initial_max_stream_data_bidi_remote);
+    try testing.expectEqual(@as(u64, 65527), parameters.maxUdpPayloadSize());
+    try testing.expectEqual(@as(?u64, 5_000), parameters.max_idle_timeout);
+
+    pair.server_stub.confirmed = true;
+    try pair.pump(t0 + Recovery.ms(1));
+    try testing.expect(pair.client_driver.receivedHandshakeDone());
+    var done_events: u32 = 0;
+    while (pair.client_driver.pollEvent()) |event| {
+        if (event == .handshake_done) done_events += 1;
+    }
+    try testing.expectEqual(@as(u32, 1), done_events);
+
+    // §19.20: a server receiving the frame still fails with PROTOCOL_VIOLATION.
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    const len = try pair.client_conn.writeFrames(.app, &.{0x1e}, &out, .data(t0 + Recovery.ms(2)));
+    pair.server_driver.feed(t0 + Recovery.ms(2), TestPair.client_addr, out[0..len], &sc);
+    try testing.expectEqual(error.ProtocolViolation, pair.server_driver.failure);
+}
+
+test "RFC 9000 §19.19, Driver preserves the peer's close code after teardown" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 6_000_000_000;
+    try pair.init(5_000, 1, t0);
+    try pair.pump(t0);
+
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    var payload: [64]u8 = undefined;
+    const len = try pair.server_conn.close(.{
+        .error_code = 0x174,
+        .application = false,
+        .frame_type = 0,
+        .reason = "certificate required",
+    }, &payload, &out, @intCast(out.len), t0);
+    pair.client_driver.feed(t0, TestPair.server_addr, out[0..len.?], &sc);
+
+    try testing.expectEqual(Phase.closed, pair.client_driver.phase);
+    const received = pair.client_driver.peerClose().?;
+    try testing.expectEqual(@as(u64, 0x174), received.error_code);
+    try testing.expect(!received.application);
+    try testing.expectEqual(@as(?u64, 0), received.frame_type);
+}
+
+test "RFC 9000 §3.1, Driver distinguishes FIN and reset acknowledgment state" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 7_000_000_000;
+    try pair.init(5_000, 2, t0);
+    try pair.pump(t0);
+
+    const held = try pair.client_driver.tryOpenStream(.bidi);
+    try testing.expectEqual(SendAckState.open, try pair.client_driver.streamSendState(held));
+    _ = try pair.client_driver.writeStream(held, "12345");
+    try pair.client_driver.finishSending(held);
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    _ = (try pair.client_driver.pollTransmit(t0, &out, &sc)).?;
+    try testing.expectEqual(SendAckState.fin_queued, try pair.client_driver.streamSendState(held));
+
+    const entry = try pair.client_driver.heldStream(held);
+    try entry.send.onAck(0, 5, false);
+    try testing.expectEqual(SendAckState.fin_queued, try pair.client_driver.streamSendState(held));
+    try entry.send.onAck(5, 0, true);
+    try testing.expectEqual(SendAckState.data_acked, try pair.client_driver.streamSendState(held));
+
+    const reset_held = try pair.client_driver.tryOpenStream(.bidi);
+    try pair.client_driver.resetSending(reset_held, 5);
+    try testing.expectEqual(SendAckState.reset_sent, try pair.client_driver.streamSendState(reset_held));
+    const reset_entry = try pair.client_driver.heldStream(reset_held);
+    try reset_entry.send.onResetAcked();
+    try testing.expectEqual(SendAckState.reset_acked, try pair.client_driver.streamSendState(reset_held));
+}
+
+test "RFC 9000 §4.1, control reserve withholds MAX_DATA only from other streams" {
+    const pair = &test_pair;
+    pair.* = .{
+        .client_initial_max_data = 128,
+        .client_peer_uni = 1,
+        .server_control_data_reserve = .{ .stream_id = 3, .bytes = 64 },
+    };
+    const t0: Duration = 8_000_000_000;
+    try pair.init(5_000, 1, t0);
+    try pair.pump(t0);
+
+    const data = try pair.server_driver.tryOpenStream(.bidi);
+    try testing.expectEqual(@as(u64, 1), data.id);
+    const payload: [200]u8 = @splat(0x5a);
+    _ = try pair.server_driver.writeStream(data, &payload);
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    _ = (try pair.server_driver.pollTransmit(t0, &out, &sc)).?;
+    const data_entry = try pair.server_driver.heldStream(data);
+    try testing.expectEqual(@as(u64, 64), data_entry.send.sent);
+    try testing.expectEqual(@as(u64, 128), pair.server_conn.send_window.limit);
+
+    const control = try pair.server_driver.tryOpenStream(.uni);
+    try testing.expectEqual(@as(u64, 3), control.id);
+    _ = try pair.server_driver.writeStream(control, payload[0..23]);
+    pair.server_driver.advance(t0 + Recovery.ms(1), &sc);
+    _ = (try pair.server_driver.pollTransmit(t0 + Recovery.ms(1), &out, &sc)).?;
+    const control_entry = try pair.server_driver.heldStream(control);
+    try testing.expectEqual(@as(u64, 23), control_entry.send.sent);
+    try testing.expectEqual(@as(u64, 87), pair.server_conn.send_window.sent);
+
+    pair.server_conn.releaseControlDataReserve();
+    _ = try pair.server_driver.writeStream(data, payload[64..]);
+    pair.server_driver.advance(t0 + Recovery.ms(2), &sc);
+    _ = (try pair.server_driver.pollTransmit(t0 + Recovery.ms(2), &out, &sc)).?;
+    try testing.expectEqual(@as(u64, 105), data_entry.send.sent);
+    try testing.expectEqual(@as(u64, 128), pair.server_conn.send_window.sent);
+}
+
+test "RFC 9000 §4.6, Driver expands peer stream credit after bootstrap" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 9_000_000_000;
+    try pair.init(5_000, 1, t0);
+    try pair.pump(t0);
+
+    const bootstrap = try pair.client_driver.tryOpenStream(.bidi);
+    _ = try pair.client_driver.writeStream(bootstrap, "boot");
+    try pair.pump(t0 + Recovery.ms(1));
+    _ = (try pair.server_driver.acceptStream()).?;
+    try testing.expectError(error.NoStreamCredit, pair.client_driver.tryOpenStream(.bidi));
+
+    pair.server_driver.setPeerStreamLimit(.bidi, 4);
+    try pair.pump(t0 + Recovery.ms(2));
+    try testing.expectEqual(@as(u64, 5), pair.client_conn.peer_max_streams.bidi);
+    const second = try pair.client_driver.tryOpenStream(.bidi);
+    const third = try pair.client_driver.tryOpenStream(.bidi);
+    try testing.expectEqual(@as(u64, 4), second.id);
+    try testing.expectEqual(@as(u64, 8), third.id);
+}
+
+test "RFC 9000 §19.5, pooled unidirectional streams carry STOP_SENDING and release cleanly" {
+    const pair = &test_pair;
+    pair.* = .{ .server_peer_uni = 1 };
+    const t0: Duration = 10_000_000_000;
+    try pair.init(5_000, 1, t0);
+    try pair.pump(t0);
+
+    var client_pool: TestBufferPool = .{};
+    var server_pool: TestBufferPool = .{};
+    pair.client_driver.pool = .{
+        .context = &client_pool,
+        .create = TestBufferPool.create,
+        .destroy = TestBufferPool.destroy,
+    };
+    pair.server_driver.pool = .{
+        .context = &server_pool,
+        .create = TestBufferPool.create,
+        .destroy = TestBufferPool.destroy,
+    };
+    for (&pair.client_streams) |*entry| entry.* = Conn.Stream.empty;
+    for (&pair.server_streams) |*entry| entry.* = Conn.Stream.empty;
+    try pair.client_driver.arm(1);
+    try pair.server_driver.arm(1);
+
+    const held = try pair.client_driver.tryOpenStream(.uni);
+    try testing.expectEqual(@as(u64, 2), held.id);
+    _ = try pair.client_driver.writeStream(held, "unknown");
+    try pair.pump(t0 + Recovery.ms(1));
+    const server_held = (try pair.server_driver.acceptStream()).?;
+    const server_entry = try pair.server_driver.heldStream(server_held);
+    try testing.expect(server_entry.canRecv());
+    try testing.expect(!server_entry.canSend());
+    try testing.expectError(error.WrongDirection, pair.server_driver.streamSendState(server_held));
+
+    try pair.server_driver.stopReceiving(server_held, 0x100);
+    try pair.pump(t0 + Recovery.ms(2));
+    const client_entry = try pair.client_driver.heldStream(held);
+    try testing.expectEqual(@as(?u64, 0x100), client_entry.send.stop_sending_code);
+    try testing.expectEqual(@as(?u64, 0x100), server_entry.recv.stop_sending_code);
+
+    pair.client_driver.releaseStream(held);
+    pair.server_driver.releaseStream(server_held);
+    try pair.pump(t0 + Recovery.ms(3));
+
+    const next = try pair.client_driver.tryOpenStream(.uni);
+    try testing.expectEqual(@as(u64, 6), next.id);
+    _ = try pair.client_driver.writeStream(next, "next");
+    try pair.pump(t0 + Recovery.ms(4));
+    const next_server = (try pair.server_driver.acceptStream()).?;
+    try testing.expectEqual(@as(u64, 6), next_server.id);
+    pair.client_driver.releaseStream(next);
+    pair.server_driver.releaseStream(next_server);
+    try pair.pump(t0 + Recovery.ms(5));
 }
 
 // RFC 9000 §10.2 — local close enters `.closing` and emits CONNECTION_CLOSE on

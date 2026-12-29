@@ -412,6 +412,13 @@ pub const PeerStreamLimits = struct {
 /// looks to learn the idle timeout or the largest datagram the peer accepts.
 /// Durations are nanoseconds, like the rest of this package; the wire carries
 /// milliseconds.
+/// Connection MAX_DATA credit withheld from every stream except `stream_id`.
+/// This is scheduler guidance inside the peer's existing limit, never extra credit.
+pub const ControlDataReserve = struct {
+    stream_id: u64,
+    bytes: u64,
+};
+
 // ast-grep-ignore: public-struct-field-default -- options bag: `Config.peer`, a caller's limits
 pub const PeerParameters = struct {
     /// initial_max_data: the connection-wide send allowance (§4.1).
@@ -589,6 +596,9 @@ pub const Config = struct {
     /// keeps `receive_limit` fixed. The caller owns the receive capacity behind
     /// the stream rings; this bounds the connection-wide credit.
     receive_window_max: u64 = 0,
+    /// Optional connection-credit reserve for one control stream. Other streams
+    /// cannot spend the reserve while it is active.
+    control_data_reserve: ?ControlDataReserve = null,
     /// §4.6: the initial MAX_STREAMS counts this endpoint advertised in its
     /// transport parameters, per direction. They are the peer's credit to open
     /// streams, so the machine has to know them to raise them later, and together
@@ -1171,6 +1181,9 @@ loss: Loss,
 /// driver's handshake, or from `Config.peer` when there is none. Null until
 /// then, and the 1-RTT space is not installed while it is (§8.2 of RFC 9001).
 peer: ?PeerParameters = null,
+/// The validated parameters themselves, retained for callers that need the
+/// original field names and optional values rather than `PeerParameters`.
+peer_transport_parameters: ?TransportParameters = null,
 /// §7.3: the Source Connection ID of the Retry this client accepted, copied into
 /// `retry_storage`, which the server's `retry_source_connection_id` must echo.
 /// Empty without a Retry, and `attempt` is what says whether there was one.
@@ -1261,6 +1274,9 @@ receive_window: FlowControl,
 /// backward as streams close (§4.1, §4.2).
 closed_consumed: u64,
 send_window: FlowControl.Sender,
+/// Active control-stream reserve and how much of it that stream has spent.
+control_data_reserve: ?ControlDataReserve,
+control_data_reserve_used: u64,
 /// §4.6: the stream counts the peer may open now, and the ones it has been told
 /// about.
 streams_allowed: StreamLimits,
@@ -1392,6 +1408,8 @@ pub fn init(config: Config) Conn {
         ),
         .closed_consumed = 0,
         .send_window = .init(0),
+        .control_data_reserve = config.control_data_reserve,
+        .control_data_reserve_used = 0,
         .streams_allowed = .{
             .bidi = config.max_streams_bidi,
             .uni = config.max_streams_uni,
@@ -2539,6 +2557,7 @@ fn adoptPeer(self: *Conn, tls: seam.Driver) Error!void {
     TransportParameters.decode(bytes, reader, &decoded) catch return error.TransportParameter;
     try self.checkIdentity(&decoded);
     try self.checkVersionInformation(&decoded);
+    self.peer_transport_parameters = decoded;
 
     // §7.4: the limits are read at the first stream and the first byte, so
     // nothing may have used the old zeros.
@@ -3871,7 +3890,7 @@ pub fn writeStreams(self: *Conn, packing: Packing) Error!?Packet {
     if (!space.ackOwed()) {
         const first_offer = packing.offers[0];
         if (first_entry.send.peekSegment(first_offer.length)) |offered| {
-            const credit = self.send_window.available();
+            const credit = self.sendCreditFor(first_offer.stream_id);
             const fixed = streamFrameFixedOverhead(first_offer.stream_id, offered.offset);
             if (room > fixed) {
                 const room_cap = streamPayloadCapacity(room - fixed);
@@ -3899,6 +3918,7 @@ pub fn writeStreams(self: *Conn, packing: Packing) Error!?Packet {
                     ) catch unreachable;
                     if (!segment.retransmit) {
                         try self.send_window.onSent(segment.data.len);
+                        self.noteControlReserveSent(first_offer.stream_id, segment.data.len);
                     }
                     const hdr_bytes = hdr_writer.written();
                     const pkt_len = try self.sealAppFrames2(
@@ -4096,7 +4116,7 @@ fn packOffer(self: *Conn, packer: *Packer, entry: *Stream, offer: Offer, written
         // stopping the whole packet so retransmissions and FINs behind it pack.
         if (offered.data.len == 0 and offered.fin) {
             if (room_rem < 1) return packer.stop(given);
-        } else if (!offered.retransmit and packer.credit == 0) {
+        } else if (!offered.retransmit and self.sendCreditFor(offer.stream_id) == 0) {
             break;
         } else if (room_cap == 0) {
             return packer.stop(given);
@@ -4105,7 +4125,7 @@ fn packOffer(self: *Conn, packer: *Packer, entry: *Stream, offer: Offer, written
         const max_data: u64 = if (offered.retransmit)
             room_cap
         else
-            @min(room_cap, packer.credit);
+            @min(room_cap, self.sendCreditFor(offer.stream_id));
         const length: u32 = @intCast(@min(@as(u64, offered.data.len), max_data));
 
         // §19.8: FIN rides only the frame that reaches the final size, which is
@@ -4125,6 +4145,7 @@ fn packOffer(self: *Conn, packer: *Packer, entry: *Stream, offer: Offer, written
             assert(segment.data.len <= packer.credit);
             packer.credit -= segment.data.len;
             try self.send_window.onSent(segment.data.len);
+            self.noteControlReserveSent(offer.stream_id, segment.data.len);
         }
 
         written[packer.count] = .{
@@ -4196,6 +4217,28 @@ pub fn payloadRoom(self: *const Conn, id: SpaceId, out: []u8) u32 {
     };
     if (out.len <= overhead) return 0;
     return @intCast(@min(out.len - overhead, math.maxInt(u32)));
+}
+
+/// New-byte connection credit available to `id` under the control reserve.
+/// Retransmissions do not consult this because they already spent their credit.
+pub fn sendCreditFor(self: *const Conn, id: u64) u64 {
+    const available = self.send_window.available();
+    const reserve = self.control_data_reserve orelse return available;
+    if (reserve.stream_id == id) return available;
+    const remaining = reserve.bytes -| self.control_data_reserve_used;
+    return available -| remaining;
+}
+
+fn noteControlReserveSent(self: *Conn, id: u64, bytes: usize) void {
+    const reserve = self.control_data_reserve orelse return;
+    if (reserve.stream_id != id) return;
+    self.control_data_reserve_used +|= bytes;
+}
+
+/// Release the control reserve, making all remaining peer credit available.
+pub fn releaseControlDataReserve(self: *Conn) void {
+    self.control_data_reserve = null;
+    self.control_data_reserve_used = 0;
 }
 
 /// §4.2: apply a MAX_DATA the peer sent, raising the connection-wide allowance.

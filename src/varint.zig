@@ -174,6 +174,32 @@ test "RFC 9000 §12.4, the frame type field must use the shortest encoding" {
     }
 }
 
+test "RFC 9000 §16, decodeMinimal is the opt-in canonical decoder" {
+    const canonical = [_]struct { bytes: []const u8, value: u64 }{
+        .{ .bytes = &.{0x00}, .value = 0 },
+        .{ .bytes = &.{0x3f}, .value = 63 },
+        .{ .bytes = &.{ 0x40, 0x40 }, .value = 64 },
+        .{ .bytes = &.{ 0x50, 0x00 }, .value = 4096 },
+    };
+    for (canonical) |case| {
+        var cursor: Cursor = .init(case.bytes);
+        try testing.expectEqual(case.value, try decodeMinimal(&cursor));
+        try testing.expectEqual(case.bytes.len, cursor.pos);
+    }
+
+    const padded = [_][]const u8{
+        &.{ 0x40, 0x00 },
+        &.{ 0x40, 0x3f },
+        &.{ 0x80, 0x00, 0x3f, 0xff },
+        &.{ 0xc0, 0x00, 0x00, 0x00, 0x3f, 0xff, 0xff, 0xff },
+    };
+    for (padded) |bytes| {
+        var cursor: Cursor = .init(bytes);
+        try testing.expectError(error.NonMinimal, decodeMinimal(&cursor));
+        try testing.expectEqual(@as(u32, 0), cursor.pos);
+    }
+}
+
 test "RFC 9000 §16, a truncated integer is an error and moves nothing" {
     const truncated = [_][]const u8{
         &.{},

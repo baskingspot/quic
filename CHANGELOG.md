@@ -24,6 +24,17 @@ All notable changes to quic are recorded here. The format follows
   from them. The TLS dependency is pinned to the integration commit that
   provides the phase-safe setters; direct and transitive consumers must use the
   same TLS commit and crypto backend.
+- `Driver.Event.handshake_done` and `Driver.receivedHandshakeDone` report a
+  client's actual HANDSHAKE_DONE receipt after 1-RTT establishment.
+  `Driver.peerTransportParameters` returns the validated parameters,
+  `Driver.peerClose` preserves the peer's close code/application/frame type,
+  `Driver.streamSendState` distinguishes FIN acknowledgment from reset
+  acknowledgment, and `Driver.setPeerStreamLimit` expands peer stream credit
+  after bootstrap.
+- `Conn.Config.control_data_reserve` withholds a chosen number of connection
+  MAX_DATA bytes from non-control streams while leaving them available to the
+  selected control stream. `Conn.releaseControlDataReserve` releases the
+  reserve without any MAX_DATA update.
 - `quic-io` now sends the `version_information` transport parameter
   (RFC 9368 §3, required by RFC 9369 §4 for version 2 endpoints) with the
   connection's version as both Chosen Version and the sole Available Version.
