@@ -40,6 +40,7 @@ const protection = @import("protection.zig");
 const ReceiveStream = @import("ReceiveStream.zig");
 const Recovery = @import("Recovery.zig");
 const RecoveryDriver = @import("RecoveryDriver.zig");
+const SendStream = @import("SendStream.zig");
 const stream_id = @import("stream_id.zig");
 const StreamTable = @import("StreamTable.zig");
 const TransportParameters = @import("TransportParameters.zig");
@@ -324,7 +325,7 @@ pub const Event = union(enum) {
     stream_opened: u64,
     stream_readable: u64,
     stream_writable: u64,
-    stream_reset: struct { stream_id: u64, error_code: u64 },
+    stream_reset: struct { stream_id: u64, error_code: u64, final_size: u64 },
     stream_stopped: struct { stream_id: u64, error_code: u64 },
     stream_closed: u64,
     stream_credit: stream_id.Direction,
@@ -383,6 +384,10 @@ pub const Options = struct {
     congestion: Congestion.Algorithm = .cubic,
     pool: ?Pool,
     peer_streams: Conn.StreamLimits,
+    /// §3.5: synchronously selects the RESET_STREAM code that answers a peer's
+    /// STOP_SENDING. Null copies the peer code. The mapper runs before the
+    /// reset is stored or queued, so event draining cannot race the wire code.
+    stop_sending_mapper: ?SendStream.StopSendingMapper = null,
     /// Bytes every connection ID this driver issues via `NEW_CONNECTION_ID`
     /// begins with, so a router in front of many endpoints can pick the owner
     /// from the first bytes of a short header (RFC 9000 §5.1). Only the first
@@ -544,6 +549,7 @@ released_streams: u16,
 active_records: u16,
 opened: Conn.StreamLimits,
 pool: ?Pool,
+stop_sending_mapper: ?SendStream.StopSendingMapper,
 peer_opened: Conn.StreamLimits,
 peer_backlog: Conn.StreamLimits,
 pending_close: ?PendingClose,
@@ -625,6 +631,7 @@ pub fn init(self: *Driver, options: Options) void {
         .active_records = 0,
         .opened = Conn.StreamLimits.empty,
         .pool = options.pool,
+        .stop_sending_mapper = options.stop_sending_mapper,
         .peer_opened = Conn.StreamLimits.empty,
         .peer_backlog = options.peer_streams,
         .pending_close = null,
@@ -759,7 +766,9 @@ pub fn begin(
     assert(self.phase == .idle);
     assert(scratch.scratch.len >= initial_payload_floor);
     assert(self.cid_prefix_len == 0 or self.cid_prefix_len < config.source_connection_id.len);
-    self.conn.* = .init(config);
+    var next_config = config;
+    if (self.stop_sending_mapper) |mapper| next_config.stop_sending_mapper = mapper;
+    self.conn.* = .init(next_config);
     self.conn_initialized = true;
     self.phase = .handshaking;
     const initial_dg: u32 = if (self.pmtud.enabled)
@@ -2767,8 +2776,12 @@ fn onStreamEvent(self: *Driver, event: Conn.StreamEvent) void {
         self.events.push(.{ .stream_stopped = .{ .stream_id = event.stream_id, .error_code = code } });
     }
     if (event.reset) {
-        const code = if (entry.canRecv()) entry.recv.reset_code orelse 0 else 0;
-        self.events.push(.{ .stream_reset = .{ .stream_id = event.stream_id, .error_code = code } });
+        assert(entry.canRecv());
+        self.events.push(.{ .stream_reset = .{
+            .stream_id = event.stream_id,
+            .error_code = entry.recv.reset_code orelse unreachable,
+            .final_size = entry.recv.final_size orelse unreachable,
+        } });
     }
     if (event.readable or event.finished or event.reset) {
         self.events.push(.{ .stream_readable = event.stream_id });
@@ -3449,6 +3462,8 @@ const TestPair = struct {
     server_event_buf: [128]Event = undefined,
     /// Set before `init`: whether the server's TLS handshake has completed.
     server_confirmed: bool = true,
+    /// Set before `init`: maps a peer's STOP_SENDING code to the reset response.
+    client_stop_sending_mapper: ?SendStream.StopSendingMapper = null,
 
     const client_addr: Address = .ip4(.{ 127, 0, 0, 1 }, 40001);
     const server_addr: Address = .ip4(.{ 127, 0, 0, 1 }, 40002);
@@ -3543,6 +3558,7 @@ const TestPair = struct {
             .max_ack_delay_ms = TransportParameters.default_max_ack_delay,
             .pool = null,
             .peer_streams = .{ .bidi = 1, .uni = 0 },
+            .stop_sending_mapper = self.client_stop_sending_mapper,
         });
         self.server_driver.init(.{
             .peer = client_addr,
@@ -3670,6 +3686,228 @@ test "RFC 9001 §5.7, a server drops 1-RTT until the handshake completes" {
     const n = try pair.server_driver.readStream(sh, &buf);
     try testing.expectEqualStrings("ping", buf[0..n]);
     try testing.expect(pair.server_conn.ackOwed(.app));
+fn feedClientStopSending(pair: *TestPair, id: u64, code: u64, now: Duration) !void {
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    var payload: [16]u8 = undefined;
+    var writer: Writer = .init(&payload);
+    try frame.write(&writer, .{ .stop_sending = .{ .stream_id = id, .error_code = code } });
+    const len = try pair.server_conn.writeFrames(.app, writer.written(), &out, .data(now));
+    pair.client_driver.feed(now, TestPair.server_addr, out[0..len], &sc);
+    try testing.expect(pair.client_driver.phase != .closed);
+}
+
+fn expectClientReset(
+    pair: *TestPair,
+    id: u64,
+    code: u64,
+    final_size: u64,
+    now: Duration,
+) !void {
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    for (0..4) |_| {
+        const tx = (try pair.client_driver.pollTransmit(now, &out, &sc)) orelse break;
+        _ = try pair.server_conn.feed(
+            out[0..tx.len],
+            sc.plaintext,
+            sc.frames,
+            sc.stream_events,
+            sc.events,
+            now,
+        );
+        const entry = pair.server_conn.stream(id) orelse continue;
+        if (!entry.canRecv()) continue;
+        if (entry.recv.state != .reset_recvd) continue;
+        try testing.expectEqual(code, entry.recv.reset_code.?);
+        try testing.expectEqual(final_size, entry.recv.final_size.?);
+        return;
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn expectResetEvent(driver: *Driver, id: u64, code: u64, final_size: u64) !void {
+    while (driver.pollEvent()) |event| {
+        switch (event) {
+            .stream_reset => |received| {
+                if (received.stream_id != id) continue;
+                try testing.expectEqual(code, received.error_code);
+                try testing.expectEqual(final_size, received.final_size);
+                return;
+            },
+            else => {},
+        }
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "RFC 9000 §19.4, Driver reset events and reads surface exact final sizes" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 1_000_000_000;
+    try pair.init(5_000, 2, t0);
+    try pair.pump(t0);
+
+    const empty = try pair.client_driver.tryOpenStream(.bidi);
+    try pair.client_driver.finishSending(empty);
+    const full = try pair.client_driver.tryOpenStream(.bidi);
+    _ = try pair.client_driver.writeStream(full, "abcde");
+    try pair.pump(t0 + Recovery.ms(1));
+    const server_empty = (try pair.server_driver.acceptStream()).?;
+    const server_full = (try pair.server_driver.acceptStream()).?;
+
+    try pair.server_driver.resetSending(server_empty, 0x104);
+    try pair.pump(t0 + Recovery.ms(2));
+    try expectResetEvent(&pair.client_driver, empty.id, 0x104, 0);
+
+    _ = try pair.server_driver.writeStream(server_full, "12345");
+    try pair.pump(t0 + Recovery.ms(3));
+    try pair.server_driver.resetSending(server_full, 0x105);
+    try pair.pump(t0 + Recovery.ms(4));
+    try expectResetEvent(&pair.client_driver, full.id, 0x105, 5);
+
+    const client_empty = try pair.client_driver.heldStream(empty);
+    const empty_reset = try client_empty.recv.readReset();
+    try testing.expectEqual(@as(u64, 0x104), empty_reset.error_code);
+    try testing.expectEqual(@as(u64, 0), empty_reset.final_size);
+
+    // §4.5: an unconsumed duplicate cannot change the final size.
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    var payload: [16]u8 = undefined;
+    var writer: Writer = .init(&payload);
+    try frame.write(&writer, .{ .reset_stream = .{
+        .stream_id = full.id,
+        .error_code = 0x105,
+        .final_size = 6,
+    } });
+    const len = try pair.server_conn.writeFrames(.app, writer.written(), &out, .data(t0 + Recovery.ms(5)));
+    pair.client_driver.feed(t0 + Recovery.ms(5), TestPair.server_addr, out[0..len], &sc);
+    try testing.expectEqual(error.FinalSize, pair.client_driver.failure);
+}
+
+test "RFC 9000 §3.5, STOP_SENDING response codes are mapped before every applicable reset" {
+    const Mapper = struct {
+        const Self = @This();
+
+        calls: u32 = 0,
+        stream_id: u64 = 0,
+        peer_code: u64 = 0,
+        response_code: u64,
+
+        fn map(ctx: ?*anyopaque, id: u64, peer_code: u64) u64 {
+            const self: *Self = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            self.stream_id = id;
+            self.peer_code = peer_code;
+            return self.response_code;
+        }
+    };
+    const Case = struct {
+        state: SendStream.State,
+        peer_code: u64,
+        mapped_code: ?u64,
+        expected_code: u64,
+        final_size: u64,
+    };
+    const cases = [_]Case{
+        .{ .state = .ready, .peer_code = 0, .mapped_code = null, .expected_code = 0, .final_size = 0 },
+        .{ .state = .send, .peer_code = 5, .mapped_code = null, .expected_code = 5, .final_size = 5 },
+        .{ .state = .ready, .peer_code = 0x104, .mapped_code = 0x101, .expected_code = 0x101, .final_size = 0 },
+        .{ .state = .send, .peer_code = 0x104, .mapped_code = 0x101, .expected_code = 0x101, .final_size = 5 },
+        .{ .state = .data_sent, .peer_code = 0x104, .mapped_code = 0x105, .expected_code = 0x105, .final_size = 5 },
+    };
+
+    for (cases) |case| {
+        const pair = &test_pair;
+        pair.* = .{};
+        var mapper: Mapper = .{ .response_code = case.mapped_code orelse 0 };
+        if (case.mapped_code != null) {
+            pair.client_stop_sending_mapper = .{ .ctx = &mapper, .map = Mapper.map };
+        }
+        const t0: Duration = 2_000_000_000;
+        try pair.init(5_000, 1, t0);
+        try pair.pump(t0);
+        const held = try pair.client_driver.tryOpenStream(.bidi);
+        var sc = pair.scratch();
+        var out: [TestPair.max_dg]u8 = undefined;
+        switch (case.state) {
+            .ready => {},
+            .send, .data_sent => {
+                _ = try pair.client_driver.writeStream(held, "12345");
+                if (case.state == .data_sent) try pair.client_driver.finishSending(held);
+                _ = (try pair.client_driver.pollTransmit(t0, &out, &sc)).?;
+            },
+            else => unreachable,
+        }
+
+        try feedClientStopSending(pair, held.id, case.peer_code, t0 + Recovery.ms(1));
+        const entry = try pair.client_driver.heldStream(held);
+        try testing.expectEqual(SendStream.State.reset_sent, entry.send.state);
+        try testing.expectEqual(case.peer_code, entry.send.stop_sending_code.?);
+        try testing.expectEqual(case.expected_code, entry.send.reset_code.?);
+        if (case.mapped_code != null) {
+            try testing.expectEqual(@as(u32, 1), mapper.calls);
+            try testing.expectEqual(held.id, mapper.stream_id);
+            try testing.expectEqual(case.peer_code, mapper.peer_code);
+        }
+        try expectClientReset(pair, held.id, case.expected_code, case.final_size, t0 + Recovery.ms(2));
+    }
+}
+
+test "RFC 9000 §3.5, terminal send states neither map nor answer STOP_SENDING" {
+    const Mapper = struct {
+        const Self = @This();
+
+        calls: u32 = 0,
+
+        fn map(ctx: ?*anyopaque, _: u64, _: u64) u64 {
+            const self: *Self = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            return 0x101;
+        }
+    };
+
+    inline for (.{
+        SendStream.State.data_recvd,
+        SendStream.State.reset_sent,
+        SendStream.State.reset_recvd,
+    }) |state| {
+        const pair = &test_pair;
+        pair.* = .{};
+        var mapper: Mapper = .{};
+        pair.client_stop_sending_mapper = .{ .ctx = &mapper, .map = Mapper.map };
+        const t0: Duration = 3_000_000_000;
+        try pair.init(5_000, 1, t0);
+        try pair.pump(t0);
+        const held = try pair.client_driver.tryOpenStream(.bidi);
+        _ = try pair.client_driver.writeStream(held, "12345");
+        try pair.client_driver.finishSending(held);
+        var sc = pair.scratch();
+        var out: [TestPair.max_dg]u8 = undefined;
+        _ = (try pair.client_driver.pollTransmit(t0, &out, &sc)).?;
+        const entry = try pair.client_driver.heldStream(held);
+        switch (state) {
+            .data_recvd => try entry.send.onAck(0, 5, true),
+            .reset_sent => try pair.client_driver.resetSending(held, 9),
+            .reset_recvd => {
+                try pair.client_driver.resetSending(held, 9);
+                try entry.send.onResetAcked();
+            },
+            else => unreachable,
+        }
+        pair.client_driver.clearOweReset(held.index);
+
+        try feedClientStopSending(pair, held.id, 0x104, t0 + Recovery.ms(1));
+        try testing.expectEqual(@as(u32, 0), mapper.calls);
+        try testing.expectEqual(state, entry.send.state);
+        try testing.expect(!pair.client_slots[held.index].owe_reset);
+        try testing.expectEqual(@as(?Transmit, null), try pair.client_driver.pollTransmit(
+            t0 + Recovery.ms(2),
+            &out,
+            &sc,
+        ));
+    }
 }
 
 // RFC 9000 §10.2 — local close enters `.closing` and emits CONNECTION_CLOSE on

@@ -563,6 +563,9 @@ pub const Config = struct {
     /// carries opaquely in the handshake (§8.2). Handed to the driver once,
     /// before its first message.
     transport_parameters: []const u8 = "",
+    /// §3.5: optional application selection of the RESET_STREAM code that
+    /// answers STOP_SENDING. Null copies the peer's code.
+    stop_sending_mapper: ?SendStream.StopSendingMapper = null,
     /// Reassembly storage for the CRYPTO stream at each level (§19.6). The
     /// caller sizes it for the largest handshake it expects; a frame that would
     /// reach past what it holds is `error.NoSpace`.
@@ -926,7 +929,8 @@ pub const StreamEvent = struct {
     /// the application reads the code with `ReceiveStream.readReset`.
     reset: bool,
     /// §3.5: the peer asked this endpoint to stop sending, and the sending half
-    /// is now Reset Sent. The caller owes a RESET_STREAM with this code.
+    /// is now Reset Sent. The caller owes a RESET_STREAM. This is the peer's
+    /// code; `SendStream.reset_code` holds the selected response code.
     reset_owed: ?u64,
 
     /// Nothing changed that the application could see.
@@ -1225,6 +1229,8 @@ tls: ?seam.Driver,
 /// They are also the record of what this endpoint advertised, which the
 /// RFC 9221 DATAGRAM rule reads back out of them.
 transport_parameters: []const u8,
+/// §3.5: the application's synchronous STOP_SENDING response-code mapper.
+stop_sending_mapper: ?SendStream.StopSendingMapper,
 /// RFC 9287 §3: this endpoint advertised `grease_quic_bit`, so the peer may
 /// clear the QUIC bit and `locate` must accept it. Mirrors one field of the
 /// parameters in `transport_parameters`, which are encoded bytes and cannot be
@@ -1361,6 +1367,7 @@ pub fn init(config: Config) Conn {
         .bytes_sent = 0,
         .tls = config.tls,
         .transport_parameters = config.transport_parameters,
+        .stop_sending_mapper = config.stop_sending_mapper,
         .crypto = .{
             .init(config.crypto.initial),
             .init(config.crypto.handshake),
@@ -3610,9 +3617,9 @@ const max_streams: u64 = TransportParameters.max_stream_count;
 
 /// §19.5: the peer will not read this stream any more.
 ///
-/// The sending half is reset in place (`SendStream.onStopSending`), and the
-/// caller owes the RESET_STREAM that says so; the machine composes no frame the
-/// caller did not ask for. The report carries the code for that frame.
+/// The sending half is reset in place (`SendStream.onStopSendingMapped`), and
+/// the caller owes the RESET_STREAM that says so. The report carries the peer's
+/// code; the stream holds the application's mapped response code for the wire.
 fn onStopSending(
     self: *Conn,
     space: SpaceId,
@@ -3629,9 +3636,8 @@ fn onStopSending(
     if (receiveOnly(self, stop.stream_id)) return error.StreamState;
 
     const entry = (try self.streamForCredit(stop.stream_id)) orelse return;
-    const owed = try entry.send.onStopSending(stop.error_code);
-    // A stream already in Data Sent keeps the request for later (§3.5), and one
-    // that is already reset or terminal owes nothing.
+    const owed = try entry.send.onStopSendingMapped(stop.error_code, self.stop_sending_mapper);
+    // One that is already reset or terminal owes nothing and never calls the mapper.
     if (!owed) return;
     try noteStreamEvent(stream_events, stream_count, .{
         .stream_id = stop.stream_id,
@@ -9701,8 +9707,10 @@ test "RFC 9000 §19.4, a reset ends the receive half and the application reads t
     );
     try testing.expectEqual(@as(usize, 0), repeated.streams.len);
 
-    // The application takes the code, which is the only place it is kept.
-    try testing.expectEqual(@as(u64, 0x1234), try entry.recv.readReset());
+    // The application takes the code and the exact final size the frame carried.
+    const consumed = try entry.recv.readReset();
+    try testing.expectEqual(@as(u64, 0x1234), consumed.error_code);
+    try testing.expectEqual(@as(u64, 10), consumed.final_size);
 
     // §19.4: a send-only stream has no receive half to reset: stream 3 is the
     // server's own one-way stream.

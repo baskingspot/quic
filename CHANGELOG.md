@@ -7,6 +7,13 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- `Driver.Options.stop_sending_mapper` and `Conn.Config.stop_sending_mapper`
+  select the application error code for the `RESET_STREAM` answering a peer's
+  `STOP_SENDING` synchronously in Ready, Send, and Data Sent, before any
+  transmit. The default remains copying the peer's code (RFC 9000 §3.5).
+- `ReceiveStream.readReset` returns `ReceiveStream.Reset` with both
+  `error_code` and the exact wire `final_size`; `Driver.Event.stream_reset`
+  carries the same `final_size` alongside `stream_id` and `error_code`.
 - `quic-io` now sends the `version_information` transport parameter
   (RFC 9368 §3, required by RFC 9369 §4 for version 2 endpoints) with the
   connection's version as both Chosen Version and the sole Available Version.
