@@ -16,6 +16,14 @@ All notable changes to quic are recorded here. The format follows
 - `ReceiveStream.readReset` returns `ReceiveStream.Reset` with both
   `error_code` and the exact wire `final_size`; `Driver.Event.stream_reset`
   carries the same `final_size` alongside `stream_id` and `error_code`.
+- `quic-tls.ServerProfile` and `Config.server.profiles` select opaque
+  transport-parameter bytes and an optional verified-client-certificate policy
+  after ClientHello ALPN selection and before the server flight.
+  `handshake.Driver.ownTransportParameters` exposes the selected bytes, and
+  `Conn` and `Driver` adopt their local receive-window and stream-count limits
+  from them. The TLS dependency is pinned to the integration commit that
+  provides the phase-safe setters; direct and transitive consumers must use the
+  same TLS commit and crypto backend.
 - `quic-io` now sends the `version_information` transport parameter
   (RFC 9368 §3, required by RFC 9369 §4 for version 2 endpoints) with the
   connection's version as both Chosen Version and the sole Available Version.

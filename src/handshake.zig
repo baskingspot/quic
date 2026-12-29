@@ -125,6 +125,9 @@ pub const VTable = struct {
     /// This endpoint's `quic_transport_parameters`, before the first message
     /// leaves (§8.2). The bytes are opaque to the driver and it copies them.
     setTransportParameters: *const fn (ctx: *anyopaque, bytes: []const u8) Error!void,
+    /// This endpoint's current transport parameters, or null before they are set.
+    /// A server can replace them after ALPN selection and before its flight.
+    ownTransportParameters: *const fn (ctx: *anyopaque) ?[]const u8,
     /// The peer's transport parameters, or null until they arrive.
     peerTransportParameters: *const fn (ctx: *anyopaque) Error!?[]const u8,
     /// Whether this endpoint's TLS handshake has completed. §4.1.2 of RFC 9001
@@ -162,6 +165,10 @@ pub const Driver = struct {
 
     pub fn setTransportParameters(self: Driver, bytes: []const u8) Error!void {
         return self.vtable.setTransportParameters(self.ctx, bytes);
+    }
+
+    pub fn ownTransportParameters(self: Driver) ?[]const u8 {
+        return self.vtable.ownTransportParameters(self.ctx);
     }
 
     pub fn peerTransportParameters(self: Driver) Error!?[]const u8 {
@@ -220,6 +227,8 @@ pub const Stub = struct {
     parameters_set: bool = false,
     parameters: [128]u8 = undefined,
     parameters_len: u32 = 0,
+    /// Optional selected replacement returned by `ownTransportParameters`.
+    selected_parameters: ?[]const u8 = null,
 
     pub const vtable: VTable = .{
         .feed = feed,
@@ -227,6 +236,7 @@ pub const Stub = struct {
         .next = next,
         .secrets = secrets,
         .setTransportParameters = setTransportParameters,
+        .ownTransportParameters = ownTransportParameters,
         .peerTransportParameters = peerTransportParameters,
         .confirmed = isConfirmed,
         .alpn = alpn,
@@ -285,6 +295,13 @@ pub const Stub = struct {
         self.parameters_set = true;
     }
 
+    fn ownTransportParameters(ctx: *anyopaque) ?[]const u8 {
+        const self: *Stub = @ptrCast(@alignCast(ctx));
+        if (self.selected_parameters) |bytes| return bytes;
+        if (!self.parameters_set) return null;
+        return self.parameters[0..self.parameters_len];
+    }
+
     fn peerTransportParameters(ctx: *anyopaque) Error!?[]const u8 {
         const self: *Stub = @ptrCast(@alignCast(ctx));
         return self.peer_parameters;
@@ -322,6 +339,7 @@ test "the seam binds a driver's context and passes levels through" {
     try driver.setTransportParameters("later, and opaque");
     try testing.expect(stub.parameters_set);
     try testing.expectEqualStrings("later, and opaque", stub.parameters[0..stub.parameters_len]);
+    try testing.expectEqualStrings("later, and opaque", driver.ownTransportParameters().?);
     try testing.expectEqual(@as(?[]const u8, null), try driver.peerTransportParameters());
 
     // Inbound bytes come with their level.
@@ -346,6 +364,10 @@ test "the seam binds a driver's context and passes levels through" {
     try testing.expectEqualStrings("h3", driver.alpn().?);
     try testing.expectEqual(Suite.aes_128_gcm_sha256, driver.suite());
     try testing.expect(!driver.confirmed());
+    // A selected server profile has its own current bytes.
+    stub.selected_parameters = "selected";
+    try testing.expectEqualStrings("selected", driver.ownTransportParameters().?);
+
     // Nothing is set up for them after the first message.
     try testing.expectError(error.UnexpectedCall, driver.setTransportParameters("too late"));
 

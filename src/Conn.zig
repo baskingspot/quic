@@ -1229,6 +1229,8 @@ tls: ?seam.Driver,
 transport_parameters: []const u8,
 /// §3.5: the application's synchronous STOP_SENDING response-code mapper.
 stop_sending_mapper: ?SendStream.StopSendingMapper,
+/// Incremented when ALPN selection replaces this server's transport parameters.
+own_parameters_revision: u32,
 /// RFC 9287 §3: this endpoint advertised `grease_quic_bit`, so the peer may
 /// clear the QUIC bit and `locate` must accept it. Mirrors one field of the
 /// parameters in `transport_parameters`, which are encoded bytes and cannot be
@@ -1366,6 +1368,7 @@ pub fn init(config: Config) Conn {
         .tls = config.tls,
         .transport_parameters = config.transport_parameters,
         .stop_sending_mapper = config.stop_sending_mapper,
+        .own_parameters_revision = 0,
         .crypto = .{
             .init(config.crypto.initial),
             .init(config.crypto.handshake),
@@ -2769,6 +2772,7 @@ pub fn writeHandshake(
     // source. Asking the driver again would interleave two messages' bytes.
     const id = self.pendingCrypto() orelse blk: {
         const message = (try tls.next()) orelse return null;
+        try self.syncOwnParameters(tls);
         const level: SpaceId = switch (message.level) {
             .initial => .initial,
             .handshake => .handshake,
@@ -2791,6 +2795,43 @@ pub fn writeHandshake(
     };
 
     return self.writeCryptoChunk(id, frames, out, max_payload, now);
+}
+
+/// Adopt a server profile selected after ClientHello and before the flight.
+/// The driver's bytes are the wire record; the local windows and stream counts
+/// must match them before any application stream can open.
+fn syncOwnParameters(self: *Conn, tls: seam.Driver) Error!void {
+    const bytes = tls.ownTransportParameters() orelse return;
+    if (mem.eql(u8, bytes, self.transport_parameters)) return;
+    if (self.role != .server) return error.UnexpectedCall;
+
+    var decoded: TransportParameters = TransportParameters.empty;
+    TransportParameters.decode(bytes, .client, &decoded) catch return error.TransportParameter;
+    const source = decoded.initial_source_connection_id orelse return error.TransportParameter;
+    if (!mem.eql(u8, source, self.source_connection_id)) return error.TransportParameter;
+    if (decoded.grease_quic_bit != self.grease_quic_bit) return error.TransportParameter;
+    if (decoded.version_information) |info| {
+        if (info.chosen != self.version) return error.TransportParameter;
+    }
+
+    const receive_limit = decoded.initial_max_data orelse 0;
+    const bidi = decoded.initial_max_streams_bidi orelse 0;
+    const uni = decoded.initial_max_streams_uni orelse 0;
+    if (bidi + uni > self.streams.len) return error.NoSpace;
+    const tuned = self.receive_window.max_window != self.receive_window.window;
+    if (tuned and receive_limit > self.receive_window.max_window) return error.NoSpace;
+    assert(self.receive_window.used == 0);
+    assert(self.stream_table.count() == 0);
+
+    self.transport_parameters = bytes;
+    self.receive_window = .initTuned(
+        receive_limit,
+        if (tuned) self.receive_window.max_window else receive_limit,
+    );
+    self.streams_allowed = .{ .bidi = bidi, .uni = uni };
+    self.streams_advertised = .{ .bidi = bidi, .uni = uni };
+    self.own_parameters_revision +%= 1;
+    assert(ownParametersAgree(self));
 }
 
 /// §13.3: the level whose CRYPTO bytes are kept but not all sent. The machine
@@ -8035,6 +8076,69 @@ const AdoptionFixture = struct {
     }
 };
 
+test "RFC 9001 §8.2, selected server parameters replace local limits before the flight" {
+    const dcid = [_]u8{ 0xd0, 0xd1 };
+    const client_cid = [_]u8{ 0xc0, 0xc1 };
+    const server_cid = [_]u8{ 0x50, 0x51 };
+    var default_buffer: [128]u8 = undefined;
+    var selected_buffer: [256]u8 = undefined;
+    const default_parameters = encodeParameters(&default_buffer, .server, .{
+        .original_destination_connection_id = &dcid,
+        .initial_source_connection_id = &server_cid,
+        .initial_max_data = 128,
+        .initial_max_streams_bidi = 1,
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
+    });
+    const selected_parameters = encodeParameters(&selected_buffer, .server, .{
+        .original_destination_connection_id = &dcid,
+        .initial_source_connection_id = &server_cid,
+        .initial_max_data = 4098,
+        .initial_max_stream_data_bidi_remote = 4098,
+        .initial_max_stream_data_uni = 64,
+        .initial_max_streams_bidi = 64,
+        .initial_max_streams_uni = 3,
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
+    });
+    var stub: seam.Stub = .{
+        .outbox = &.{.{ .level = .initial, .bytes = "ServerHello" }},
+        .selected_parameters = selected_parameters,
+        .peer_parameters = identityParameters(.client, &dcid, &client_cid),
+    };
+    var loss: LossTables = .{};
+    var stream_slots: [67]StreamTable.Slot = undefined;
+    var streams: [67]Conn.Stream = @splat(Conn.Stream.empty);
+    var sent_initial: [64]u8 = undefined;
+    var server: Conn = .init(.{
+        .role = .server,
+        .loss = loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &client_cid,
+        .source_connection_id = &server_cid,
+        .tls = stub.driver(),
+        .transport_parameters = default_parameters,
+        .crypto_sent = .{ .initial = &sent_initial, .handshake = "", .app = "" },
+        .stream_slots = &stream_slots,
+        .streams = &streams,
+        .receive_limit = 128,
+        .max_streams_bidi = 1,
+    });
+    var frame_bytes: [1300]u8 = undefined;
+    var datagram: [1500]u8 = undefined;
+
+    _ = (try server.writeHandshake(&frame_bytes, &datagram, @intCast(datagram.len), 0)).?;
+    try testing.expectEqualStrings(selected_parameters, server.transport_parameters);
+    try testing.expectEqual(@as(u64, 4098), server.receive_window.limit);
+    try testing.expectEqual(@as(u64, 4098), server.receive_window.window);
+    try testing.expectEqual(@as(u64, 64), server.streams_allowed.bidi);
+    try testing.expectEqual(@as(u64, 3), server.streams_allowed.uni);
+    try testing.expectEqual(@as(u64, 64), server.streams_advertised.bidi);
+    try testing.expectEqual(@as(u64, 3), server.streams_advertised.uni);
+    try testing.expectEqual(@as(u32, 1), server.own_parameters_revision);
+    try testing.expect(ownParametersAgree(&server));
+}
+
 test "RFC 9000 §7.4, the server's initial_max_data bounds the client's first STREAM frame" {
     var buffer: [128]u8 = undefined;
     var fixture: AdoptionFixture = .init(AdoptionFixture.serverParameters(&buffer, .{
@@ -12870,6 +12974,7 @@ test "RFC 9001 §4.9.2, installSpaces does not re-install discarded Handshake ke
                 .ctx = self,
                 .vtable = &.{
                     .setTransportParameters = setTp,
+                    .ownTransportParameters = ownTp,
                     .peerTransportParameters = peerTp,
                     .feed = feedFn,
                     .next = nextFn,
@@ -12885,6 +12990,10 @@ test "RFC 9001 §4.9.2, installSpaces does not re-install discarded Handshake ke
         fn setTp(ctx: *anyopaque, bytes: []const u8) seam.Error!void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             return self.inner.driver().setTransportParameters(bytes);
+        }
+        fn ownTp(ctx: *anyopaque) ?[]const u8 {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            return self.inner.driver().ownTransportParameters();
         }
         fn peerTp(ctx: *anyopaque) seam.Error!?[]const u8 {
             const self: *Self = @ptrCast(@alignCast(ctx));

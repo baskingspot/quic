@@ -70,6 +70,15 @@ pub const NamedGroup = tls.kex.NamedGroup;
 /// Optional NSS Key Log callback (`SSLKEYLOGFILE` format for Wireshark).
 pub const KeyLog = tls.traffic_secrets.KeyLog;
 
+/// One ALPN's server-side handshake profile. The transport parameters are
+/// opaque to TLS and replace the default bytes before the server flight.
+/// A non-null client policy requires a verified client certificate.
+pub const ServerProfile = struct {
+    alpn: []const u8,
+    transport_parameters: []const u8,
+    client_policy: ?tls.certificate.Policy = null,
+};
+
 /// What each role has to be told. A client must have a verification policy —
 /// there is no default, so no caller can compile a handshake that verifies
 /// nothing by omission — and a server must have credentials, because a
@@ -100,8 +109,12 @@ pub const Config = union(Role) {
         credentials: Credentials,
         alpn: []const []const u8 = &.{},
         /// Asks the client for a certificate under this policy. Null means the
-        /// server never asks.
+        /// server never asks. Ignored when `profiles` is non-empty.
         client_policy: ?tls.certificate.Policy = null,
+        /// Per-ALPN transport parameters and client-auth policy, applied after
+        /// ClientHello selection and before ServerHello. Every selected ALPN
+        /// must have a profile when this is non-empty. Borrowed for the driver life.
+        profiles: []const ServerProfile = &.{},
         /// RFC 10024 hybrid groups accepted in server preference order.
         /// Empty disables hybrid negotiation (default).
         hybrid_groups: []const NamedGroup = &.{},
@@ -642,6 +655,8 @@ pub const Tls = struct {
     /// keeps alive for the driver's lifetime, as the core's ALPN slices are.
     server_name: ?[]const u8,
     offer_alpn: []const []const u8,
+    /// Per-ALPN server profiles, borrowed from `Config` for the driver's life.
+    server_profiles: []const ServerProfile,
     /// The 32 fresh bytes this handshake's ClientHello or ServerHello carries
     /// (RFC 8446 §4.1.2). The caller owns entropy the way it owns the clock:
     /// the platform CSPRNG is I/O, so it is read outside this package. The same
@@ -734,6 +749,7 @@ pub const Tls = struct {
             .our_extra = undefined,
             .server_name = null,
             .offer_alpn = &.{},
+            .server_profiles = &.{},
             .server_hello = storage.server_hello,
             .extension_sink = storage.extension_sink,
             .random = random,
@@ -816,7 +832,10 @@ pub const Tls = struct {
                     try server.supportHybrid(server_config.hybrid_groups);
                 }
                 server.classical_groups = server_config.classical_groups;
-                if (server_config.client_policy) |policy| server.requireClientCertificate(policy);
+                if (server_config.profiles.len == 0) {
+                    if (server_config.client_policy) |policy| try server.requireClientCertificate(policy);
+                }
+                self.server_profiles = server_config.profiles;
                 self.credentials = server_config.credentials;
                 // A flight that does not fit is a caller bug with no partial
                 // retry, so it is refused before the handshake starts rather
@@ -844,6 +863,12 @@ pub const Tls = struct {
     /// The seam's view of this driver, which the machine holds in `Conn.tls`.
     pub fn driver(self: *Tls) seam.Driver {
         return .{ .ctx = self, .vtable = &vtable };
+    }
+
+    /// This endpoint's current transport parameters. A server profile can
+    /// replace them after ClientHello and before the server flight.
+    pub fn ownTransportParameters(self: *const Tls) []const u8 {
+        return self.our_parameters[0..self.our_parameters_len];
     }
 
     /// The peer's transport parameters, or null until the extension that
@@ -917,6 +942,7 @@ pub const Tls = struct {
         .next = nextMessage,
         .secrets = secretsReported,
         .setTransportParameters = setParameters,
+        .ownTransportParameters = ownParameters,
         .peerTransportParameters = peerParameters,
         .confirmed = isConfirmed,
         .alpn = alpnReported,
@@ -1023,6 +1049,10 @@ pub const Tls = struct {
         // The contract: they must be here before the first message leaves,
         // because they are inside it.
         if (self.first_composed) return error.UnexpectedCall;
+        return self.storeParameters(bytes);
+    }
+
+    fn storeParameters(self: *Tls, bytes: []const u8) seam.Error!void {
         if (bytes.len > self.our_parameters.len) return error.NoSpace;
         @memcpy(self.our_parameters[0..bytes.len], bytes);
         self.our_parameters_len = @intCast(bytes.len);
@@ -1031,6 +1061,11 @@ pub const Tls = struct {
             .data = self.our_parameters[0..bytes.len],
         };
         if (self.engine == .server) self.engine.server.sendExtensions(&self.our_extra);
+    }
+
+    fn ownParameters(ctx: *anyopaque) ?[]const u8 {
+        const self: *Tls = @ptrCast(@alignCast(ctx));
+        return self.ownTransportParameters();
     }
 
     fn peerParameters(ctx: *anyopaque) seam.Error!?[]const u8 {
@@ -1230,12 +1265,27 @@ pub const Tls = struct {
         // The client's parameters borrow the ClientHello, which is about to be
         // dropped from the reassembly buffer.
         try self.capturePeer();
+        try self.applyServerProfile(server);
         _ = try server.sendServerHello(
             .init(self.random),
             parsed.legacy_session_id,
             self.server_hello,
         );
         try server.sendFlight(self.credentials.?, null, self.out);
+    }
+
+    fn applyServerProfile(self: *Tls, server: *core.Server) anyerror!void {
+        if (self.server_profiles.len == 0) return;
+        const selected = server.selectedAlpn() orelse return error.NoApplicationProtocol;
+        for (self.server_profiles) |profile| {
+            if (!std.mem.eql(u8, selected, profile.alpn)) continue;
+            try self.storeParameters(profile.transport_parameters);
+            if (profile.client_policy) |policy| try server.requireClientCertificate(policy);
+            return;
+        }
+        // A configured ALPN without a profile fails closed rather than
+        // silently inheriting another profile's client-auth policy.
+        return error.NoApplicationProtocol;
     }
 
     fn fail(self: *Tls, err: anyerror) seam.Error {
@@ -1517,6 +1567,79 @@ fn transportPair(client: *TransportStorage, server: *TransportStorage) !Transpor
     return .{ .server = server_driver, .hello = @constCast(hello.bytes) };
 }
 
+const profile_limits: Limits = .{
+    .chain = fixture.certificate_der,
+    .alpn = 32,
+    .parameters = 64,
+};
+
+fn checkServerProfile(
+    alpn: []const u8,
+    with_certificate: bool,
+    expected_parameters: []const u8,
+    expected_alert: ?u64,
+    profiles: []const ServerProfile,
+) !void {
+    var client: Storage(profile_limits) = undefined;
+    var server: Storage(profile_limits) = undefined;
+    client.init();
+    server.init();
+    defer client.deinit();
+    defer server.deinit();
+
+    const insecure: Trust = .insecure;
+    const client_credentials = if (with_certificate)
+        try client.credentials(fixture.certificate, fixture.key)
+    else
+        null;
+    const client_driver = try client.start(.{ .client = .{
+        .policy = insecure.policy(),
+        .alpn = &.{alpn},
+        .credentials = client_credentials,
+    } }, @splat(0x11));
+    const server_driver = try server.start(.{ .server = .{
+        .credentials = try server.credentials(fixture.certificate, fixture.key),
+        .alpn = &.{ "service-mux-01", "postgresql-quic-02" },
+        .profiles = profiles,
+    } }, @splat(0x22));
+    try client_driver.setTransportParameters("client");
+    try server_driver.setTransportParameters("default");
+
+    if (expected_alert) |alert| {
+        try testing.expectError(error.HandshakeFailed, exchange(client_driver, server_driver));
+        try testing.expectEqual(alert, server_driver.errorCode());
+        return;
+    }
+    try exchange(client_driver, server_driver);
+    try testing.expect(client.fixed.engine.done());
+    try testing.expect(server.fixed.engine.done());
+    try testing.expectEqualStrings(alpn, server.fixed.engine.selectedAlpn().?);
+    try testing.expectEqualStrings(expected_parameters, client.fixed.engine.peerTransportParameters().?);
+    try testing.expectEqualStrings(expected_parameters, server_driver.ownTransportParameters().?);
+}
+
+test "RFC 9001 §8.2, ALPN selects parameters and client authentication before the server flight" {
+    const insecure: Trust = .insecure;
+    const profiles = [_]ServerProfile{
+        .{
+            .alpn = "service-mux-01",
+            .transport_parameters = "service-parameters",
+            .client_policy = insecure.policy(),
+        },
+        .{
+            .alpn = "postgresql-quic-02",
+            .transport_parameters = "postgres-parameters",
+        },
+    };
+    const certificate_required = crypto_error + @backingInt(tls.alert.Description.certificate_required);
+    const no_application_protocol = crypto_error + @backingInt(tls.alert.Description.no_application_protocol);
+
+    try checkServerProfile("service-mux-01", false, "", certificate_required, &profiles);
+    try checkServerProfile("service-mux-01", true, "service-parameters", null, &profiles);
+    try checkServerProfile("postgresql-quic-02", false, "postgres-parameters", null, &profiles);
+    try checkServerProfile("http/1.1", false, "", no_application_protocol, &profiles);
+}
+
 // RFC 9001 §8.2 - a server that receives a ClientHello without the
 // quic_transport_parameters extension closes with missing_extension, 0x016d.
 // The draft extension does not satisfy the requirement, and an extension that
@@ -1773,7 +1896,7 @@ test "the flight Flight.lengths allows for bounds the core's flightBufferLen" {
     var slots: [output_slots]tls.level.Output = undefined;
     var server: core.Server = .init(&slots);
     defer server.deinit();
-    server.requireClientCertificate(.init);
+    try server.requireClientCertificate(.init);
     // RFC 9001 §8.2: the transport parameters ride in the EncryptedExtensions.
     const parameters: [limits.parameters]u8 = @splat(0);
     const extra = [_]tls.extension_type.ExtraExtension{

@@ -139,7 +139,10 @@ pub fn build(b: *std.Build) void {
             .root_source_file = dependency.path("tests/fixtures/server.key"),
         });
         const driver_tests = b.addTest(.{ .root_module = driver_test_mod });
-        test_step.dependOn(&b.addRunArtifact(driver_tests).step);
+        const run_driver_tests = b.addRunArtifact(driver_tests);
+        test_step.dependOn(&run_driver_tests.step);
+        const driver_test_step = b.step("test-tls-driver", "Run the quic-tls driver tests");
+        driver_test_step.dependOn(&run_driver_tests.step);
 
         // The I/O shell over `std.Io`: a socket, a receive that waits, and a
         // flush that sends what the machine owes, with the handshake built

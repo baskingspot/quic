@@ -552,6 +552,7 @@ pool: ?Pool,
 stop_sending_mapper: ?SendStream.StopSendingMapper,
 peer_opened: Conn.StreamLimits,
 peer_backlog: Conn.StreamLimits,
+own_parameters_revision: u32,
 pending_close: ?PendingClose,
 pending_replay: ?PendingReplay,
 pending_probe: ?PendingProbe,
@@ -634,6 +635,7 @@ pub fn init(self: *Driver, options: Options) void {
         .stop_sending_mapper = options.stop_sending_mapper,
         .peer_opened = Conn.StreamLimits.empty,
         .peer_backlog = options.peer_streams,
+        .own_parameters_revision = 0,
         .pending_close = null,
         .pending_replay = null,
         .pending_probe = null,
@@ -713,6 +715,7 @@ pub fn reset(self: *Driver, loss: Conn.Loss) void {
     self.active_records = 0;
     self.opened = Conn.StreamLimits.empty;
     self.peer_opened = Conn.StreamLimits.empty;
+    self.own_parameters_revision = 0;
     self.pending_close = null;
     self.pending_replay = null;
     self.pending_probe = null;
@@ -771,6 +774,7 @@ pub fn begin(
     self.conn.* = .init(next_config);
     self.conn_initialized = true;
     self.phase = .handshaking;
+    self.own_parameters_revision = 0;
     const initial_dg: u32 = if (self.pmtud.enabled)
         @min(self.storage.max_datagram, Defaults.standard_datagram)
     else
@@ -1199,6 +1203,7 @@ pub fn pollTransmit(
 
     if (self.phase == .idle or self.phase == .closed) return null;
     if (self.phase == .closing) return self.emitPendingClose(now, buf, scratch);
+    self.syncOwnParameters();
 
     if (self.pollPathPacket(now, buf, scratch) catch |err| {
         self.fail(err);
@@ -2174,6 +2179,12 @@ fn pollAppStreamProbe(
         error.NoSpace => null,
         else => return err,
     };
+}
+
+fn syncOwnParameters(self: *Driver) void {
+    if (self.own_parameters_revision == self.conn.own_parameters_revision) return;
+    self.own_parameters_revision = self.conn.own_parameters_revision;
+    self.peer_backlog = self.conn.streams_advertised;
 }
 
 fn pollControl(
@@ -3877,6 +3888,43 @@ test "RFC 9000 §3.5, terminal send states neither map nor answer STOP_SENDING" 
             &sc,
         ));
     }
+}
+
+test "RFC 9001 §8.2, Driver adopts selected ALPN parameters on both sides" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 4_000_000_000;
+    try pair.init(5_000, 1, t0);
+
+    var parameter_bytes: [256]u8 = undefined;
+    var writer: Writer = .init(&parameter_bytes);
+    try TransportParameters.encode(&writer, .{
+        .original_destination_connection_id = &pair.orig_dcid,
+        .initial_source_connection_id = &pair.server_cid,
+        .initial_max_data = 4098,
+        .initial_max_stream_data_bidi_remote = 4098,
+        .initial_max_stream_data_uni = 64,
+        .initial_max_streams_bidi = 2,
+        .initial_max_streams_uni = 3,
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
+    }, .server);
+    const selected = writer.written();
+    pair.server_stub.selected_parameters = selected;
+    pair.server_stub.outbox = &.{.{ .level = .initial, .bytes = "ServerHello" }};
+    pair.client_stub.peer_parameters = selected;
+
+    try pair.pump(t0);
+    try testing.expectEqual(@as(u64, 4098), pair.server_conn.receive_window.limit);
+    try testing.expectEqual(@as(u64, 2), pair.server_conn.streams_allowed.bidi);
+    try testing.expectEqual(@as(u64, 3), pair.server_conn.streams_allowed.uni);
+    try testing.expectEqual(@as(u64, 2), pair.server_driver.peer_backlog.bidi);
+    try testing.expectEqual(@as(u64, 3), pair.server_driver.peer_backlog.uni);
+    try testing.expectEqual(@as(u64, 4098), pair.client_conn.peer.?.max_data);
+    try testing.expectEqual(@as(u64, 4098), pair.client_conn.peer.?.stream_data.bidi_remote);
+    try testing.expectEqual(@as(u64, 64), pair.client_conn.peer.?.stream_data.uni);
+    try testing.expectEqual(@as(u64, 2), pair.client_conn.peer.?.max_streams.bidi);
+    try testing.expectEqual(@as(u64, 3), pair.client_conn.peer.?.max_streams.uni);
 }
 
 // RFC 9000 §10.2 — local close enters `.closing` and emits CONNECTION_CLOSE on
