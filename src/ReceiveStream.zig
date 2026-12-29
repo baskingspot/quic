@@ -47,6 +47,14 @@ pub const Error = error{
     TooManyGaps,
 };
 
+/// The application-visible contents of a RESET_STREAM (§19.4).
+pub const Reset = struct {
+    error_code: u64,
+    /// The exact final size from the wire, which is also the stream's
+    /// flow-control charge (§4.5).
+    final_size: u64,
+};
+
 /// What happened to a STREAM frame's payload.
 pub const Stored = enum {
     /// The bytes are in the ring.
@@ -434,10 +442,13 @@ pub fn readInto(self: *ReceiveStream, dest: []u8) Error!usize {
 }
 
 /// §3.2: once the application has consumed a reset, the stream is done.
-pub fn readReset(self: *ReceiveStream) Error!u64 {
+pub fn readReset(self: *ReceiveStream) Error!Reset {
     if (self.state != .reset_recvd) return error.StreamState;
     self.state = .reset_read;
-    return self.reset_code orelse 0;
+    return .{
+        .error_code = self.reset_code orelse unreachable,
+        .final_size = self.final_size orelse unreachable,
+    };
 }
 
 fn settleRead(self: *ReceiveStream) void {
@@ -578,7 +589,9 @@ test "RFC 9000 §3.2, a reset ends the stream and the application collects the c
     var out: [8]u8 = undefined;
     try testing.expectError(error.StreamState, stream.readInto(&out));
 
-    try testing.expectEqual(@as(u64, 0x42), try stream.readReset());
+    const reset = try stream.readReset();
+    try testing.expectEqual(@as(u64, 0x42), reset.error_code);
+    try testing.expectEqual(@as(u64, 3), reset.final_size);
     try testing.expectEqual(State.reset_read, stream.state);
     try testing.expect(stream.isTerminal());
 
@@ -725,7 +738,7 @@ test "RFC 9000 §3.2, every operation in every receiving state" {
             var stream = inState(state, &ring);
             const result = stream.readReset();
             switch (state) {
-                .reset_recvd => try testing.expectEqual(@as(u64, 1), try result),
+                .reset_recvd => try testing.expectEqual(Reset{ .error_code = 1, .final_size = 2 }, try result),
                 else => try testing.expectError(error.StreamState, result),
             }
         }

@@ -49,6 +49,14 @@ pub const Error = error{
     OutOfBounds,
 };
 
+/// Selects the application error code for the RESET_STREAM that answers a
+/// STOP_SENDING. The synchronous call closes the feed/event/transmit race: no
+/// default peer code can reach the wire before the application has answered.
+pub const StopSendingMapper = struct {
+    ctx: ?*anyopaque,
+    map: *const fn (ctx: ?*anyopaque, stream_id: u64, peer_code: u64) u64,
+};
+
 /// One run of bytes to put in a STREAM frame.
 pub const Segment = struct {
     offset: u64,
@@ -628,13 +636,28 @@ pub fn onResetAcked(self: *SendStream) Error!void {
     self.state = .reset_recvd;
 }
 
-/// §3.5: the peer asked us to stop. Returns whether a RESET_STREAM must be sent
-/// now: it must in Ready or Send, and may be deferred in Data Sent.
+/// §3.5: the peer asked us to stop. Returns whether a RESET_STREAM must be sent.
+/// The default response copies the peer's code, as existing callers expect.
 pub fn onStopSending(self: *SendStream, error_code: u64) Error!bool {
+    return self.onStopSendingMapped(error_code, null);
+}
+
+/// §3.5: answer with the application's mapped code in Ready, Send, or Data Sent.
+/// Data Sent may defer the reset, but sending it immediately is legal and lets
+/// the caller's code selection apply uniformly. Terminal and already-reset
+/// streams neither invoke the mapper nor queue another reset.
+pub fn onStopSendingMapped(
+    self: *SendStream,
+    peer_code: u64,
+    mapper: ?StopSendingMapper,
+) Error!bool {
     if (self.isTerminal() or self.state == .reset_sent) return false;
-    self.stop_sending_code = error_code;
-    if (self.state == .data_sent) return false;
-    try self.reset(error_code);
+    const response_code = if (mapper) |selected|
+        selected.map(selected.ctx, self.id, peer_code)
+    else
+        peer_code;
+    self.stop_sending_code = peer_code;
+    try self.reset(response_code);
     return true;
 }
 
@@ -899,14 +922,15 @@ test "RFC 9000 §3.5, STOP_SENDING demands a reset while data is still sendable"
     try testing.expectEqual(State.reset_sent, stream.state);
     try testing.expectEqual(@as(?u64, 0x99), stream.reset_code);
 
-    // In Data Sent it may be deferred: the answer is false and the state stands.
+    // Data Sent may defer the reset, but this sender answers immediately.
     var finished: SendStream = .init(0, &buffer, 1000);
     try finished.write("ab");
     try finished.finish();
     _ = finished.nextSegment(2).?;
     try testing.expectEqual(State.data_sent, finished.state);
-    try testing.expect(!try finished.onStopSending(0x10));
-    try testing.expectEqual(State.data_sent, finished.state);
+    try testing.expect(try finished.onStopSending(0x10));
+    try testing.expectEqual(State.reset_sent, finished.state);
+    try testing.expectEqual(@as(?u64, 0x10), finished.reset_code);
 }
 
 /// A stream in the given state, over the caller's buffer.
@@ -996,14 +1020,14 @@ test "RFC 9000 §3.1, every operation in every sending state" {
             }
         }
 
-        // onStopSending: a demand for a reset in the live states, a deferral in
-        // Data Sent, and nothing at all once the stream is over.
+        // onStopSending: a demand for a reset in the live states, and nothing
+        // at all once the stream is over or already reset.
         {
             var stream = inState(state, &buffer);
             const must_reset = try stream.onStopSending(5);
             switch (state) {
-                .ready, .send => try testing.expect(must_reset),
-                .data_sent, .reset_sent, .reset_recvd, .data_recvd => try testing.expect(!must_reset),
+                .ready, .send, .data_sent => try testing.expect(must_reset),
+                .reset_sent, .reset_recvd, .data_recvd => try testing.expect(!must_reset),
             }
         }
     }
