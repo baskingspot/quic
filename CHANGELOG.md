@@ -7,6 +7,11 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- `quic-io` now sends the `version_information` transport parameter
+  (RFC 9368 §3, required by RFC 9369 §4 for version 2 endpoints) with the
+  connection's version as both Chosen Version and the sole Available Version.
+  The server takes the version from the client's first Initial, and
+  `Endpoint.Connect.version` selects the client's version (default version 1).
 - Bound the sender task's work per turn in `quic-io`: `Core.turn` and
   `flushDirect` stop after 64 datagrams and yield the reactor, so a large sent
   table or congestion window cannot let one fiber encrypt and send a

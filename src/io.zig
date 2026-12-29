@@ -187,6 +187,15 @@ fn coinFrom(byte: u8) bool {
     return byte & 0x01 != 0;
 }
 
+/// RFC 9368 §3 and RFC 9369 §4: the version_information this endpoint
+/// advertises for the connection it speaks. The Available Versions list is the
+/// Chosen Version alone until compatible negotiation exists, which §2.3 says
+/// disables it.
+fn versionInformationFor(wire: quic.packet.Version, bytes: *[4]u8) TransportParameters.VersionInformation {
+    mem.writeInt(u32, bytes[0..4], @backingInt(wire), .big);
+    return .{ .chosen = wire, .available = bytes[0..4] };
+}
+
 pub fn Sizing(comptime limits_given: SizingLimits) type {
     comptime {
         assert(limits_given.connections > 0);
@@ -547,6 +556,8 @@ pub fn Endpoint(comptime S: type) type {
             server_name: ?[]const u8 = null,
             /// The protocols offered, in order; the server picks. Borrowed.
             alpn: []const []const u8 = &.{},
+            /// The QUIC version this client attempt speaks (RFC 9369).
+            version: quic.packet.Version = .v1,
             /// There is no default: a client states whether it verifies.
             trust: Trust,
             /// RFC 10024 hybrid key-exchange policy. Defaults to `.empty` so
@@ -753,11 +764,16 @@ pub fn Endpoint(comptime S: type) type {
             io.random(storage.own_id);
 
             var parameters = self.parameters;
+            var version_bytes: [4]u8 = undefined;
+            if (parameters.version_information == null) {
+                parameters.version_information = versionInformationFor(config.version, &version_bytes);
+            }
             parameters.initial_source_connection_id = storage.own_id;
             var config_conn = self.machine(
                 index,
                 Conn.clientConfig(storage.original_id, storage.own_id, sizing.loss(index)),
             );
+            config_conn.version = config.version;
             config_conn.connection_id_storage = storage.adopted_id;
             config_conn.retry_storage = storage.retry_storage;
             config_conn.transport_parameters = try self.encode(index, parameters, .client);
@@ -1109,6 +1125,10 @@ pub fn Endpoint(comptime S: type) type {
             const storage = &core.storage;
             io.random(storage.own_id);
             var parameters = self.parameters;
+            var version_bytes: [4]u8 = undefined;
+            if (parameters.version_information == null) {
+                parameters.version_information = versionInformationFor(opening.version, &version_bytes);
+            }
             parameters.original_destination_connection_id = opening.destination_connection_id;
             parameters.initial_source_connection_id = storage.own_id;
             var config = self.machine(index, opening.serverConfig(storage.own_id, sizing.loss(index)));
@@ -2387,6 +2407,79 @@ test "a socket receive failure ends the sender task and leaves no tasks pending"
     // A failed socket stays failed and does not spawn a second pair of tasks.
     try testing.expectError(error.NetworkDown, endpoint.accept(io));
     try testing.expectEqual(@as(?*anyopaque, null), endpoint.socket.group.token.load(.acquire));
+}
+
+var version_server_endpoint: Endpoint(Sizing(.{})) = undefined;
+var version_client_endpoint: Endpoint(Sizing(.{})) = undefined;
+
+test "RFC 9369 §4, quic-io sends version_information for both roles" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var address: IpAddress = undefined;
+    const server_socket = bound: {
+        var port: u16 = 47951;
+        while (port < 48001) : (port += 1) {
+            address = .{ .ip4 = .loopback(port) };
+            break :bound address.bind(io, .{ .mode = .dgram, .protocol = .udp }) catch continue;
+        }
+        return error.NoFreePort;
+    };
+    const alpn = "t";
+    try version_server_endpoint.listen(testing.allocator, .{
+        .io = io,
+        .socket = server_socket,
+        .certificate = test_certificate,
+        .key = test_key,
+        .alpn = &.{alpn},
+    });
+    defer version_server_endpoint.deinit(io);
+
+    var accepting = try io.concurrent(Endpoint(Sizing(.{})).accept, .{ &version_server_endpoint, io });
+    const local: IpAddress = .{ .ip4 = .loopback(0) };
+    const parameters: TransportParameters = .{
+        .max_idle_timeout = 2000,
+        .disable_active_migration = false,
+        .grease_quic_bit = false,
+    };
+    const client_conn = try version_client_endpoint.connect(testing.allocator, .{
+        .io = io,
+        .socket = try local.bind(io, .{ .mode = .dgram }),
+        .peer = address,
+        .server_name = "localhost",
+        .alpn = &.{alpn},
+        .trust = .insecure,
+        .version = .v2,
+        .parameters = parameters,
+    });
+    defer version_client_endpoint.deinit(io);
+    const server_conn = try accepting.await(io);
+
+    var client_decoded: TransportParameters = TransportParameters.empty;
+    try TransportParameters.decode(
+        version_client_endpoint.cores[0].conn.transport_parameters,
+        .server,
+        &client_decoded,
+    );
+    const client_info = client_decoded.version_information.?;
+    try testing.expectEqual(quic.packet.Version.v2, client_info.chosen);
+    try testing.expectEqual(@as(u32, 1), client_info.count());
+    try testing.expectEqual(quic.packet.Version.v2, client_info.at(0));
+
+    var server_decoded: TransportParameters = TransportParameters.empty;
+    try TransportParameters.decode(
+        version_server_endpoint.cores[0].conn.transport_parameters,
+        .client,
+        &server_decoded,
+    );
+    const server_info = server_decoded.version_information.?;
+    try testing.expectEqual(quic.packet.Version.v2, server_info.chosen);
+    try testing.expectEqual(@as(u32, 1), server_info.count());
+    try testing.expectEqual(quic.packet.Version.v2, server_info.at(0));
+
+    client_conn.close(io);
+    server_conn.close(io);
 }
 
 var gen_server_endpoint: Endpoint(Sizing(.{})) = undefined;
