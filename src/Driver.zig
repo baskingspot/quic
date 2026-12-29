@@ -475,6 +475,35 @@ const EventQueue = struct {
     }
 };
 
+const PmtudEvidence = struct {
+    time_sent: Duration = 0,
+    packet_number: u64 = 0,
+    sent_bytes: u32 = 0,
+
+    fn init(pkt: Recovery.SentPacket) PmtudEvidence {
+        return .{
+            .time_sent = pkt.time_sent,
+            .packet_number = pkt.packet_number,
+            .sent_bytes = pkt.sent_bytes,
+        };
+    }
+
+    fn newerThan(self: PmtudEvidence, other: PmtudEvidence) bool {
+        if (self.time_sent != other.time_sent) return self.time_sent > other.time_sent;
+        return self.packet_number > other.packet_number;
+    }
+
+    /// Whether this acknowledged delivery also proves the lost packet's size
+    /// was deliverable at an earlier point in the send order.
+    fn covers(self: PmtudEvidence, lost: PmtudEvidence) bool {
+        if (self.sent_bytes < lost.sent_bytes) return false;
+        return !lost.newerThan(self);
+    }
+};
+
+/// Two probe sizes, an intermediate size, and the observed 8909-byte wire size.
+const pmtud_evidence_capacity = 4;
+
 const Pmtud = struct {
     enabled: bool = false,
     max_size: u32 = Defaults.standard_datagram,
@@ -486,6 +515,15 @@ const Pmtud = struct {
     blackhole_ptos: u8 = 0,
     oversized_loss_epochs: u8 = 0,
     oversized_loss_epoch_end: Duration = 0,
+    /// Actual oversized ACKs. Newer equal/larger packets prune dominated entries;
+    /// a full table evicts the oldest rather than merging size with another time.
+    acked_oversized: [pmtud_evidence_capacity]PmtudEvidence = undefined,
+    acked_oversized_len: u8 = 0,
+    lost_oversized: [pmtud_evidence_capacity]PmtudEvidence = undefined,
+    lost_oversized_len: u8 = 0,
+    /// Independent bounds over evicted losses, never a synthetic packet.
+    evicted_oversized: PmtudEvidence = .{},
+    evicted_loss_bytes_max: u32 = 0,
     raise_at: ?Duration = null,
     done: bool = false,
 
@@ -495,6 +533,114 @@ const Pmtud = struct {
             .max_size = max_datagram,
             .done = !enabled or max_datagram <= Defaults.standard_datagram,
         };
+    }
+
+    fn clearOversizedLosses(self: *Pmtud) void {
+        self.oversized_loss_epochs = 0;
+        self.oversized_loss_epoch_end = 0;
+        self.lost_oversized_len = 0;
+        self.evicted_oversized = .{};
+        self.evicted_loss_bytes_max = 0;
+    }
+
+    fn resetEvidence(self: *Pmtud) void {
+        self.blackhole_ptos = 0;
+        self.clearOversizedLosses();
+        self.acked_oversized_len = 0;
+    }
+
+    fn covers(self: *const Pmtud, lost: PmtudEvidence, bytes_min: u32) bool {
+        for (self.acked_oversized[0..self.acked_oversized_len]) |evidence| {
+            if (evidence.sent_bytes < bytes_min) continue;
+            if (evidence.covers(lost)) return true;
+        }
+        return false;
+    }
+
+    fn noteEvicted(self: *Pmtud, evidence: PmtudEvidence) void {
+        self.evicted_loss_bytes_max = @max(self.evicted_loss_bytes_max, evidence.sent_bytes);
+        if (evidence.newerThan(self.evicted_oversized)) self.evicted_oversized = evidence;
+    }
+
+    fn noteLost(self: *Pmtud, evidence: PmtudEvidence) void {
+        const current = self.lost_oversized[0..self.lost_oversized_len];
+        for (current) |existing| {
+            if (existing.sent_bytes >= evidence.sent_bytes) {
+                if (!evidence.newerThan(existing)) return;
+            }
+        }
+
+        var kept: usize = 0;
+        for (current) |existing| {
+            if (evidence.sent_bytes >= existing.sent_bytes) {
+                if (evidence.newerThan(existing)) continue;
+            }
+            self.lost_oversized[kept] = existing;
+            kept += 1;
+        }
+        self.lost_oversized_len = @intCast(kept);
+        if (kept < pmtud_evidence_capacity) {
+            self.lost_oversized[kept] = evidence;
+            self.lost_oversized_len += 1;
+            return;
+        }
+
+        var oldest: usize = 0;
+        for (self.lost_oversized[1..], 1..) |existing, index| {
+            if (self.lost_oversized[oldest].newerThan(existing)) oldest = index;
+        }
+        if (!evidence.newerThan(self.lost_oversized[oldest])) {
+            self.noteEvicted(evidence);
+            return;
+        }
+        self.noteEvicted(self.lost_oversized[oldest]);
+        self.lost_oversized[oldest] = evidence;
+    }
+
+    fn coverLosses(self: *Pmtud, evidence: PmtudEvidence) void {
+        var kept: usize = 0;
+        for (self.lost_oversized[0..self.lost_oversized_len]) |lost| {
+            if (evidence.covers(lost)) continue;
+            self.lost_oversized[kept] = lost;
+            kept += 1;
+        }
+        self.lost_oversized_len = @intCast(kept);
+        if (self.evicted_loss_bytes_max == 0) return;
+        if (evidence.sent_bytes < self.evicted_loss_bytes_max) return;
+        if (self.evicted_oversized.newerThan(evidence)) return;
+        self.evicted_oversized = .{};
+        self.evicted_loss_bytes_max = 0;
+    }
+
+    fn noteAcked(self: *Pmtud, evidence: PmtudEvidence) void {
+        const current = self.acked_oversized[0..self.acked_oversized_len];
+        for (current) |existing| {
+            if (existing.sent_bytes >= evidence.sent_bytes) {
+                if (!evidence.newerThan(existing)) return;
+            }
+        }
+
+        var kept: usize = 0;
+        for (current) |existing| {
+            if (evidence.sent_bytes >= existing.sent_bytes) {
+                if (evidence.newerThan(existing)) continue;
+            }
+            self.acked_oversized[kept] = existing;
+            kept += 1;
+        }
+        self.acked_oversized_len = @intCast(kept);
+        if (kept < pmtud_evidence_capacity) {
+            self.acked_oversized[kept] = evidence;
+            self.acked_oversized_len += 1;
+            return;
+        }
+
+        var oldest: usize = 0;
+        for (self.acked_oversized[1..], 1..) |existing, index| {
+            if (self.acked_oversized[oldest].newerThan(existing)) oldest = index;
+        }
+        if (!evidence.newerThan(self.acked_oversized[oldest])) return;
+        self.acked_oversized[oldest] = evidence;
     }
 };
 
@@ -950,6 +1096,7 @@ fn syncPeerDatagramLimit(self: *Driver) void {
                 self.effective_max_datagram = clamped;
                 self.congestion.setMaxDatagramSize(clamped);
                 self.pacer.setMaxDatagramSize(clamped);
+                self.pmtud.resetEvidence();
             }
         }
         return;
@@ -1162,9 +1309,7 @@ fn revertPathMtu(self: *Driver, fallback: u32, now: Duration) void {
     self.pacer.setMaxDatagramSize(fallback);
     self.pmtud.probe_pn = null;
     self.pmtud.probe_deadline = null;
-    self.pmtud.blackhole_ptos = 0;
-    self.pmtud.oversized_loss_epochs = 0;
-    self.pmtud.oversized_loss_epoch_end = 0;
+    self.pmtud.resetEvidence();
     self.finishPmtudProbing(now);
     if (self.stash_len > fallback) {
         self.stash_len = 0;
@@ -2536,9 +2681,7 @@ fn onPeerAddressChange(
         self.pmtud.attempts = 0;
         self.pmtud.probe_pn = null;
         self.pmtud.probe_deadline = null;
-        self.pmtud.blackhole_ptos = 0;
-        self.pmtud.oversized_loss_epochs = 0;
-        self.pmtud.oversized_loss_epoch_end = 0;
+        self.pmtud.resetEvidence();
         self.pmtud.raise_at = null;
         self.pmtud.done = self.pmtud.max_size <= self.effective_max_datagram;
     }
@@ -2684,14 +2827,7 @@ fn onAcked(
                 if (pkt.packet_number == probe_pn) probe_acked = true;
             }
         }
-        // RFC 8899 §5.2: only an ACK of an oversized packet (> standard_datagram)
-        // clears blackhole counters; small interactive ACKs must not mask a
-        // silent >1500 B blackhole on mixed traffic.
-        if (max_acked_bytes > Defaults.standard_datagram) {
-            self.pmtud.blackhole_ptos = 0;
-            self.pmtud.oversized_loss_epochs = 0;
-            self.pmtud.oversized_loss_epoch_end = 0;
-        }
+        self.notePmtudAcked(packets);
         // Promote on ACK of any packet larger than `effective_max_datagram`
         // (including an earlier probe acknowledged after a retry went out).
         if (self.pmtud.enabled and
@@ -2776,28 +2912,7 @@ fn onLost(self: *Driver, id: Conn.SpaceId, now: Duration, events: *const Recover
             }
         }
     }
-    if (self.pmtud.enabled and self.effective_max_datagram > Defaults.standard_datagram) {
-        var saw_new_epoch = false;
-        for (packets) |pkt| {
-            if (pkt.in_flight and
-                pkt.sent_bytes > Defaults.standard_datagram and
-                pkt.time_sent > self.pmtud.oversized_loss_epoch_end)
-            {
-                saw_new_epoch = true;
-                break;
-            }
-        }
-        if (saw_new_epoch) {
-            self.pmtud.oversized_loss_epochs +|= 1;
-            self.pmtud.oversized_loss_epoch_end = now;
-            if (self.pmtud.oversized_loss_epochs >= pmtud_blackhole_ptos) {
-                const fallback = @min(self.storage.max_datagram, Defaults.standard_datagram);
-                if (fallback < self.effective_max_datagram) {
-                    self.revertPathMtu(fallback, now);
-                }
-            }
-        }
-    }
+    self.onPmtudLost(now, packets);
     for (packets) |pkt| {
         const index = self.findRecord(pkt.packet_number) orelse continue;
         const entry = self.storage.records[index].entry.?;
@@ -2805,6 +2920,44 @@ fn onLost(self: *Driver, id: Conn.SpaceId, now: Duration, events: *const Recover
         self.active_records -= 1;
         self.reowe(entry);
     }
+}
+
+fn notePmtudAcked(self: *Driver, packets: []const Recovery.SentPacket) void {
+    if (!self.pmtud.enabled) return;
+    var saw_oversized = false;
+    for (packets) |pkt| {
+        if (pkt.sent_bytes <= Defaults.standard_datagram) continue;
+        saw_oversized = true;
+        // PTO detection asks whether anything above standard gets through.
+        // The per-size loss epochs enforce a larger current MTU separately.
+        self.pmtud.blackhole_ptos = 0;
+        const evidence: PmtudEvidence = .init(pkt);
+        self.pmtud.noteAcked(evidence);
+        self.pmtud.coverLosses(evidence);
+    }
+    if (!saw_oversized) return;
+    if (self.pmtud.lost_oversized_len == 0 and self.pmtud.evicted_loss_bytes_max == 0) {
+        self.pmtud.clearOversizedLosses();
+    }
+}
+
+fn onPmtudLost(self: *Driver, now: Duration, packets: []const Recovery.SentPacket) void {
+    if (!self.pmtud.enabled or self.effective_max_datagram <= Defaults.standard_datagram) return;
+    var saw_new_epoch = false;
+    for (packets) |pkt| {
+        if (!pkt.in_flight or pkt.sent_bytes <= Defaults.standard_datagram) continue;
+        const evidence: PmtudEvidence = .init(pkt);
+        if (self.pmtud.covers(evidence, evidence.sent_bytes)) continue;
+        self.pmtud.noteLost(evidence);
+        if (pkt.time_sent > self.pmtud.oversized_loss_epoch_end) saw_new_epoch = true;
+    }
+    if (!saw_new_epoch) return;
+
+    self.pmtud.oversized_loss_epochs +|= 1;
+    self.pmtud.oversized_loss_epoch_end = now;
+    if (self.pmtud.oversized_loss_epochs < pmtud_blackhole_ptos) return;
+    const fallback = @min(self.storage.max_datagram, Defaults.standard_datagram);
+    if (fallback < self.effective_max_datagram) self.revertPathMtu(fallback, now);
 }
 
 fn onStreamEvent(self: *Driver, event: Conn.StreamEvent) void {
@@ -6902,6 +7055,406 @@ test "Driver: onPathMtu distinguishes probe EMSGSIZE from real shrink and keeps 
     pair.client_driver.advance(raise_at, &sc);
     try testing.expect(!pair.client_driver.pmtud.done);
     try testing.expect(pair.client_driver.pmtud.raise_at == null);
+}
+
+fn pmtudPacket(packet_number: u64, time_sent: Duration, sent_bytes: u32) Recovery.SentPacket {
+    return .{
+        .packet_number = packet_number,
+        .time_sent = time_sent,
+        .ack_eliciting = true,
+        .in_flight = true,
+        .sent_bytes = sent_bytes,
+    };
+}
+
+fn feedPmtudBatch(
+    driver: *Driver,
+    now: Duration,
+    acked: []const Recovery.SentPacket,
+    lost: []const Recovery.SentPacket,
+) !void {
+    var ack_storage: [8]Recovery.SentPacket = undefined;
+    var lost_storage: [8]Recovery.SentPacket = undefined;
+    try testing.expect(acked.len <= ack_storage.len);
+    try testing.expect(lost.len <= lost_storage.len);
+    @memcpy(ack_storage[0..acked.len], acked);
+    @memcpy(lost_storage[0..lost.len], lost);
+    var events: Recovery.Events = .init(&ack_storage, &lost_storage);
+    events.acked_len = acked.len;
+    events.lost_len = lost.len;
+    if (lost.len > 0) events.largest_lost_sent_time = lost[0].time_sent;
+    try driver.onAcked(.app, now, events.ackedPackets());
+    driver.onLost(.app, now, &events);
+}
+
+test "Driver: DPLPMTUD newer oversized ACK suppresses older loss in the same batch" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 144_000_000_000;
+    try pair.init(60_000, 2, t0);
+    pair.client_driver.pmtud = Pmtud.init(true, Defaults.jumbo_datagram);
+    pair.client_driver.effective_max_datagram = 4096;
+
+    var acked = [_]Recovery.SentPacket{.{
+        .packet_number = 2,
+        .time_sent = t0 + Recovery.ms(2),
+        .ack_eliciting = true,
+        .in_flight = true,
+        .sent_bytes = 4096,
+    }};
+    var lost = [_]Recovery.SentPacket{.{
+        .packet_number = 1,
+        .time_sent = t0 + Recovery.ms(1),
+        .ack_eliciting = true,
+        .in_flight = true,
+        .sent_bytes = 4096,
+    }};
+    var events: Recovery.Events = .init(&acked, &lost);
+    events.acked_len = 1;
+    events.lost_len = 1;
+    events.largest_lost_sent_time = lost[0].time_sent;
+    const now = t0 + Recovery.ms(3);
+    try pair.client_driver.onAcked(.app, now, events.ackedPackets());
+    pair.client_driver.onLost(.app, now, &events);
+
+    try testing.expectEqual(@as(u8, 0), pair.client_driver.pmtud.oversized_loss_epochs);
+    try testing.expectEqual(@as(u32, 4096), pair.client_driver.effective_max_datagram);
+}
+
+test "Driver: DPLPMTUD reordered ACKs reset only newer matching loss evidence" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 144_100_000_000;
+    try pair.init(60_000, 2, t0);
+    pair.client_driver.pmtud = Pmtud.init(true, Defaults.jumbo_datagram);
+    pair.client_driver.effective_max_datagram = Defaults.jumbo_datagram;
+
+    try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(6), &.{}, &.{pmtudPacket(20, t0 + Recovery.ms(5), 8952)});
+    try testing.expectEqual(@as(u8, 1), pair.client_driver.pmtud.oversized_loss_epochs);
+    // A smaller, older ACK cannot erase the larger loss epoch.
+    try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(7), &.{pmtudPacket(19, t0 + Recovery.ms(4), 4096)}, &.{});
+    try testing.expectEqual(@as(u8, 1), pair.client_driver.pmtud.oversized_loss_epochs);
+    // A newer ACK at the loss size does erase it.
+    try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(8), &.{pmtudPacket(21, t0 + Recovery.ms(7), 8952)}, &.{});
+    try testing.expectEqual(@as(u8, 0), pair.client_driver.pmtud.oversized_loss_epochs);
+    // Its delivery also suppresses an older, smaller loss.
+    try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(9), &.{}, &.{pmtudPacket(18, t0 + Recovery.ms(6), 4096)});
+    try testing.expectEqual(@as(u8, 0), pair.client_driver.pmtud.oversized_loss_epochs);
+}
+
+test "Driver: DPLPMTUD equal timestamps use packet order and the 8909-byte size" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 144_200_000_000;
+    try pair.init(60_000, 2, t0);
+    pair.client_driver.pmtud = Pmtud.init(true, Defaults.jumbo_datagram);
+    pair.client_driver.effective_max_datagram = Defaults.jumbo_datagram;
+    const sent_at = t0 + Recovery.ms(10);
+
+    try feedPmtudBatch(
+        &pair.client_driver,
+        t0 + Recovery.ms(11),
+        &.{pmtudPacket(11, sent_at, 8909)},
+        &.{pmtudPacket(10, sent_at, 8909)},
+    );
+    try testing.expectEqual(@as(u8, 0), pair.client_driver.pmtud.oversized_loss_epochs);
+    // The next packet number from the same send instant is newer evidence.
+    try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(12), &.{}, &.{pmtudPacket(12, sent_at, 8909)});
+    try testing.expectEqual(@as(u8, 1), pair.client_driver.pmtud.oversized_loss_epochs);
+}
+
+test "Driver: DPLPMTUD intermediate shrink keeps smaller ACKs below larger losses" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 144_300_000_000;
+    try pair.init(60_000, 2, t0);
+    pair.client_driver.pmtud = Pmtud.init(true, Defaults.jumbo_datagram);
+    pair.client_driver.effective_max_datagram = Defaults.jumbo_datagram;
+    pair.client_driver.revertPathMtu(4096, t0);
+
+    try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(1), &.{pmtudPacket(1, t0, 2048)}, &.{});
+    try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(2), &.{}, &.{pmtudPacket(2, t0 + Recovery.ms(1), 4096)});
+    try testing.expectEqual(@as(u8, 1), pair.client_driver.pmtud.oversized_loss_epochs);
+    pair.client_driver.pmtud.blackhole_ptos = 2;
+    try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(3), &.{pmtudPacket(3, t0 + Recovery.ms(2), 2048)}, &.{});
+    // A 2048 ACK proves the >1452 PTO signal, not delivery at 4096.
+    try testing.expectEqual(@as(u8, 0), pair.client_driver.pmtud.blackhole_ptos);
+    try testing.expectEqual(@as(u8, 1), pair.client_driver.pmtud.oversized_loss_epochs);
+    try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(4), &.{}, &.{pmtudPacket(4, t0 + Recovery.ms(3), 4096)});
+    try testing.expectEqual(@as(u8, 2), pair.client_driver.pmtud.oversized_loss_epochs);
+
+    // Only a newer ACK at the loss size resets the epochs.
+    try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(5), &.{pmtudPacket(5, t0 + Recovery.ms(4), 4096)}, &.{});
+    try testing.expectEqual(@as(u8, 0), pair.client_driver.pmtud.oversized_loss_epochs);
+    for (0..pmtud_blackhole_ptos) |index| {
+        const at = t0 + Recovery.ms(6 + index * 2);
+        try feedPmtudBatch(&pair.client_driver, at, &.{}, &.{pmtudPacket(6 + index * 2, at, 4096)});
+        const expected: u8 = if (index == pmtud_blackhole_ptos - 1) 0 else @intCast(index + 1);
+        try testing.expectEqual(expected, pair.client_driver.pmtud.oversized_loss_epochs);
+        if (index == pmtud_blackhole_ptos - 1) continue;
+        try feedPmtudBatch(&pair.client_driver, at + Recovery.ms(1), &.{pmtudPacket(7 + index * 2, at, 2048)}, &.{});
+        try testing.expectEqual(expected, pair.client_driver.pmtud.oversized_loss_epochs);
+    }
+    try testing.expectEqual(Defaults.standard_datagram, pair.client_driver.effective_max_datagram);
+}
+
+test "Driver: DPLPMTUD reset checks the largest loss, not only the latest" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 144_350_000_000;
+    try pair.init(60_000, 2, t0);
+    pair.client_driver.pmtud = Pmtud.init(true, Defaults.jumbo_datagram);
+    pair.client_driver.effective_max_datagram = 4096;
+
+    try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(2), &.{}, &.{pmtudPacket(1, t0 + Recovery.ms(1), 4096)});
+    try testing.expectEqual(@as(u8, 1), pair.client_driver.pmtud.oversized_loss_epochs);
+    try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(3), &.{}, &.{pmtudPacket(2, t0 + Recovery.ms(2), 2048)});
+    try testing.expectEqual(@as(u8, 1), pair.client_driver.pmtud.oversized_loss_epochs);
+    try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(4), &.{pmtudPacket(3, t0 + Recovery.ms(3), 2048)}, &.{});
+    try testing.expectEqual(@as(u8, 1), pair.client_driver.pmtud.oversized_loss_epochs);
+    try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(5), &.{pmtudPacket(4, t0 + Recovery.ms(4), 4096)}, &.{});
+    try testing.expectEqual(@as(u8, 0), pair.client_driver.pmtud.oversized_loss_epochs);
+}
+
+test "Driver: DPLPMTUD newer small ACKs preserve large ACK evidence in one batch" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 144_375_000_000;
+    try pair.init(60_000, 2, t0);
+    pair.client_driver.pmtud = Pmtud.init(true, Defaults.jumbo_datagram);
+    pair.client_driver.effective_max_datagram = Defaults.jumbo_datagram;
+
+    for (0..pmtud_blackhole_ptos) |index| {
+        const at = t0 + Recovery.ms(index * 3);
+        const acked = [_]Recovery.SentPacket{
+            pmtudPacket(index * 3 + 2, at + Recovery.ms(1), 8909),
+            pmtudPacket(index * 3 + 3, at + Recovery.ms(2), 2048),
+        };
+        const lost = [_]Recovery.SentPacket{pmtudPacket(index * 3 + 1, at, 8909)};
+        try feedPmtudBatch(&pair.client_driver, at + Recovery.ms(3), &acked, &lost);
+        try testing.expectEqual(@as(u8, 0), pair.client_driver.pmtud.oversized_loss_epochs);
+        try testing.expectEqual(Defaults.jumbo_datagram, pair.client_driver.effective_max_datagram);
+    }
+}
+
+test "Driver: DPLPMTUD delayed loss still finds the matching large ACK" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 144_390_000_000;
+    try pair.init(60_000, 2, t0);
+    pair.client_driver.pmtud = Pmtud.init(true, Defaults.jumbo_datagram);
+    pair.client_driver.effective_max_datagram = Defaults.jumbo_datagram;
+    const acked = [_]Recovery.SentPacket{
+        pmtudPacket(2, t0 + Recovery.ms(1), 8909),
+        pmtudPacket(3, t0 + Recovery.ms(2), 2048),
+    };
+
+    // PN2 clears PN1 even though PN3 arrived later with a smaller size.
+    try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(1), &.{}, &.{pmtudPacket(1, t0, 8909)});
+    try testing.expectEqual(@as(u8, 1), pair.client_driver.pmtud.oversized_loss_epochs);
+    try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(3), &acked, &.{});
+    try testing.expectEqual(@as(u8, 0), pair.client_driver.pmtud.oversized_loss_epochs);
+    // A delayed copy of PN1 stays suppressed by the retained PN2 evidence.
+    try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(4), &.{}, &.{pmtudPacket(1, t0, 8909)});
+    try testing.expectEqual(@as(u8, 0), pair.client_driver.pmtud.oversized_loss_epochs);
+}
+
+test "Driver: DPLPMTUD newer larger ACK prunes dominated evidence" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 144_392_000_000;
+    try pair.init(60_000, 2, t0);
+    pair.client_driver.pmtud = Pmtud.init(true, Defaults.jumbo_datagram);
+    pair.client_driver.effective_max_datagram = Defaults.jumbo_datagram;
+    const acked = [_]Recovery.SentPacket{
+        pmtudPacket(1, t0 + Recovery.ms(1), 8909),
+        pmtudPacket(2, t0 + Recovery.ms(2), 2048),
+    };
+    try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(2), &acked, &.{});
+    try testing.expectEqual(@as(u8, 2), pair.client_driver.pmtud.acked_oversized_len);
+
+    try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(3), &.{pmtudPacket(3, t0 + Recovery.ms(3), 8952)}, &.{});
+    try testing.expectEqual(@as(u8, 1), pair.client_driver.pmtud.acked_oversized_len);
+    try testing.expectEqual(@as(u64, 3), pair.client_driver.pmtud.acked_oversized[0].packet_number);
+    try testing.expectEqual(@as(u32, 8952), pair.client_driver.pmtud.acked_oversized[0].sent_bytes);
+    try testing.expectEqual(t0 + Recovery.ms(3), pair.client_driver.pmtud.acked_oversized[0].time_sent);
+}
+
+test "Driver: DPLPMTUD evidence saturation evicts oldest without merging records" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 144_395_000_000;
+    try pair.init(60_000, 2, t0);
+    pair.client_driver.pmtud = Pmtud.init(true, Defaults.jumbo_datagram);
+    pair.client_driver.effective_max_datagram = Defaults.jumbo_datagram;
+    const sizes = [_]u32{ 8952, 8000, 7000, 6000 };
+    for (sizes, 0..) |size, index| {
+        try feedPmtudBatch(
+            &pair.client_driver,
+            t0 + Recovery.ms(index + 1),
+            &.{pmtudPacket(index + 1, t0 + Recovery.ms(index + 1), size)},
+            &.{},
+        );
+    }
+    // A newer, smaller ACK fills the table and evicts the oldest large ACK.
+    try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(5), &.{pmtudPacket(5, t0 + Recovery.ms(5), 5000)}, &.{});
+    try testing.expectEqual(@as(u8, pmtud_evidence_capacity), pair.client_driver.pmtud.acked_oversized_len);
+    try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(6), &.{}, &.{pmtudPacket(1, t0 + Recovery.ms(1), 8952)});
+    try testing.expectEqual(@as(u8, 1), pair.client_driver.pmtud.oversized_loss_epochs);
+
+    pair.client_driver.pmtud.clearOversizedLosses();
+    try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(7), &.{}, &.{pmtudPacket(2, t0 + Recovery.ms(2), 8000)});
+    try testing.expectEqual(@as(u8, 0), pair.client_driver.pmtud.oversized_loss_epochs);
+
+    // An older new size is the one dropped at capacity, not merged with PN5.
+    try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(8), &.{pmtudPacket(6, t0, 9000)}, &.{});
+    try testing.expectEqual(@as(u8, pmtud_evidence_capacity), pair.client_driver.pmtud.acked_oversized_len);
+    pair.client_driver.pmtud.clearOversizedLosses();
+    try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(9), &.{}, &.{pmtudPacket(6, t0, 9000)});
+    try testing.expectEqual(@as(u8, 1), pair.client_driver.pmtud.oversized_loss_epochs);
+}
+
+test "Driver: DPLPMTUD paired losses clear independently in one batch" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 144_396_000_000;
+    try pair.init(60_000, 2, t0);
+    pair.client_driver.pmtud = Pmtud.init(true, Defaults.jumbo_datagram);
+    pair.client_driver.effective_max_datagram = Defaults.jumbo_datagram;
+    const acked = [_]Recovery.SentPacket{
+        pmtudPacket(2, t0 + Recovery.ms(1), 8909),
+        pmtudPacket(4, t0 + Recovery.ms(3), 2048),
+    };
+    const lost = [_]Recovery.SentPacket{
+        pmtudPacket(1, t0, 8909),
+        pmtudPacket(3, t0 + Recovery.ms(2), 2048),
+    };
+    try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(4), &acked, &lost);
+    try testing.expectEqual(@as(u8, 0), pair.client_driver.pmtud.oversized_loss_epochs);
+}
+
+test "Driver: DPLPMTUD paired losses clear in separate ACK callbacks across epochs" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 144_397_000_000;
+    try pair.init(60_000, 2, t0);
+    pair.client_driver.pmtud = Pmtud.init(true, Defaults.jumbo_datagram);
+    pair.client_driver.effective_max_datagram = Defaults.jumbo_datagram;
+
+    for (0..pmtud_blackhole_ptos) |index| {
+        const at = t0 + Recovery.ms(index * 4);
+        const lost = [_]Recovery.SentPacket{
+            pmtudPacket(index * 4 + 1, at, 8909),
+            pmtudPacket(index * 4 + 3, at + Recovery.ms(2), 2048),
+        };
+        try feedPmtudBatch(&pair.client_driver, at + Recovery.ms(2), &.{}, &lost);
+        try testing.expectEqual(@as(u8, 1), pair.client_driver.pmtud.oversized_loss_epochs);
+        try feedPmtudBatch(
+            &pair.client_driver,
+            at + Recovery.ms(2),
+            &.{pmtudPacket(index * 4 + 2, at + Recovery.ms(1), 8909)},
+            &.{},
+        );
+        try testing.expectEqual(@as(u8, 1), pair.client_driver.pmtud.oversized_loss_epochs);
+        try feedPmtudBatch(
+            &pair.client_driver,
+            at + Recovery.ms(3),
+            &.{pmtudPacket(index * 4 + 4, at + Recovery.ms(3), 2048)},
+            &.{},
+        );
+        try testing.expectEqual(@as(u8, 0), pair.client_driver.pmtud.oversized_loss_epochs);
+        try testing.expectEqual(Defaults.jumbo_datagram, pair.client_driver.effective_max_datagram);
+    }
+}
+
+test "Driver: DPLPMTUD loss saturation survives distinct intermediate ACKs" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 144_398_000_000;
+    try pair.init(60_000, 2, t0);
+    pair.client_driver.pmtud = Pmtud.init(true, Defaults.jumbo_datagram);
+    pair.client_driver.effective_max_datagram = Defaults.jumbo_datagram;
+    const losses = [_]u32{ 8909, 8000, 7000, 6000 };
+    for (losses, 0..) |size, index| {
+        try feedPmtudBatch(
+            &pair.client_driver,
+            t0 + Recovery.ms(index + 1),
+            &.{},
+            &.{pmtudPacket(index + 1, t0 + Recovery.ms(index + 1), size)},
+        );
+        pair.client_driver.pmtud.oversized_loss_epochs = 0;
+    }
+    // Evict the only 8909 loss, then cover every retained intermediate loss.
+    try feedPmtudBatch(
+        &pair.client_driver,
+        t0 + Recovery.ms(5),
+        &.{},
+        &.{pmtudPacket(5, t0 + Recovery.ms(5), 5000)},
+    );
+    pair.client_driver.pmtud.oversized_loss_epochs = 2;
+    const successes = [_]u32{ 8000, 7000, 6000, 5000 };
+    for (successes, 0..) |size, index| {
+        try feedPmtudBatch(
+            &pair.client_driver,
+            t0 + Recovery.ms(index + 6),
+            &.{pmtudPacket(index + 6, t0 + Recovery.ms(index + 6), size)},
+            &.{},
+        );
+        try testing.expectEqual(@as(u8, 2), pair.client_driver.pmtud.oversized_loss_epochs);
+    }
+
+    // The evicted jumbo evidence was not erased by those smaller successes.
+    try feedPmtudBatch(
+        &pair.client_driver,
+        t0 + Recovery.ms(10),
+        &.{},
+        &.{pmtudPacket(10, t0 + Recovery.ms(10), 8909)},
+    );
+    try testing.expectEqual(Defaults.standard_datagram, pair.client_driver.effective_max_datagram);
+}
+
+test "Driver: DPLPMTUD full success recovers evicted loss evidence across epochs" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 144_399_000_000;
+    try pair.init(60_000, 2, t0);
+    pair.client_driver.pmtud = Pmtud.init(true, Defaults.jumbo_datagram);
+    pair.client_driver.effective_max_datagram = Defaults.jumbo_datagram;
+    const sizes = [_]u32{ 8909, 8000, 7000, 6000, 5000 };
+
+    for (0..pmtud_blackhole_ptos) |epoch| {
+        const at = t0 + Recovery.ms(epoch * 6);
+        var lost: [sizes.len]Recovery.SentPacket = undefined;
+        for (sizes, 0..) |size, index| {
+            lost[index] = pmtudPacket(epoch * 6 + index + 1, at + Recovery.ms(index), size);
+        }
+        try feedPmtudBatch(&pair.client_driver, at + Recovery.ms(5), &.{}, &lost);
+        try testing.expectEqual(@as(u8, 1), pair.client_driver.pmtud.oversized_loss_epochs);
+
+        try feedPmtudBatch(
+            &pair.client_driver,
+            at + Recovery.ms(6),
+            &.{pmtudPacket(epoch * 6 + 6, at + Recovery.ms(5), 8909)},
+            &.{},
+        );
+        try testing.expectEqual(@as(u8, 0), pair.client_driver.pmtud.oversized_loss_epochs);
+        try testing.expectEqual(Defaults.jumbo_datagram, pair.client_driver.effective_max_datagram);
+    }
+}
+
+test "Driver: DPLPMTUD path reset forgets prior delivery evidence" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 144_400_000_000;
+    try pair.init(60_000, 2, t0);
+    pair.client_driver.pmtud = Pmtud.init(true, Defaults.jumbo_datagram);
+    pair.client_driver.effective_max_datagram = Defaults.jumbo_datagram;
+    try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(1), &.{pmtudPacket(1, t0, 8909)}, &.{});
+    pair.client_driver.onPeerAddressChange(.ip4(.{ 127, 0, 0, 9 }, 49999), 2, 1200, t0 + Recovery.ms(2));
+    pair.client_driver.effective_max_datagram = Defaults.jumbo_datagram;
+
+    try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(3), &.{}, &.{pmtudPacket(1, t0, 8909)});
+    try testing.expectEqual(@as(u8, 1), pair.client_driver.pmtud.oversized_loss_epochs);
 }
 
 test "Driver: DPLPMTUD mixed-traffic blackhole, solo probe batch, oversized ACK, and path migration" {

@@ -1215,6 +1215,10 @@ All notable changes to quic are recorded here. The format follows
 
 ### Fixed
 
+- DPLPMTUD no longer counts an oversized loss epoch when a newer ACK proves
+  delivery at the same or a larger size. Loss evidence uses send time and
+  packet number for reordering and checks the largest unmatched loss. MTU and
+  path resets clear it (RFC 8899 §5.2).
 - Peer streams opened out of order now create every lower-numbered stream of
   the same type (RFC 9000 §§2.1 and 3.2). `Driver.acceptStream` returns each
   implicit stream once in ID order, and delayed frames for reclaimed IDs are
