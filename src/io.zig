@@ -674,19 +674,32 @@ pub fn Endpoint(comptime S: type) type {
         /// A full accept queue ends the newest connection and reuses its core.
         pub fn accept(self: *Self, io: Io) AcceptError!Connection {
             try self.socket.start();
-            try self.socket.mutex.lock(io);
-            defer self.socket.mutex.unlock(io);
-            while (self.accept_len == 0) {
-                if (self.socket.failure) |err| return err;
-                try self.socket.changed.wait(io, &self.socket.mutex);
-            }
-            const core = self.takeAccepted();
-            const index = (@intFromPtr(core) - @intFromPtr(&self.cores[0])) / @sizeOf(Core);
-            return .{
-                .core = core,
-                .generation = core.generation,
-                .negotiated_group = self.sizing.tls[index].engine.negotiatedGroup(),
+            var failure: ?Core.Failure = null;
+            const accepted: ?Connection = blk: {
+                try self.socket.mutex.lock(io);
+                defer self.socket.mutex.unlock(io);
+                while (self.accept_len == 0) {
+                    if (self.socket.failure) |err| {
+                        failure = err;
+                        break :blk null;
+                    }
+                    try self.socket.changed.wait(io, &self.socket.mutex);
+                }
+                const core = self.takeAccepted();
+                const index = (@intFromPtr(core) - @intFromPtr(&self.cores[0])) / @sizeOf(Core);
+                break :blk .{
+                    .core = core,
+                    .generation = core.generation,
+                    .negotiated_group = self.sizing.tls[index].engine.negotiatedGroup(),
+                };
             };
+            if (failure) |err| {
+                // Drop the mutex before stopping so the sender can observe the
+                // failure and exit, then return only once no task is pending.
+                self.socket.stop(io);
+                return err;
+            }
+            return accepted.?;
         }
 
         /// Wait for the socket loop to process one first datagram. This keeps
@@ -2330,6 +2343,50 @@ test "a second listen frees the previous chain and handshake buffers" {
     endpoint.deinit(io);
     try testing.expectEqual(@as(usize, 0), counted.allocated_bytes - counted.freed_bytes);
     try testing.expectEqual(counted.allocations, counted.deallocations);
+}
+
+const RecvFailIo = struct {
+    var real: Io = undefined;
+    var vtable: Io.VTable = undefined;
+
+    fn install(real_io: Io) Io {
+        real = real_io;
+        vtable = real_io.vtable.*;
+        vtable.operate = operate;
+        return .{ .userdata = real_io.userdata, .vtable = &vtable };
+    }
+
+    fn operate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Operation.Result {
+        return switch (operation) {
+            .net_receive => .{ .net_receive = .{ error.NetworkDown, 0 } },
+            else => real.vtable.operate(userdata, operation),
+        };
+    }
+};
+
+test "a socket receive failure ends the sender task and leaves no tasks pending" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const real_io = threaded.io();
+    const io = RecvFailIo.install(real_io);
+    const any: IpAddress = .{ .ip4 = .loopback(0) };
+
+    var endpoint: Endpoint(Sizing(.{})) = undefined;
+    try endpoint.listen(testing.allocator, .{
+        .io = io,
+        .socket = try any.bind(real_io, .{ .mode = .dgram }),
+        .certificate = test_certificate,
+        .key = test_key,
+    });
+    defer endpoint.deinit(real_io);
+
+    try testing.expectError(error.NetworkDown, endpoint.accept(io));
+    try testing.expect(!endpoint.socket.started);
+    try testing.expectEqual(@as(?*anyopaque, null), endpoint.socket.group.token.load(.acquire));
+
+    // A failed socket stays failed and does not spawn a second pair of tasks.
+    try testing.expectError(error.NetworkDown, endpoint.accept(io));
+    try testing.expectEqual(@as(?*anyopaque, null), endpoint.socket.group.token.load(.acquire));
 }
 
 var gen_server_endpoint: Endpoint(Sizing(.{})) = undefined;

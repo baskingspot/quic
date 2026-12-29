@@ -190,6 +190,10 @@ pub fn init(self: *Socket, options: Options) void {
 /// Spawn the socket's receive and send tasks.
 pub fn start(self: *Socket) Io.ConcurrentError!void {
     self.mutex.lockUncancelable(self.io);
+    if (self.failure != null) {
+        self.mutex.unlock(self.io);
+        return;
+    }
     if (self.started) {
         self.mutex.unlock(self.io);
         return;
@@ -263,6 +267,9 @@ fn failAll(self: *Socket, err: Core.Failure) void {
         }
     }
     self.started = false;
+    self.send_sleeping = false;
+    self.next_wake = .none;
+    self.wake.signal(self.io);
     self.changed.broadcast(self.io);
 }
 
@@ -401,6 +408,7 @@ fn sendTask(self: *Socket) Io.Cancelable!void {
     try self.mutex.lock(self.io);
     defer self.mutex.unlock(self.io);
     while (true) {
+        if (self.failure != null) return;
         const due = try self.turn();
         self.next_wake = due;
         self.send_sleeping = true;
