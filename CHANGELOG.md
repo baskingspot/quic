@@ -105,11 +105,12 @@ All notable changes to quic are recorded here. The format follows
     endpoints interoperate cleanly with 1500-MTU peers.
   - `io/Core` uses a shared 65,507-byte GSO batch buffer on `Socket` (supporting
     both 44 standard segments and 7 jumbo 8952-byte segments per `sendmsg`).
-  - `Pacer.initialBurst` scales jumbo datagrams (`> 1500` B) up to one 64 KiB
-    GSO burst while keeping cold start bounded by `cwnd`, and `Pacer.burstCapFor`
-    allows one 64 KiB GSO batch on fast LAN/VPC paths (`srtt < 2 ms`,
-    `cwnd >= 4 * 64 KiB`) so standard-MTU flows do not spin on 10-packet pacing
-    gaps.
+  - `Pacer.initialBurst` scales jumbo datagrams (`> 1500` B) up to the
+    65,507-byte UDP payload limit (7 jumbo datagrams) while keeping cold start
+    bounded by `cwnd`, and `Pacer.burstCapFor` sizes fast LAN/VPC pacing bursts
+    (`0 < srtt < 2 ms`) from `cwnd / 2` up to the same 65,507-byte limit
+    (45 * 1,452 = 65,340 B at a 140 KiB window; cold-start, zero-RTT, and WAN
+    behavior are unchanged).
   - `Driver.pollTransmitBatch` (with optional `Storage.stash`) provides shared
     sans-I/O GSO burst assembly (65,507-byte cap, equal segments plus shorter
     tail, `allow_gso = false` runtime fallback, and `hasImmediateTransmit`

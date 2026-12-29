@@ -92,8 +92,9 @@ const lan_gso_max_rtt: Duration = 2 * std.time.ns_per_ms;
 fn initialBurst(max_datagram_size: u32) u64 {
     const mds: u64 = max_datagram_size;
     // Standard-MTU paths keep the RFC 9002 §7.2 IW ceiling (10 packets up to
-    // 14,720 B); jumbo paths scale up to one 64 KiB GSO burst (bounded by
-    // `cwnd` in `burstCap` so cold start still obeys `initialWindow`).
+    // 14,720 B); jumbo paths scale up to the 65,507-byte UDP payload limit
+    // (7 jumbo datagrams = 62,664 B, bounded by `cwnd` in `burstCap` so cold
+    // start still obeys `initialWindow`).
     if (mds > 1500) {
         const gso_packets = @max(Congestion.minimum_window_packets, max_gso_burst_bytes / mds);
         return @min(max_burst_packets, gso_packets) * mds;
@@ -115,10 +116,13 @@ pub fn setMaxDatagramSize(self: *Pacer, max_datagram_size: u32) void {
 }
 
 /// Effective burst ceiling for the current congestion window and path regime.
-/// Initial, slow-start, LAN (`< 2 ms`), and fast lossless paths stay bounded by
-/// `max_burst` (IW = 10); established WAN congestion avoidance allows up to
+/// Cold-start, zero-RTT, and WAN slow-start paths stay bounded by `max_burst`
+/// (IW = 10); established WAN congestion avoidance allows up to
 /// `min(min_burst_packets * mds, round_up(cwnd / 2))` so loss-shrunk windows
 /// pace in multi-packet bursts instead of waking the peer every few packets.
+/// Fast LAN / intra-VPC paths (`0 < srtt < 2 ms`) scale with `cwnd / 2` up to
+/// the 65,507-byte UDP payload limit, including slow start once the window
+/// grows.
 pub fn burstCap(self: *const Pacer, cwnd: u64) u64 {
     return @min(self.max_burst, @max(cwnd, self.max_datagram_size));
 }
@@ -128,12 +132,13 @@ fn burstCapFor(self: *const Pacer, cwnd: u64, srtt: Duration, slow_start: bool) 
     const target = self.refillTarget(cwnd, srtt, slow_start);
     var cap = @max(base, target);
     // On fast LAN / intra-VPC paths (`0 < srtt < 2 ms`), smoothly scale burst
-    // capacity with `cwnd / 4` up to one 64 KiB GSO batch so standard-MTU
-    // (1452 B) bulk streams do not stall on 10-packet pacing timers inside
-    // busy-poll loops. WAN paths (`srtt >= 2 ms`) and cold-start windows keep
-    // the RFC 9002 §7.2 IW ceiling.
+    // capacity with `cwnd / 2` up to the 65,507-byte UDP payload limit so
+    // standard-MTU (1452 B) bulk streams do not stall on 10-packet pacing
+    // timers inside busy-poll loops. Flooring to datagrams yields 45 1,452-byte
+    // datagrams (65,340 B). Zero-RTT, WAN (`srtt >= 2 ms`), and cold-start
+    // windows keep the existing `max_burst` and WAN refill ceilings.
     if (srtt > 0 and srtt < lan_gso_max_rtt) {
-        const lan_target = @min(max_gso_burst_bytes, cwnd / 4);
+        const lan_target = @min(max_gso_burst_bytes, cwnd / 2);
         const gso_cap = (lan_target / self.max_datagram_size) * self.max_datagram_size;
         cap = @max(cap, gso_cap);
     }
@@ -518,7 +523,7 @@ test "RFC 9002 §7.7, sub-millisecond RTT and slow-start gain pace faster withou
     try testing.expectEqual(@as(?Duration, null), pacer.nextSendAtWithGain(due, cwnd, lan_rtt, true));
 }
 
-test "Pacer: jumbo datagram scales max_burst to one 64 KiB GSO batch while keeping cwnd cap" {
+test "Pacer: jumbo datagram scales max_burst to the 65,507-byte UDP payload limit while keeping cwnd cap" {
     const jumbo: u32 = 8952;
     const pacer: Pacer = .init(jumbo);
     // 65507 / 8952 = 7 segments = 62,664 B; avoids the 2-packet 14,720 B floor.
@@ -526,22 +531,109 @@ test "Pacer: jumbo datagram scales max_burst to one 64 KiB GSO batch while keepi
     // Cold-start cwnd (2 * 8952) still caps burstCap to cwnd until cwnd grows.
     try testing.expectEqual(@as(u64, 2 * jumbo), pacer.burstCap(2 * jumbo));
     try testing.expectEqual(@as(u64, 7 * jumbo), pacer.burstCap(1024 * 1024));
+    try testing.expectEqual(@as(u64, 7 * jumbo), pacer.burstCapFor(140 * 1024, 350 * std.time.ns_per_us, false));
+    try testing.expectEqual(@as(u64, 7 * jumbo), pacer.burstCapFor(140 * 1024, 580 * std.time.ns_per_us, true));
+    try testing.expectEqual(@as(u64, 2 * jumbo), pacer.burstCapFor(2 * jumbo, 350 * std.time.ns_per_us, false));
     // Standard MTU stays unchanged at 10 packets.
     const std_pacer: Pacer = .init(1452);
     try testing.expectEqual(@as(u64, 10 * 1452), std_pacer.max_burst);
 
-    // On LAN (< 2 ms) with large cwnd (>= 256 KiB), standard MTU scales up to
-    // one 64 KiB GSO batch (45 * 1452 = 65,340 B); on WAN (20 ms), it stays at
-    // 10 packets.
+    // On LAN (< 2 ms) at 140 KiB cwnd, standard MTU scales to 45 packets
+    // (65,340 B, the whole-datagram floor under the 65,507 B payload limit);
+    // at 2 ms the LAN branch is off and the WAN path stays at 10 packets.
     var lan_pacer: Pacer = .init(1452);
-    lan_pacer.onPacketSentWithGain(1_000_000, 1452, 512 * 1024, 500 * std.time.ns_per_us, false);
-    lan_pacer.refillWithGain(2_000_000, 512 * 1024, 500 * std.time.ns_per_us, false);
+    lan_pacer.onPacketSentWithGain(1_000_000, 1452, 140 * 1024, 500 * std.time.ns_per_us, false);
+    lan_pacer.refillWithGain(2_000_000, 140 * 1024, 500 * std.time.ns_per_us, false);
     try testing.expectEqual(@as(u64, 45 * 1452), lan_pacer.tokens);
 
     var wan_pacer: Pacer = .init(1452);
-    wan_pacer.onPacketSentWithGain(1_000_000, 1452, 512 * 1024, 20 * std.time.ns_per_ms, false);
-    wan_pacer.refillWithGain(30_000_000, 512 * 1024, 20 * std.time.ns_per_ms, false);
+    wan_pacer.onPacketSentWithGain(1_000_000, 1452, 140 * 1024, 2 * std.time.ns_per_ms, false);
+    wan_pacer.refillWithGain(4_000_000, 140 * 1024, 2 * std.time.ns_per_ms, false);
     try testing.expectEqual(@as(u64, 10 * 1452), wan_pacer.tokens);
+}
+
+// RFC 9002 §7.7 — at 140 KiB cwnd and 1,452-byte datagrams, LAN bursts scale
+// with cwnd / 2 to 45 whole datagrams (65,340 B, under the 65,507 B payload
+// limit); 0 RTT and >= 2 ms stay off that branch.
+test "RFC 9002 §7.7, LAN burst cap scales with cwnd / 2 at 140 KiB" {
+    const mds: u32 = 1452;
+    const cwnd: u64 = 140 * 1024;
+    const lan_expected: u64 = 45 * mds;
+    const wan_rtt: Duration = 2 * std.time.ns_per_ms;
+    const t0: Duration = 2_000_000_000;
+    var pacer: Pacer = .init(mds);
+
+    try testing.expectEqual(@as(u64, 10 * mds), pacer.burstCapFor(cwnd, 0, false));
+    try testing.expectEqual(lan_expected, pacer.burstCapFor(cwnd, 350 * std.time.ns_per_us, false));
+    try testing.expectEqual(lan_expected, pacer.burstCapFor(cwnd, 580 * std.time.ns_per_us, false));
+    try testing.expectEqual(@as(u64, 10 * mds), pacer.burstCapFor(cwnd, wan_rtt, false));
+    try testing.expectEqual(@as(u64, 32 * mds), pacer.burstCapFor(cwnd, 20 * std.time.ns_per_ms, false));
+
+    // Slow start keeps the LAN ceiling at this window; its pacing gain still
+    // doubles the refill rate.
+    try testing.expectEqual(lan_expected, pacer.burstCapFor(cwnd, 350 * std.time.ns_per_us, true));
+    try testing.expectEqual(@as(u64, 10 * mds), pacer.burstCapFor(cwnd, 0, true));
+    try testing.expectEqual(@as(u64, 10 * mds), pacer.burstCapFor(cwnd, wan_rtt, true));
+
+    var ss_pacer: Pacer = .init(mds);
+    ss_pacer.onPacketSentWithGain(t0, mds, cwnd, 350 * std.time.ns_per_us, true);
+    ss_pacer.refillWithGain(t0 + 350 * std.time.ns_per_us, cwnd, 350 * std.time.ns_per_us, true);
+    try testing.expectEqual(lan_expected, ss_pacer.tokens);
+
+    // Cold-start windows stay at the RFC 9002 §7.2 IW ceiling on the same LAN
+    // path, in both congestion avoidance and slow start.
+    const cold_cwnd: u64 = 10 * mds;
+    try testing.expectEqual(@as(u64, 10 * mds), pacer.burstCapFor(cold_cwnd, 350 * std.time.ns_per_us, false));
+    try testing.expectEqual(@as(u64, 10 * mds), pacer.burstCapFor(cold_cwnd, 350 * std.time.ns_per_us, true));
+
+    // Tokens reach the new ceiling only after an idle RTT, and the 46th
+    // datagram waits for the next refill.
+    var refill_pacer: Pacer = .init(mds);
+    const rtt: Duration = 350 * std.time.ns_per_us;
+    refill_pacer.onPacketSent(t0, mds, cwnd, rtt);
+    refill_pacer.refillWithGain(t0 + rtt, cwnd, rtt, false);
+    try testing.expectEqual(lan_expected, refill_pacer.tokens);
+    try testing.expectEqual(@as(?Duration, null), refill_pacer.nextSendAt(t0 + rtt, cwnd, rtt));
+    for (0..45) |_| {
+        refill_pacer.onPacketSent(t0 + rtt, mds, cwnd, rtt);
+    }
+    try testing.expectEqual(@as(u64, 0), refill_pacer.tokens);
+    try testing.expect(refill_pacer.refilling);
+    const next_due = refill_pacer.nextSendAt(t0 + rtt, cwnd, rtt) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(t0 + rtt + packetInterval(mds, cwnd, rtt), next_due);
+    try testing.expectEqual(@as(?Duration, null), refill_pacer.nextSendAt(next_due, cwnd, rtt));
+}
+
+// RFC 9002 §7.7 — burst ceilings stay within cwnd, cover at least one packet,
+// and never exceed the LAN payload ceiling across standard and jumbo paths.
+test "RFC 9002 §7.7, burst cap and token invariants hold across path regimes" {
+    const mds_values = [_]u32{ 1452, 8952 };
+    const rtts = [_]Duration{
+        0,
+        350 * std.time.ns_per_us,
+        580 * std.time.ns_per_us,
+        2 * std.time.ns_per_ms,
+        20 * std.time.ns_per_ms,
+    };
+    const slow_starts = [_]bool{ false, true };
+    for (mds_values) |mds| {
+        const pacer: Pacer = .init(mds);
+        const cwnds = [_]u64{ mds, 2 * mds, 10 * mds, 64 * 1024, 140 * 1024, 1024 * 1024 };
+        const lan_ceiling = (max_gso_burst_bytes / mds) * mds;
+        for (cwnds) |cwnd| {
+            for (rtts) |rtt| {
+                for (slow_starts) |slow_start| {
+                    const cap = pacer.burstCapFor(cwnd, rtt, slow_start);
+                    const min_send = @min(@as(u64, mds), pacer.burstCap(cwnd));
+                    try testing.expect(cap >= min_send);
+                    try testing.expect(cap <= cwnd);
+                    if (rtt > 0 and rtt < lan_gso_max_rtt) {
+                        try testing.expect(cap <= lan_ceiling);
+                    }
+                }
+            }
+        }
+    }
 }
 
 // RFC 9000 §18.2: a lowered datagram size lowers the burst ceiling, and tokens
