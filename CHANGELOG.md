@@ -1076,6 +1076,9 @@ All notable changes to quic are recorded here. The format follows
 
 ### Changed
 
+- The TLS dependency now uses commit `1b260fed6661736e36997dbe480f8f0b00fab3ed`
+  for URI SAN policy helpers. Consumers that also depend on TLS must pin the
+  same commit and crypto backend.
 - A public data struct no longer defaults its fields, so a bare `.{}` or a
   partial literal stops compiling and the defaults live in one named place.
   `Conn.Stream.init` and `Conn.Stream.empty` build a stream slot,
