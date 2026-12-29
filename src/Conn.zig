@@ -13019,6 +13019,7 @@ test "RFC 9001 §4.9.2, installSpaces does not re-install discarded Handshake ke
                     .setTransportParameters = setTp,
                     .ownTransportParameters = ownTp,
                     .peerTransportParameters = peerTp,
+                    .peerCertificate = peerCertificateFn,
                     .feed = feedFn,
                     .next = nextFn,
                     .secrets = secretsFn,
@@ -13041,6 +13042,10 @@ test "RFC 9001 §4.9.2, installSpaces does not re-install discarded Handshake ke
         fn peerTp(ctx: *anyopaque) seam.Error!?[]const u8 {
             const self: *Self = @ptrCast(@alignCast(ctx));
             return self.inner.driver().peerTransportParameters();
+        }
+        fn peerCertificateFn(ctx: *anyopaque) ?[]const u8 {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            return self.inner.driver().peerCertificate();
         }
         fn feedFn(ctx: *anyopaque, level: seam.Level, bytes: []const u8) seam.Error!void {
             const self: *Self = @ptrCast(@alignCast(ctx));

@@ -45,6 +45,7 @@ const testing = std.testing;
 
 const quic = @import("quic");
 const seam = quic.handshake;
+const stdx = @import("stdx");
 const tls = @import("tls");
 const core = tls.handshake_core;
 
@@ -148,6 +149,9 @@ pub const Buffers = struct {
     /// certificate verification. Must be `handshake_core.leaf_key_storage_len`
     /// bytes.
     leaf_key: []u8,
+    /// Optional verified peer leaf DER retention. `Fixed` supplies this by
+    /// default; null disables retention and makes `peerCertificate` return null.
+    peer_certificate: ?*stdx.buffer.Slice(u8) = null,
     /// Slots for the peer's extension payloads, behind the sink the core
     /// fills them through. One slot is enough: QUIC reads one extension,
     /// 0x0039. The core keeps the pointer for the handshake's life, so the
@@ -426,6 +430,8 @@ pub fn Fixed(comptime limits: Limits) type {
         peer_app: [limits.post_handshake]u8,
         peer_shares: [core.peer_share_storage_len]u8,
         leaf_key: [core.leaf_key_storage_len]u8,
+        peer_certificate: [limits.chain]u8,
+        peer_certificate_slice: stdx.buffer.Slice(u8),
         extension_slots: [1]tls.extension_type.ExtraExtension,
         /// What the core writes the peer's extensions into. It holds the
         /// pointer until the handshake ends, so the sink lives here beside its
@@ -448,6 +454,7 @@ pub fn Fixed(comptime limits: Limits) type {
             self.chain_count = 0;
             self.key = null;
             self.running = false;
+            self.peer_certificate_slice = .init(&self.peer_certificate);
         }
 
         /// Decode a PEM certificate chain into `der`, which it borrows until
@@ -523,6 +530,7 @@ pub fn Fixed(comptime limits: Limits) type {
                 if (name.len > limits.alpn) return error.NoSpace;
             }
             self.extension_sink = .init(&self.extension_slots);
+            self.peer_certificate_slice.clear();
             self.engine = try .init(.{
                 .slots = &self.slots,
                 .out = flight.out,
@@ -533,6 +541,7 @@ pub fn Fixed(comptime limits: Limits) type {
                 },
                 .peer_shares = &self.peer_shares,
                 .leaf_key = &self.leaf_key,
+                .peer_certificate = &self.peer_certificate_slice,
                 .extension_sink = &self.extension_sink,
                 .our_parameters = &self.our_parameters,
                 .peer_parameters = &self.peer_parameters,
@@ -793,6 +802,7 @@ pub const Tls = struct {
                 var client: core.Client = .init(storage.slots, client_config.policy);
                 client.useKeypairs(self.keypairs);
                 client.useLeafKeyStorage(storage.leaf_key);
+                if (storage.peer_certificate) |certificate| client.usePeerCertificateBuffer(certificate);
                 client.receiveExtensions(&allowed_extensions, self.extension_sink.items);
                 client.offerAlpn(client_config.alpn);
                 client.hybrid = client_config.hybrid;
@@ -826,6 +836,9 @@ pub const Tls = struct {
                 server.useKeypairs(self.keypairs);
                 server.usePeerShareStorage(storage.peer_shares);
                 server.useLeafKeyStorage(storage.leaf_key);
+                if (storage.peer_certificate) |certificate| {
+                    try server.useClientCertificateBuffer(certificate.buffer);
+                }
                 server.receiveExtensions(&allowed_extensions, self.extension_sink);
                 server.supportAlpn(server_config.alpn);
                 if (server_config.hybrid_groups.len != 0) {
@@ -879,6 +892,16 @@ pub const Tls = struct {
     pub fn peerTransportParameters(self: *const Tls) ?[]const u8 {
         const len = self.peer_parameters_len orelse return null;
         return self.peer_parameters[0..len];
+    }
+
+    /// The verified peer leaf DER retained by the handshake, or null before
+    /// connection, after an empty optional client Certificate, after PSK, or
+    /// when retention is disabled. Borrowed from the caller's storage.
+    pub fn peerCertificate(self: *const Tls) ?[]const u8 {
+        return switch (self.engine) {
+            .client => |*client| client.peerLeafDer(),
+            .server => |*server| server.peerLeafDer(),
+        };
     }
 
     /// The ALPN protocol the handshake settled on, or null.
@@ -944,6 +967,7 @@ pub const Tls = struct {
         .setTransportParameters = setParameters,
         .ownTransportParameters = ownParameters,
         .peerTransportParameters = peerParameters,
+        .peerCertificate = peerCertificateReported,
         .confirmed = isConfirmed,
         .alpn = alpnReported,
         .errorCode = errorReported,
@@ -1071,6 +1095,11 @@ pub const Tls = struct {
     fn peerParameters(ctx: *anyopaque) seam.Error!?[]const u8 {
         const self: *Tls = @ptrCast(@alignCast(ctx));
         return self.peerTransportParameters();
+    }
+
+    fn peerCertificateReported(ctx: *anyopaque) ?[]const u8 {
+        const self: *Tls = @ptrCast(@alignCast(ctx));
+        return self.peerCertificate();
     }
 
     fn isConfirmed(ctx: *anyopaque) bool {
@@ -1604,10 +1633,13 @@ fn checkServerProfile(
     } }, @splat(0x22));
     try client_driver.setTransportParameters("client");
     try server_driver.setTransportParameters("default");
+    try testing.expect(client.fixed.engine.peerCertificate() == null);
+    try testing.expect(server.fixed.engine.peerCertificate() == null);
 
     if (expected_alert) |alert| {
         try testing.expectError(error.HandshakeFailed, exchange(client_driver, server_driver));
         try testing.expectEqual(alert, server_driver.errorCode());
+        try testing.expect(server.fixed.engine.peerCertificate() == null);
         return;
     }
     try exchange(client_driver, server_driver);
@@ -1616,6 +1648,12 @@ fn checkServerProfile(
     try testing.expectEqualStrings(alpn, server.fixed.engine.selectedAlpn().?);
     try testing.expectEqualStrings(expected_parameters, client.fixed.engine.peerTransportParameters().?);
     try testing.expectEqualStrings(expected_parameters, server_driver.ownTransportParameters().?);
+    try testing.expectEqualSlices(u8, &server.chain_der, client.fixed.engine.peerCertificate().?);
+    if (with_certificate) {
+        try testing.expectEqualSlices(u8, &client.chain_der, server.fixed.engine.peerCertificate().?);
+    } else {
+        try testing.expect(server.fixed.engine.peerCertificate() == null);
+    }
 }
 
 test "RFC 9001 §8.2, ALPN selects parameters and client authentication before the server flight" {

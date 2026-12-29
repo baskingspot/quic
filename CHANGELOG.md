@@ -35,6 +35,11 @@ All notable changes to quic are recorded here. The format follows
   MAX_DATA bytes from non-control streams while leaving them available to the
   selected control stream. `Conn.releaseControlDataReserve` releases the
   reserve without any MAX_DATA update.
+- `quic-tls.Tls.peerCertificate` and `handshake.Driver.peerCertificate`
+  expose the verified peer leaf DER from caller-owned retention storage.
+  `Buffers.peer_certificate` opts out when null; `Fixed` retains by default.
+  Before connection, after an empty optional client Certificate, after PSK,
+  and after failed verification, the result is null.
 - `quic-io` now sends the `version_information` transport parameter
   (RFC 9368 §3, required by RFC 9369 §4 for version 2 endpoints) with the
   connection's version as both Chosen Version and the sole Available Version.

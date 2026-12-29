@@ -130,6 +130,8 @@ pub const VTable = struct {
     ownTransportParameters: *const fn (ctx: *anyopaque) ?[]const u8,
     /// The peer's transport parameters, or null until they arrive.
     peerTransportParameters: *const fn (ctx: *anyopaque) Error!?[]const u8,
+    /// The verified peer leaf DER, or null before verification or without one.
+    peerCertificate: *const fn (ctx: *anyopaque) ?[]const u8,
     /// Whether this endpoint's TLS handshake has completed. §4.1.2 of RFC 9001
     /// makes that the server's confirmation, not the client's: a client is
     /// confirmed by a HANDSHAKE_DONE frame, which no TLS driver can see. The
@@ -175,6 +177,10 @@ pub const Driver = struct {
         return self.vtable.peerTransportParameters(self.ctx);
     }
 
+    pub fn peerCertificate(self: Driver) ?[]const u8 {
+        return self.vtable.peerCertificate(self.ctx);
+    }
+
     pub fn confirmed(self: Driver) bool {
         return self.vtable.confirmed(self.ctx);
     }
@@ -202,6 +208,7 @@ pub const Stub = struct {
     handshake_secrets: ?Secrets = null,
     app_secrets: ?Secrets = null,
     peer_parameters: ?[]const u8 = null,
+    peer_certificate: ?[]const u8 = null,
     alpn_protocol: ?[]const u8 = null,
     /// What `suite` reports.
     cipher_suite: Suite = .aes_128_gcm_sha256,
@@ -238,6 +245,7 @@ pub const Stub = struct {
         .setTransportParameters = setTransportParameters,
         .ownTransportParameters = ownTransportParameters,
         .peerTransportParameters = peerTransportParameters,
+        .peerCertificate = peerCertificate,
         .confirmed = isConfirmed,
         .alpn = alpn,
         .errorCode = errorCode,
@@ -307,6 +315,11 @@ pub const Stub = struct {
         return self.peer_parameters;
     }
 
+    fn peerCertificate(ctx: *anyopaque) ?[]const u8 {
+        const self: *Stub = @ptrCast(@alignCast(ctx));
+        return self.peer_certificate;
+    }
+
     fn isConfirmed(ctx: *anyopaque) bool {
         const self: *Stub = @ptrCast(@alignCast(ctx));
         return self.confirmed;
@@ -362,6 +375,8 @@ test "the seam binds a driver's context and passes levels through" {
     try testing.expect((try driver.secrets(.app)) == null);
 
     try testing.expectEqualStrings("h3", driver.alpn().?);
+    stub.peer_certificate = "leaf DER";
+    try testing.expectEqualStrings("leaf DER", driver.peerCertificate().?);
     try testing.expectEqual(Suite.aes_128_gcm_sha256, driver.suite());
     try testing.expect(!driver.confirmed());
     // A selected server profile has its own current bytes.

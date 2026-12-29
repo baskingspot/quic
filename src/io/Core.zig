@@ -797,6 +797,7 @@ fn drainDriverEvents(self: *Core, wakes: ?*PendingWakes) void {
             .stream_opened, .stream_closed, .stream_credit => {
                 self.wakeSocket(wakes);
             },
+            .handshake_done => self.wakeSocket(wakes),
             .stream_readable => |id| self.wakeStreamId(id, wakes),
             .stream_reset => |info| self.wakeStreamId(info.stream_id, wakes),
             .stream_stopped => |info| self.wakeStreamId(info.stream_id, wakes),

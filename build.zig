@@ -80,6 +80,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "quic", .module = mod },
                 .{ .name = "tls", .module = dependency.module("tls") },
+                .{ .name = "stdx", .module = stdx_dep.module("stdx") },
             },
         });
         const io = b.addModule("quic-io", .{
@@ -130,6 +131,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "quic", .module = mod },
                 .{ .name = "tls", .module = dependency.module("tls") },
+                .{ .name = "stdx", .module = stdx_dep.module("stdx") },
             },
         });
         driver_test_mod.addAnonymousImport("tls_server_crt", .{
@@ -168,7 +170,10 @@ pub fn build(b: *std.Build) void {
             .root_source_file = dependency.path("tests/fixtures/server.key"),
         });
         const io_tests = b.addTest(.{ .root_module = io_test_mod });
-        test_step.dependOn(&b.addRunArtifact(io_tests).step);
+        const run_io_tests = b.addRunArtifact(io_tests);
+        test_step.dependOn(&run_io_tests.step);
+        const io_test_step = b.step("test-io", "Run the quic-io tests");
+        io_test_step.dependOn(&run_io_tests.step);
 
         const seam_mod = b.createModule(.{
             .root_source_file = b.path("tests/tls_seam.zig"),

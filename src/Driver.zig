@@ -3238,6 +3238,9 @@ pub fn rearm(self: *Driver) void {
 }
 
 /// Change the peer-stream backlog and advertise the resulting new credit.
+/// A decrease never retracts credit already advertised. A large backlog is a
+/// target, not an immediate allocation: each replenish grants only what free
+/// slots can back, bounded by RFC 9000 §19.11's 2^60 maximum.
 pub fn setPeerStreamLimit(self: *Driver, direction: stream_id.Direction, backlog: u64) void {
     switch (direction) {
         .bidi => self.peer_backlog.bidi = backlog,
@@ -4184,6 +4187,53 @@ test "RFC 9000 §4.6, Driver expands peer stream credit after bootstrap" {
     const third = try pair.client_driver.tryOpenStream(.bidi);
     try testing.expectEqual(@as(u64, 4), second.id);
     try testing.expectEqual(@as(u64, 8), third.id);
+}
+
+test "RFC 9000 §4.6, peer backlog changes are directional and never retract credit" {
+    const pair = &test_pair;
+    pair.* = .{ .server_peer_uni = 1 };
+    const t0: Duration = 11_000_000_000;
+    try pair.init(5_000, 1, t0);
+    try pair.pump(t0);
+
+    const bootstrap = try pair.client_driver.tryOpenStream(.bidi);
+    _ = try pair.client_driver.writeStream(bootstrap, "boot");
+    try pair.pump(t0 + Recovery.ms(1));
+    _ = (try pair.server_driver.acceptStream()).?;
+    pair.server_driver.setPeerStreamLimit(.bidi, 4);
+    pair.server_driver.setPeerStreamLimit(.uni, 2);
+    try pair.pump(t0 + Recovery.ms(2));
+    try testing.expectEqual(@as(u64, 5), pair.server_conn.streams_allowed.bidi);
+    try testing.expectEqual(@as(u64, 2), pair.server_conn.streams_allowed.uni);
+    try testing.expectEqual(@as(u64, 5), pair.client_conn.peer_max_streams.bidi);
+    try testing.expectEqual(@as(u64, 2), pair.client_conn.peer_max_streams.uni);
+
+    pair.server_driver.setPeerStreamLimit(.bidi, 1);
+    try pair.pump(t0 + Recovery.ms(3));
+    try testing.expectEqual(@as(u64, 5), pair.server_conn.streams_allowed.bidi);
+    try testing.expectEqual(@as(u64, 5), pair.server_conn.streams_advertised.bidi);
+    try testing.expectEqual(@as(u64, 2), pair.server_conn.streams_allowed.uni);
+    try testing.expectEqual(@as(u64, 5), pair.client_conn.peer_max_streams.bidi);
+    try testing.expectEqual(@as(u64, 2), pair.client_conn.peer_max_streams.uni);
+}
+
+test "RFC 9000 §19.11, an excessive peer backlog grants only backed credit" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 12_000_000_000;
+    try pair.init(5_000, 1, t0);
+    try pair.pump(t0);
+
+    pair.server_driver.setPeerStreamLimit(.bidi, math.maxInt(u64));
+    try pair.pump(t0 + Recovery.ms(1));
+    try testing.expect(pair.server_conn.streams_allowed.bidi <= TestPair.stream_cap);
+    try testing.expectEqual(
+        pair.server_conn.streams_allowed.bidi,
+        pair.server_conn.streams_advertised.bidi,
+    );
+    try testing.expect(pair.server_conn.streams_allowed.bidi <= TransportParameters.max_stream_count);
+    try testing.expect(pair.client_conn.peer_max_streams.bidi <= TestPair.stream_cap);
+    try testing.expect(pair.server_driver.phase != .closed);
 }
 
 test "RFC 9000 §19.5, pooled unidirectional streams carry STOP_SENDING and release cleanly" {
