@@ -11,6 +11,8 @@ All notable changes to quic are recorded here. The format follows
   select the application error code for the `RESET_STREAM` answering a peer's
   `STOP_SENDING` synchronously in Ready, Send, and Data Sent, before any
   transmit. The default remains copying the peer's code (RFC 9000 §3.5).
+  A mapped code above `varint.max` fails with `error.Overflow` before the
+  send half changes.
 - `ReceiveStream.readReset` returns `ReceiveStream.Reset` with both
   `error_code` and the exact wire `final_size`; `Driver.Event.stream_reset`
   carries the same `final_size` alongside `stream_id` and `error_code`.

@@ -3778,6 +3778,13 @@ test "RFC 9000 §3.5, STOP_SENDING response codes are mapped before every applic
         .{ .state = .ready, .peer_code = 0x104, .mapped_code = 0x101, .expected_code = 0x101, .final_size = 0 },
         .{ .state = .send, .peer_code = 0x104, .mapped_code = 0x101, .expected_code = 0x101, .final_size = 5 },
         .{ .state = .data_sent, .peer_code = 0x104, .mapped_code = 0x105, .expected_code = 0x105, .final_size = 5 },
+        .{
+            .state = .ready,
+            .peer_code = 0x104,
+            .mapped_code = varint.max,
+            .expected_code = varint.max,
+            .final_size = 0,
+        },
     };
 
     for (cases) |case| {
