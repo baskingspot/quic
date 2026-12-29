@@ -68,6 +68,15 @@ pub const Error = error{
 /// and this one is what TLS may pick, which is two different sets. Reporting a
 /// suite this package cannot do is a named error, not a quiet fall back to
 /// AES-128-GCM.
+/// RFC 8446 §7.5 exporter failures. `UnexpectedCall` means not connected.
+pub const ExportError = error{
+    UnexpectedCall,
+    EmptyLabel,
+    LabelTooLong,
+    ContextTooLong,
+    OutputTooLong,
+};
+
 pub const Suite = enum {
     aes_128_gcm_sha256,
     aes_256_gcm_sha384,
@@ -132,6 +141,13 @@ pub const VTable = struct {
     peerTransportParameters: *const fn (ctx: *anyopaque) Error!?[]const u8,
     /// The verified peer leaf DER, or null before verification or without one.
     peerCertificate: *const fn (ctx: *anyopaque) ?[]const u8,
+    /// RFC 8446 §7.5 exported keying material, after connection only.
+    exportKeyingMaterial: *const fn (
+        ctx: *anyopaque,
+        label: []const u8,
+        context: ?[]const u8,
+        out: []u8,
+    ) ExportError!void,
     /// Whether this endpoint's TLS handshake has completed. §4.1.2 of RFC 9001
     /// makes that the server's confirmation, not the client's: a client is
     /// confirmed by a HANDSHAKE_DONE frame, which no TLS driver can see. The
@@ -181,6 +197,15 @@ pub const Driver = struct {
         return self.vtable.peerCertificate(self.ctx);
     }
 
+    pub fn exportKeyingMaterial(
+        self: Driver,
+        label: []const u8,
+        context: ?[]const u8,
+        out: []u8,
+    ) ExportError!void {
+        return self.vtable.exportKeyingMaterial(self.ctx, label, context, out);
+    }
+
     pub fn confirmed(self: Driver) bool {
         return self.vtable.confirmed(self.ctx);
     }
@@ -221,6 +246,7 @@ pub const Stub = struct {
     app_secrets_after_feed: bool = false,
     /// What `errorCode` reports after a failed call.
     failure: u64 = 0,
+    export_byte: u8 = 0xa5,
     fail_next: bool = false,
     fail_feed: bool = false,
 
@@ -246,6 +272,7 @@ pub const Stub = struct {
         .ownTransportParameters = ownTransportParameters,
         .peerTransportParameters = peerTransportParameters,
         .peerCertificate = peerCertificate,
+        .exportKeyingMaterial = exportKeyingMaterial,
         .confirmed = isConfirmed,
         .alpn = alpn,
         .errorCode = errorCode,
@@ -320,6 +347,23 @@ pub const Stub = struct {
         return self.peer_certificate;
     }
 
+    fn exportKeyingMaterial(
+        ctx: *anyopaque,
+        label: []const u8,
+        context: ?[]const u8,
+        out: []u8,
+    ) ExportError!void {
+        const self: *Stub = @ptrCast(@alignCast(ctx));
+        if (!self.confirmed) return error.UnexpectedCall;
+        if (label.len == 0) return error.EmptyLabel;
+        if (label.len > 249) return error.LabelTooLong;
+        if (context) |bytes| {
+            if (bytes.len > 255) return error.ContextTooLong;
+        }
+        if (out.len > 255 * 32) return error.OutputTooLong;
+        @memset(out, self.export_byte);
+    }
+
     fn isConfirmed(ctx: *anyopaque) bool {
         const self: *Stub = @ptrCast(@alignCast(ctx));
         return self.confirmed;
@@ -379,6 +423,16 @@ test "the seam binds a driver's context and passes levels through" {
     try testing.expectEqualStrings("leaf DER", driver.peerCertificate().?);
     try testing.expectEqual(Suite.aes_128_gcm_sha256, driver.suite());
     try testing.expect(!driver.confirmed());
+    var exported: [32]u8 = undefined;
+    try testing.expectError(error.UnexpectedCall, driver.exportKeyingMaterial(
+        "EXPORTER-Channel-Binding",
+        null,
+        &exported,
+    ));
+    stub.confirmed = true;
+    try driver.exportKeyingMaterial("EXPORTER-Channel-Binding", null, &exported);
+    try testing.expectEqualSlices(u8, &@as([32]u8, @splat(0xa5)), &exported);
+    stub.confirmed = false;
     // A selected server profile has its own current bytes.
     stub.selected_parameters = "selected";
     try testing.expectEqualStrings("selected", driver.ownTransportParameters().?);

@@ -37,9 +37,15 @@ All notable changes to quic are recorded here. The format follows
   reserve without any MAX_DATA update.
 - `quic-tls.Tls.peerCertificate` and `handshake.Driver.peerCertificate`
   expose the verified peer leaf DER from caller-owned retention storage.
-  `Buffers.peer_certificate` opts out when null; `Fixed` retains by default.
-  Before connection, after an empty optional client Certificate, after PSK,
-  and after failed verification, the result is null.
+  `Buffers.peer_certificate` opts out when null. `Fixed` retains only when
+  `Limits.retain_peer_certificate` is set, adding `limits.chain + 16` bytes;
+  the default adds no storage. Before connection, after an empty optional
+  client Certificate, after PSK, and after failed verification, the result is null.
+- `quic-tls.Tls.exportKeyingMaterial` and
+  `handshake.Driver.exportKeyingMaterial` derive RFC 8446 §7.5 exporters into
+  caller-owned output, including RFC 9266 `EXPORTER-Channel-Binding` with an
+  empty context and 32 bytes. Before connection the error is
+  `error.UnexpectedCall`; label, context, and output limits stay named.
 - `quic-io` now sends the `version_information` transport parameter
   (RFC 9368 §3, required by RFC 9369 §4 for version 2 endpoints) with the
   connection's version as both Chosen Version and the sole Available Version.

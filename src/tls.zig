@@ -149,8 +149,8 @@ pub const Buffers = struct {
     /// certificate verification. Must be `handshake_core.leaf_key_storage_len`
     /// bytes.
     leaf_key: []u8,
-    /// Optional verified peer leaf DER retention. `Fixed` supplies this by
-    /// default; null disables retention and makes `peerCertificate` return null.
+    /// Optional verified peer leaf DER retention. `Fixed` supplies this when
+    /// `Limits.retain_peer_certificate` is set; null disables retention.
     peer_certificate: ?*stdx.buffer.Slice(u8) = null,
     /// Slots for the peer's extension payloads, behind the sink the core
     /// fills them through. One slot is enough: QUIC reads one extension,
@@ -285,6 +285,9 @@ pub const Limits = struct {
     /// The longest message the peer may send after the handshake, in bytes: a
     /// client's NewSessionTicket is the one that is not small.
     post_handshake: u32 = 512,
+    /// Retain verified peer leaf DER for `peerCertificate`. Off adds no storage;
+    /// on adds bounded DER storage and retention bookkeeping per connection.
+    retain_peer_certificate: bool = false,
 };
 
 /// The core's queue of outputs: a server's flight is four messages and three
@@ -424,14 +427,16 @@ pub fn Fixed(comptime limits: Limits) type {
 
     return struct {
         const Self = @This();
+        const PeerCertificateRetention = struct {
+            bytes: [limits.chain]u8,
+            slice: stdx.buffer.Slice(u8),
+        };
 
         engine: Tls,
         slots: [output_slots]tls.level.Output,
         peer_app: [limits.post_handshake]u8,
         peer_shares: [core.peer_share_storage_len]u8,
         leaf_key: [core.leaf_key_storage_len]u8,
-        peer_certificate: [limits.chain]u8,
-        peer_certificate_slice: stdx.buffer.Slice(u8),
         extension_slots: [1]tls.extension_type.ExtraExtension,
         /// What the core writes the peer's extensions into. It holds the
         /// pointer until the handshake ends, so the sink lives here beside its
@@ -447,6 +452,7 @@ pub fn Fixed(comptime limits: Limits) type {
         /// Loaded by `loadKey`, freed by `deinit`.
         key: ?tls.signature.PrivateKey,
         running: bool,
+        peer_certificate: if (limits.retain_peer_certificate) PeerCertificateRetention else void,
 
         /// Put the storage in its empty state: no chain or key loaded, no
         /// engine running. `deinit` is safe from here on.
@@ -454,7 +460,9 @@ pub fn Fixed(comptime limits: Limits) type {
             self.chain_count = 0;
             self.key = null;
             self.running = false;
-            self.peer_certificate_slice = .init(&self.peer_certificate);
+            if (limits.retain_peer_certificate) {
+                self.peer_certificate.slice = .init(&self.peer_certificate.bytes);
+            }
         }
 
         /// Decode a PEM certificate chain into `der`, which it borrows until
@@ -530,7 +538,7 @@ pub fn Fixed(comptime limits: Limits) type {
                 if (name.len > limits.alpn) return error.NoSpace;
             }
             self.extension_sink = .init(&self.extension_slots);
-            self.peer_certificate_slice.clear();
+            if (limits.retain_peer_certificate) self.peer_certificate.slice.clear();
             self.engine = try .init(.{
                 .slots = &self.slots,
                 .out = flight.out,
@@ -541,7 +549,7 @@ pub fn Fixed(comptime limits: Limits) type {
                 },
                 .peer_shares = &self.peer_shares,
                 .leaf_key = &self.leaf_key,
-                .peer_certificate = &self.peer_certificate_slice,
+                .peer_certificate = if (limits.retain_peer_certificate) &self.peer_certificate.slice else null,
                 .extension_sink = &self.extension_sink,
                 .our_parameters = &self.our_parameters,
                 .peer_parameters = &self.peer_parameters,
@@ -904,6 +912,31 @@ pub const Tls = struct {
         };
     }
 
+    /// RFC 8446 §7.5 exported keying material, after connection only.
+    pub fn exportKeyingMaterial(
+        self: *const Tls,
+        label: []const u8,
+        context: ?[]const u8,
+        out: []u8,
+    ) seam.ExportError!void {
+        return switch (self.engine) {
+            .client => |*client| exportCore(client, label, context, out),
+            .server => |*server| exportCore(server, label, context, out),
+        };
+    }
+
+    fn exportCore(
+        engine: anytype,
+        label: []const u8,
+        context: ?[]const u8,
+        out: []u8,
+    ) seam.ExportError!void {
+        return engine.exportKeyingMaterial(label, context, out) catch |err| switch (err) {
+            error.NotConnected => error.UnexpectedCall,
+            else => |other| other,
+        };
+    }
+
     /// The ALPN protocol the handshake settled on, or null.
     pub fn selectedAlpn(self: *const Tls) ?[]const u8 {
         if (self.alpn_len == 0) return null;
@@ -968,6 +1001,7 @@ pub const Tls = struct {
         .ownTransportParameters = ownParameters,
         .peerTransportParameters = peerParameters,
         .peerCertificate = peerCertificateReported,
+        .exportKeyingMaterial = exportKeyingMaterialReported,
         .confirmed = isConfirmed,
         .alpn = alpnReported,
         .errorCode = errorReported,
@@ -1100,6 +1134,16 @@ pub const Tls = struct {
     fn peerCertificateReported(ctx: *anyopaque) ?[]const u8 {
         const self: *Tls = @ptrCast(@alignCast(ctx));
         return self.peerCertificate();
+    }
+
+    fn exportKeyingMaterialReported(
+        ctx: *anyopaque,
+        label: []const u8,
+        context: ?[]const u8,
+        out: []u8,
+    ) seam.ExportError!void {
+        const self: *Tls = @ptrCast(@alignCast(ctx));
+        return self.exportKeyingMaterial(label, context, out);
     }
 
     fn isConfirmed(ctx: *anyopaque) bool {
@@ -1600,7 +1644,29 @@ const profile_limits: Limits = .{
     .chain = fixture.certificate_der,
     .alpn = 32,
     .parameters = 64,
+    .retain_peer_certificate = true,
 };
+
+test "Fixed peer certificate retention is a bounded comptime opt-in" {
+    const Off = Fixed(.{ .chain = 4096 });
+    const On = Fixed(.{ .chain = 4096, .retain_peer_certificate = true });
+    const alignment = @alignOf(stdx.buffer.Slice(u8));
+    const retention_size = std.mem.alignForward(
+        usize,
+        4096 + @sizeOf(stdx.buffer.Slice(u8)),
+        alignment,
+    );
+    try testing.expectEqual(retention_size - alignment, @sizeOf(On) - @sizeOf(Off));
+
+    const SmallOff = Fixed(.{ .chain = fixture.certificate_der });
+    const SmallOn = Fixed(.{ .chain = fixture.certificate_der, .retain_peer_certificate = true });
+    const small_retention_size = std.mem.alignForward(
+        usize,
+        fixture.certificate_der + @sizeOf(stdx.buffer.Slice(u8)),
+        alignment,
+    );
+    try testing.expectEqual(small_retention_size - alignment, @sizeOf(SmallOn) - @sizeOf(SmallOff));
+}
 
 fn checkServerProfile(
     alpn: []const u8,
@@ -1635,6 +1701,12 @@ fn checkServerProfile(
     try server_driver.setTransportParameters("default");
     try testing.expect(client.fixed.engine.peerCertificate() == null);
     try testing.expect(server.fixed.engine.peerCertificate() == null);
+    var premature: [32]u8 = undefined;
+    try testing.expectError(error.UnexpectedCall, client.fixed.engine.exportKeyingMaterial(
+        "EXPORTER-Channel-Binding",
+        null,
+        &premature,
+    ));
 
     if (expected_alert) |alert| {
         try testing.expectError(error.HandshakeFailed, exchange(client_driver, server_driver));
@@ -1649,6 +1721,11 @@ fn checkServerProfile(
     try testing.expectEqualStrings(expected_parameters, client.fixed.engine.peerTransportParameters().?);
     try testing.expectEqualStrings(expected_parameters, server_driver.ownTransportParameters().?);
     try testing.expectEqualSlices(u8, &server.chain_der, client.fixed.engine.peerCertificate().?);
+    var client_export: [32]u8 = undefined;
+    var server_export: [32]u8 = undefined;
+    try client.fixed.engine.exportKeyingMaterial("EXPORTER-Channel-Binding", null, &client_export);
+    try server.fixed.engine.exportKeyingMaterial("EXPORTER-Channel-Binding", "", &server_export);
+    try testing.expectEqualSlices(u8, &client_export, &server_export);
     if (with_certificate) {
         try testing.expectEqualSlices(u8, &client.chain_der, server.fixed.engine.peerCertificate().?);
     } else {
