@@ -1186,6 +1186,11 @@ All notable changes to quic are recorded here. The format follows
   packets before its TLS handshake completes (RFC 9001 §5.7). Early application
   packets drop without changing receive state. A packet coalesced behind the
   client's Finished is processed after the state transition.
+- Peer streams opened out of order now create every lower-numbered stream of
+  the same type (RFC 9000 §§2.1 and 3.2). `Driver.acceptStream` returns each
+  implicit stream once in ID order, and delayed frames for reclaimed IDs are
+  ignored. `STREAM_DATA_BLOCKED` now creates its stream too. Creation checks
+  peer credit and free slots before opening any gap.
 - A socket receive failure now ends the send task as well. The failure path
   wakes the parked sender, the sender exits when it sees the failure, and
   `Endpoint.accept` returns the error only after stopping the socket's tasks,

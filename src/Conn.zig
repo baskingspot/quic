@@ -1268,8 +1268,12 @@ streams_advertised: StreamLimits,
 /// §2.1: how many streams this endpoint has opened, per direction, counting
 /// ordinals. An id below it was created at some point; one at or above it never
 /// was. `closeStream` frees a slot and the machine keeps no record of the id, so
-/// this is the only memory of a stream that is gone.
+/// this is the only memory of a local stream that is gone.
 opened_local: StreamLimits,
+/// §2.1: the peer's corresponding high-water marks. Every lower ID of the same
+/// type was created, explicitly or implicitly, and an absent one is closed rather
+/// than a gap to open again.
+opened_peer: StreamLimits,
 /// §4.6: how many streams the peer has permitted this endpoint to open, per
 /// direction, counting closed ones. MAX_STREAMS raises it and nothing lowers it.
 peer_max_streams: StreamLimits,
@@ -1401,6 +1405,7 @@ pub fn init(config: Config) Conn {
         },
         .parameters = .pending,
         .opened_local = StreamLimits.empty,
+        .opened_peer = StreamLimits.empty,
         .peer_max_streams = StreamLimits.empty,
         .initial = .{
             .send_keys = send_keys,
@@ -1954,11 +1959,11 @@ fn finish(
             // machine has no other use for them, so the space check is all it
             // owes before handing them to the caller.
             .data_blocked,
-            .stream_data_blocked,
             .new_connection_id,
             .path_challenge,
             .path_response,
             => if (raw.id != .app) return error.WrongFrameSpace,
+            .stream_data_blocked => |blocked| try self.onStreamDataBlocked(raw.id, blocked.stream_id),
             .streams_blocked => |blocked| try self.onStreamsBlocked(raw.id, blocked),
             .retire_connection_id => |sequence| try self.onRetireConnectionId(raw.id, sequence),
             .new_token => try self.onNewToken(raw.id),
@@ -3239,24 +3244,73 @@ pub fn joinStream(self: *Conn, id: u64) Error!*Stream {
     return existing;
 }
 
-/// The stream for an incoming STREAM frame, opening it if this is the first
-/// frame on it.
+/// The stream for an incoming frame, creating it and every lower-numbered
+/// peer stream of the same type that §2.1 says must exist first.
 ///
-/// §2.1: a stream exists as soon as a frame for it arrives, so an unknown id is
-/// the ordinary case and never an error. A full table is `error.StreamLimit`,
-/// which the peer must see: §4.6 closes the connection with STREAM_LIMIT_ERROR.
-fn streamFor(self: *Conn, id: u64) Error!*Stream {
+/// An absent ID below the high-water mark is a reclaimed stream, so a delayed
+/// frame returns null rather than reopening it. Credit and free slots are
+/// checked for the whole new range before any stream changes, which also bounds
+/// the creation loop by the caller's storage rather than by the wire ID.
+fn streamFor(self: *Conn, id: u64) Error!?*Stream {
     if (self.stream_table.get(id)) |slot| return streamOf(slot);
+    if (locallyInitiated(self, id)) return error.StreamState;
 
-    const index = self.freeStream() orelse return error.StreamLimit;
+    const direction = stream_id.direction(id);
+    const opened = switch (direction) {
+        .bidi => self.opened_peer.bidi,
+        .uni => self.opened_peer.uni,
+    };
+    const ordinal = stream_id.index(id);
+    if (ordinal < opened) return null;
+
+    const allowed = switch (direction) {
+        .bidi => self.streams_allowed.bidi,
+        .uni => self.streams_allowed.uni,
+    };
+    if (ordinal >= allowed) return error.StreamLimit;
+    const needed = ordinal + 1 - opened;
+    const free: u64 = @intCast(self.stream_table.capacity() - self.stream_table.count());
+    if (needed > free) return error.StreamLimit;
+
+    const kind = stream_id.kind(id);
+    var next = opened;
+    while (next <= ordinal) : (next += 1) {
+        _ = self.openPeerStream(kind.at(next) catch unreachable);
+    }
+    switch (direction) {
+        .bidi => self.opened_peer.bidi = ordinal + 1,
+        .uni => self.opened_peer.uni = ordinal + 1,
+    }
+    return self.stream(id);
+}
+
+/// Place one receive-only peer stream. `streamFor` has already proved the ID
+/// absent and a slot available, so this step cannot fail after the gap starts.
+fn openPeerStream(self: *Conn, id: u64) *Stream {
+    const index = self.freeStream() orelse unreachable;
     const entry = &self.streams[index];
     self.noteStreamTaken(index);
     entry.recv = ReceiveStream.init(id, entry.recv_buffer, entry.recv_limit_bytes);
     entry.recv.attachPool(&self.range_pool);
     entry.max_stream_data = .idle;
     entry.halves = .recv_only;
-    _ = try self.stream_table.open(id, null, &entry.recv);
+    _ = self.stream_table.open(id, null, &entry.recv) catch unreachable;
     return entry;
+}
+
+/// The receive half an incoming STREAM, STREAM_DATA_BLOCKED, or RESET_STREAM
+/// names. A delayed frame for a reclaimed local or peer stream has no home and
+/// is ignored; a locally initiated stream that never existed is a state error.
+fn streamForReceive(self: *Conn, id: u64) Error!?*Stream {
+    if (self.stream(id)) |known| {
+        if (!known.canRecv()) return error.StreamState;
+        return known;
+    }
+    if (locallyInitiated(self, id)) {
+        if (!everOpened(self, id)) return error.StreamState;
+        return null;
+    }
+    return self.streamFor(id);
 }
 
 /// §4.6: free a stream's slot once both halves are finished, so the credit it
@@ -3366,18 +3420,7 @@ fn onStreamFrame(
     // §12.4: Initial and Handshake packets carry no STREAM frames.
     if (space != .app) return error.WrongFrameSpace;
 
-    // §19.8: a STREAM frame for a send-only stream, or for a locally initiated
-    // stream this endpoint never created, is STREAM_STATE_ERROR. A stream it
-    // created and has since closed is a delayed frame to ignore (§3.3), which
-    // `everOpened` is what tells apart.
-    if (self.stream(frame_stream.id)) |known| {
-        if (!known.canRecv()) return error.StreamState;
-    } else if (locallyInitiated(self, frame_stream.id)) {
-        if (!everOpened(self, frame_stream.id)) return error.StreamState;
-        return;
-    }
-
-    const entry = try self.streamFor(frame_stream.id);
+    const entry = (try self.streamForReceive(frame_stream.id)) orelse return;
     const before = entry.recv.highest;
     // §3.2: what the application can see is the contiguous run from its read
     // point, so that end and the Data Recvd state are what a report is about.
@@ -3434,22 +3477,7 @@ fn onResetStream(
     // §12.4: RESET_STREAM belongs to the application space.
     if (space != .app) return error.WrongFrameSpace;
 
-    // §19.4: a RESET_STREAM for a send-only stream is STREAM_STATE_ERROR. A
-    // unidirectional stream this endpoint opened has no receive half to reset,
-    // and the peer cannot have sent data on it.
-    if (sendOnly(self, reset.stream_id)) return error.StreamState;
-
-    // §3.3: a RESET_STREAM for a locally initiated stream that is no longer
-    // open is a delayed frame for a stream this endpoint opened and closed. The
-    // slot can be bare, so reopening it through streamFor would either resurrect
-    // a closed stream or trip ReceiveStream.init on an empty ring. Ignore it.
-    // A locally initiated stream that was never opened is STREAM_STATE_ERROR.
-    if (locallyInitiated(self, reset.stream_id) and self.stream(reset.stream_id) == null) {
-        if (!everOpened(self, reset.stream_id)) return error.StreamState;
-        return;
-    }
-
-    const entry = try self.streamFor(reset.stream_id);
+    const entry = (try self.streamForReceive(reset.stream_id)) orelse return;
     const already_reset = entry.recv.state == .reset_recvd;
     try entry.recv.onReset(reset.error_code, reset.final_size);
     // §3.2: a duplicate that arrives after the application consumed the reset
@@ -3488,9 +3516,17 @@ fn streamForCredit(self: *Conn, id: u64) Error!?*Stream {
         return null;
     }
 
-    _ = try self.streamFor(id);
+    _ = (try self.streamFor(id)) orelse return null;
     const joined = try self.joinStream(id);
     return joined;
+}
+
+/// §19.13: a blocked sender also creates the receive part of its stream.
+/// The frame remains caller-visible for flow-control tuning after the machine
+/// applies the §2.1 and §3.2 creation rules.
+fn onStreamDataBlocked(self: *Conn, space: SpaceId, id: u64) Error!void {
+    if (space != .app) return error.WrongFrameSpace;
+    _ = try self.streamForReceive(id);
 }
 
 /// §19.9: the peer raised the connection-wide allowance.
@@ -3646,13 +3682,6 @@ fn onStopSending(
         .reset = false,
         .reset_owed = stop.error_code,
     });
-}
-
-/// Whether this endpoint may never receive on `id`: a unidirectional stream it
-/// opened itself.
-fn sendOnly(self: *const Conn, id: u64) bool {
-    if (stream_id.direction(id) != .uni) return false;
-    return locallyInitiated(self, id);
 }
 
 /// Whether this endpoint may never send on `id`: a unidirectional stream the
@@ -6472,6 +6501,7 @@ test "RFC 9000 §19.8, a packed packet reports its number and the frames it carr
         .stream_slots = &server_slots,
         .streams = &server_streams,
         .receive_limit = 1024,
+        .max_streams_bidi = 2,
     });
     const client_secret: [protection.secret_length]u8 = @splat(0x41);
     const server_secret: [protection.secret_length]u8 = @splat(0x42);
@@ -6571,6 +6601,7 @@ test "RFC 9000 §13.2.1, an ACK-only packet owes no acknowledgment" {
         .stream_slots = &server_slots,
         .streams = &server_streams,
         .receive_limit = 1024,
+        .max_streams_bidi = 1,
     });
     const client_secret: [protection.secret_length]u8 = @splat(0x61);
     const server_secret: [protection.secret_length]u8 = @splat(0x62);
@@ -9365,15 +9396,229 @@ test "RFC 9000 §2.1, opening a stream takes the peer's limit for it" {
     try testing.expectError(error.AlreadyOpen, client.openStream(0));
 }
 
+const PeerStreamFixture = struct {
+    const capacity = 8;
+
+    client_loss: LossTables = .{},
+    server_loss: LossTables = .{},
+    client: Conn = undefined,
+    server: Conn = undefined,
+    server_sends: [capacity][64]u8 = undefined,
+    server_rings: [capacity][64]u8 = undefined,
+    server_slots: [capacity]StreamTable.Slot = undefined,
+    server_streams: [capacity]Conn.Stream = undefined,
+    acked: [8]Recovery.SentPacket = undefined,
+    lost: [8]Recovery.SentPacket = undefined,
+    report: Recovery.Events = undefined,
+    stream_events: [8]StreamEvent = undefined,
+    datagram: [1024]u8 = undefined,
+    plaintext: [1400]u8 = undefined,
+    frames: [8]frame.Frame = undefined,
+    payload: [128]u8 = undefined,
+
+    fn init(self: *PeerStreamFixture) void {
+        const dcid = [_]u8{ 0x2d, 0x2e };
+        self.report = .init(&self.acked, &self.lost);
+        for (0..capacity) |index| {
+            self.server_streams[index] = Conn.Stream.init(
+                &self.server_sends[index],
+                &self.server_rings[index],
+                64,
+            );
+        }
+        self.client = .init(.{
+            .role = .client,
+            .loss = self.client_loss.value(),
+            .original_destination_connection_id = &dcid,
+            .destination_connection_id = &dcid,
+            .source_connection_id = &.{0x2f},
+        });
+        self.server = .init(.{
+            .role = .server,
+            .loss = self.server_loss.value(),
+            .original_destination_connection_id = &dcid,
+            .destination_connection_id = &.{0x2f},
+            .source_connection_id = &dcid,
+            .stream_slots = &self.server_slots,
+            .streams = &self.server_streams,
+            .receive_limit = 1024,
+            .max_streams_bidi = 3,
+            .max_streams_uni = 3,
+            .peer = .{
+                .stream_data = .{ .bidi_remote = 64, .bidi_local = 64, .uni = 64 },
+                .max_streams = .{ .bidi = 8, .uni = 8 },
+            },
+        });
+        installApp(&self.client, &self.server, @splat(0x30), @splat(0x31));
+    }
+
+    fn feed(self: *PeerStreamFixture, value: frame.Frame) !Opened {
+        var writer: Writer = .init(&self.payload);
+        try frame.write(&writer, value);
+        const sent = try self.client.writeFrames(.app, writer.written(), &self.datagram, .data(0));
+        return self.server.feed(
+            self.datagram[0..sent],
+            &self.plaintext,
+            &self.frames,
+            &self.stream_events,
+            &self.report,
+            0,
+        );
+    }
+};
+
+fn expectPeerStreams(f: *PeerStreamFixture, expected: []const u64) !void {
+    try testing.expectEqual(expected.len, f.server.stream_table.count());
+    for (expected) |id| try testing.expect(f.server.stream(id) != null);
+}
+
+fn expectStreamPayload(f: *PeerStreamFixture, id: u64, expected: []const u8) !void {
+    const entry = f.server.stream(id) orelse return error.TestUnexpectedResult;
+    var buffer: [32]u8 = undefined;
+    const read = try entry.recv.readInto(&buffer);
+    try testing.expectEqualStrings(expected, buffer[0..read]);
+}
+
+test "RFC 9000 §§2.1,3.2, every opening frame creates lower-numbered peer streams" {
+    inline for (.{
+        frame.Frame{ .stream = .{ .id = 8, .offset = 0, .data = "x", .fin = false, .length_present = true } },
+        frame.Frame{ .stream_data_blocked = .{ .stream_id = 8, .maximum = 0 } },
+        frame.Frame{ .reset_stream = .{ .stream_id = 8, .error_code = 7, .final_size = 0 } },
+        frame.Frame{ .max_stream_data = .{ .stream_id = 8, .maximum = 64 } },
+        frame.Frame{ .stop_sending = .{ .stream_id = 8, .error_code = 7 } },
+    }) |value| {
+        var f: PeerStreamFixture = .{};
+        f.init();
+        const opened = try f.feed(value);
+        try expectPeerStreams(&f, &.{ 0, 4, 8 });
+        try testing.expect(f.server.stream(2) == null);
+        switch (value) {
+            .stream_data_blocked => try testing.expectEqual(@as(usize, 1), opened.frames.len),
+            else => {},
+        }
+    }
+}
+
+test "RFC 9000 §2.1, reordered later frames join their existing implicit streams" {
+    var f: PeerStreamFixture = .{};
+    f.init();
+    _ = try f.feed(.{ .stream = .{ .id = 8, .offset = 0, .data = "eight", .fin = false, .length_present = true } });
+    try expectPeerStreams(&f, &.{ 0, 4, 8 });
+
+    _ = try f.feed(.{ .stream = .{ .id = 4, .offset = 0, .data = "four", .fin = false, .length_present = true } });
+    _ = try f.feed(.{ .stream = .{ .id = 0, .offset = 0, .data = "zero", .fin = false, .length_present = true } });
+    try expectPeerStreams(&f, &.{ 0, 4, 8 });
+    try expectStreamPayload(&f, 0, "zero");
+    try expectStreamPayload(&f, 4, "four");
+    try expectStreamPayload(&f, 8, "eight");
+}
+
+test "RFC 9000 §§2.1,3.3, reclaimed peer stream IDs never reopen" {
+    var f: PeerStreamFixture = .{};
+    f.init();
+    _ = try f.feed(.{ .stream = .{ .id = 8, .offset = 0, .data = "", .fin = false, .length_present = true } });
+    _ = try f.feed(.{ .stream = .{ .id = 0, .offset = 0, .data = "gone", .fin = true, .length_present = true } });
+    try expectStreamPayload(&f, 0, "gone");
+    try f.server.closeStream(0);
+    try testing.expect(f.server.stream(0) == null);
+
+    // The next ID reuses the reclaimed entry without resurrecting stream 0.
+    _ = try f.feed(.{ .stream = .{ .id = 12, .offset = 0, .data = "", .fin = false, .length_present = true } });
+    try expectPeerStreams(&f, &.{ 4, 8, 12 });
+    inline for (.{
+        frame.Frame{ .stream = .{ .id = 0, .offset = 0, .data = "late", .fin = false, .length_present = true } },
+        frame.Frame{ .stream_data_blocked = .{ .stream_id = 0, .maximum = 4 } },
+        frame.Frame{ .reset_stream = .{ .stream_id = 0, .error_code = 7, .final_size = 4 } },
+        frame.Frame{ .max_stream_data = .{ .stream_id = 0, .maximum = 64 } },
+        frame.Frame{ .stop_sending = .{ .stream_id = 0, .error_code = 7 } },
+    }) |delayed| {
+        _ = try f.feed(delayed);
+        try testing.expect(f.server.stream(0) == null);
+        try expectPeerStreams(&f, &.{ 4, 8, 12 });
+    }
+}
+
+test "RFC 9000 §2.1, peer unidirectional and bidirectional creation are independent" {
+    var f: PeerStreamFixture = .{};
+    f.init();
+    _ = try f.feed(.{ .stream = .{ .id = 6, .offset = 0, .data = "", .fin = false, .length_present = true } });
+    try expectPeerStreams(&f, &.{ 2, 6 });
+    try testing.expect(f.server.stream(0) == null);
+
+    _ = try f.feed(.{ .stream = .{ .id = 8, .offset = 0, .data = "", .fin = false, .length_present = true } });
+    try expectPeerStreams(&f, &.{ 0, 2, 4, 6, 8 });
+    _ = try f.feed(.{ .stream = .{ .id = 10, .offset = 0, .data = "", .fin = false, .length_present = true } });
+    try expectPeerStreams(&f, &.{ 0, 2, 4, 6, 8, 10 });
+    f.server.streams_allowed.bidi = 4;
+    f.server.streams_advertised.bidi = 4;
+    _ = try f.feed(.{ .stream = .{ .id = 12, .offset = 0, .data = "", .fin = false, .length_present = true } });
+    try expectPeerStreams(&f, &.{ 0, 2, 4, 6, 8, 10, 12 });
+}
+
+test "RFC 9000 §4.6, an out-of-order peer stream beyond credit opens no gaps" {
+    var f: PeerStreamFixture = .{};
+    f.init();
+    f.server.streams_allowed.bidi = 2;
+    f.server.streams_advertised.bidi = 2;
+    try testing.expectError(error.StreamLimit, f.feed(.{ .stream = .{
+        .id = 8,
+        .offset = 0,
+        .data = "x",
+        .fin = false,
+        .length_present = true,
+    } }));
+    try testing.expectEqual(@as(usize, 0), f.server.stream_table.count());
+}
+
+test "RFC 9000 §2.1, insufficient storage refuses the whole implicit gap" {
+    var f: PeerStreamFixture = .{};
+    f.init();
+    const kind: stream_id.Kind = .{ .initiator = .server, .direction = .bidi };
+    for (0..6) |ordinal| _ = try f.server.openStream(try kind.at(ordinal));
+    try testing.expectEqual(@as(usize, 6), f.server.stream_table.count());
+
+    try testing.expectError(error.StreamLimit, f.feed(.{ .stream = .{
+        .id = 8,
+        .offset = 0,
+        .data = "x",
+        .fin = false,
+        .length_present = true,
+    } }));
+    try testing.expectEqual(@as(usize, 6), f.server.stream_table.count());
+    try testing.expect(f.server.stream(0) == null);
+    try testing.expect(f.server.stream(4) == null);
+    try testing.expect(f.server.stream(8) == null);
+}
+
+test "RFC 9000 §2.1, a huge implicit gap is refused before ID iteration" {
+    var f: PeerStreamFixture = .{};
+    f.init();
+    f.server.streams_allowed.bidi = max_streams;
+    f.server.streams_advertised.bidi = max_streams;
+    const kind: stream_id.Kind = .{ .initiator = .client, .direction = .bidi };
+    const huge = try kind.at((stream_id.max - 3) / 4);
+    try testing.expectError(error.StreamLimit, f.feed(.{ .stream = .{
+        .id = huge,
+        .offset = 0,
+        .data = "x",
+        .fin = false,
+        .length_present = true,
+    } }));
+    try testing.expectEqual(@as(usize, 0), f.server.stream_table.count());
+}
+
 test "RFC 9000 §2.1, a STREAM frame for an unknown stream opens it" {
     var acked: [16]Recovery.SentPacket = undefined;
     var lost: [16]Recovery.SentPacket = undefined;
     var report: Recovery.Events = .init(&acked, &lost);
     var stream_events: [16]StreamEvent = undefined;
     const dcid = [_]u8{ 0x21, 0x22 };
-    var ring: [64]u8 = undefined;
+    var rings: [2][64]u8 = .{ undefined, undefined };
     var slots: [2]StreamTable.Slot = undefined;
-    var streams: [2]Conn.Stream = .{ Conn.Stream.init("", &ring, 64), Conn.Stream.empty };
+    var streams: [2]Conn.Stream = .{
+        Conn.Stream.init("", &rings[0], 64),
+        Conn.Stream.init("", &rings[1], 64),
+    };
 
     var client_loss: LossTables = .{};
 
@@ -9394,6 +9639,7 @@ test "RFC 9000 §2.1, a STREAM frame for an unknown stream opens it" {
         .stream_slots = &slots,
         .streams = &streams,
         .receive_limit = 1024,
+        .max_streams_bidi = 2,
         .peer = .{
             .stream_data = .{ .bidi_remote = 0, .bidi_local = 64, .uni = 0 },
 
@@ -9450,11 +9696,12 @@ test "RFC 9000 §3.2, a packet reports the streams it made readable" {
     var report: Recovery.Events = .init(&acked, &lost);
     var stream_events: [8]StreamEvent = undefined;
     const dcid = [_]u8{ 0x31, 0x32 };
-    var rings: [2][64]u8 = .{ undefined, undefined };
-    var slots: [2]StreamTable.Slot = undefined;
-    var streams: [2]Conn.Stream = .{
+    var rings: [3][64]u8 = .{ undefined, undefined, undefined };
+    var slots: [3]StreamTable.Slot = undefined;
+    var streams: [3]Conn.Stream = .{
         Conn.Stream.init("", &rings[0], 64),
         Conn.Stream.init("", &rings[1], 64),
+        Conn.Stream.init("", &rings[2], 64),
     };
 
     var client_loss: LossTables = .{};
@@ -9475,6 +9722,7 @@ test "RFC 9000 §3.2, a packet reports the streams it made readable" {
         .stream_slots = &slots,
         .streams = &streams,
         .receive_limit = 1024,
+        .max_streams_bidi = 3,
     });
     const client_secret: [protection.secret_length]u8 = @splat(0x35);
     const server_secret: [protection.secret_length]u8 = @splat(0x36);
@@ -9603,11 +9851,12 @@ test "RFC 9000 §19.4, a reset ends the receive half and the application reads t
     var report: Recovery.Events = .init(&acked, &lost);
     var stream_events: [16]StreamEvent = undefined;
     const dcid = [_]u8{ 0x51, 0x52 };
-    var rings: [2][64]u8 = .{ undefined, undefined };
-    var slots: [2]StreamTable.Slot = undefined;
-    var streams: [2]Conn.Stream = .{
+    var rings: [3][64]u8 = .{ undefined, undefined, undefined };
+    var slots: [3]StreamTable.Slot = undefined;
+    var streams: [3]Conn.Stream = .{
         Conn.Stream.init("", &rings[0], 64),
         Conn.Stream.init("", &rings[1], 64),
+        Conn.Stream.init("", &rings[2], 64),
     };
 
     var client_loss: LossTables = .{};
@@ -9628,6 +9877,7 @@ test "RFC 9000 §19.4, a reset ends the receive half and the application reads t
         .stream_slots = &slots,
         .streams = &streams,
         .receive_limit = 1024,
+        .max_streams_bidi = 3,
         .peer = .{
             .stream_data = .{ .bidi_remote = 64, .bidi_local = 64, .uni = 0 },
 
@@ -9754,11 +10004,13 @@ test "RFC 9000 §19.5, stop sending resets the sending half and owes a reset" {
     var report: Recovery.Events = .init(&acked, &lost);
     var stream_events: [16]StreamEvent = undefined;
     const dcid = [_]u8{ 0x61, 0x62 };
-    var rings: [2][64]u8 = .{ undefined, undefined };
-    var slots: [2]StreamTable.Slot = undefined;
-    var streams: [2]Conn.Stream = .{
+    var rings: [4][64]u8 = .{ undefined, undefined, undefined, undefined };
+    var slots: [4]StreamTable.Slot = undefined;
+    var streams: [4]Conn.Stream = .{
         Conn.Stream.init("", &rings[0], 64),
         Conn.Stream.init("", &rings[1], 64),
+        Conn.Stream.init("", &rings[2], 64),
+        Conn.Stream.init("", &rings[3], 64),
     };
 
     var client_loss: LossTables = .{};
@@ -9779,6 +10031,7 @@ test "RFC 9000 §19.5, stop sending resets the sending half and owes a reset" {
         .stream_slots = &slots,
         .streams = &streams,
         .receive_limit = 1024,
+        .max_streams_bidi = 3,
         .peer = .{
             .stream_data = .{ .bidi_remote = 64, .bidi_local = 64, .uni = 0 },
 
@@ -10042,11 +10295,13 @@ test "RFC 9000 §19.10, a peer's credit reaches the stream it names" {
     var report: Recovery.Events = .init(&acked, &lost);
     var stream_events: [16]StreamEvent = undefined;
     const dcid = [_]u8{ 0x86, 0x87 };
-    var rings: [2][64]u8 = .{ undefined, undefined };
-    var slots: [2]StreamTable.Slot = undefined;
-    var streams: [2]Conn.Stream = .{
+    var rings: [4][64]u8 = .{ undefined, undefined, undefined, undefined };
+    var slots: [4]StreamTable.Slot = undefined;
+    var streams: [4]Conn.Stream = .{
         Conn.Stream.init("", &rings[0], 64),
         Conn.Stream.init("", &rings[1], 64),
+        Conn.Stream.init("", &rings[2], 64),
+        Conn.Stream.init("", &rings[3], 64),
     };
 
     var client_loss: LossTables = .{};
@@ -10067,6 +10322,7 @@ test "RFC 9000 §19.10, a peer's credit reaches the stream it names" {
         .stream_slots = &slots,
         .streams = &streams,
         .receive_limit = 1024,
+        .max_streams_bidi = 3,
         .peer = .{
             .stream_data = .{ .bidi_remote = 10, .bidi_local = 20, .uni = 0 },
 
@@ -10347,9 +10603,12 @@ test "RFC 9000 §4.2, reading a ring is what makes a window raise due" {
     var report: Recovery.Events = .init(&acked, &lost);
     var stream_events: [16]StreamEvent = undefined;
     const dcid = [_]u8{0x24};
-    var ring: [64]u8 = undefined;
-    var slots: [1]StreamTable.Slot = undefined;
-    var streams: [1]Conn.Stream = .{Conn.Stream.init("", &ring, 64)};
+    var rings: [2][64]u8 = .{ undefined, undefined };
+    var slots: [2]StreamTable.Slot = undefined;
+    var streams: [2]Conn.Stream = .{
+        Conn.Stream.init("", &rings[0], 64),
+        Conn.Stream.init("", &rings[1], 64),
+    };
 
     var client_loss: LossTables = .{};
 
@@ -10370,6 +10629,7 @@ test "RFC 9000 §4.2, reading a ring is what makes a window raise due" {
         .stream_slots = &slots,
         .streams = &streams,
         .receive_limit = 64,
+        .max_streams_bidi = 2,
     });
     const client_secret: [protection.secret_length]u8 = @splat(0x29);
     const server_secret: [protection.secret_length]u8 = @splat(0x2a);
@@ -10683,10 +10943,14 @@ test "RFC 9000 §4.6, a full stream table is peer-visible and not a dropped pack
         .stream_slots = &slots,
         .streams = &streams,
         .receive_limit = 1024,
+        .max_streams_bidi = 1,
     });
     const client_secret: [protection.secret_length]u8 = @splat(0x27);
     const server_secret: [protection.secret_length]u8 = @splat(0x28);
     installApp(&client, &server, client_secret, server_secret);
+    // A later grant gives stream 4 credit, but cannot add another fixed slot.
+    try server.allowStreams(.bidi, 1);
+    server.streams_advertised.bidi = 2;
 
     var datagram: [512]u8 = undefined;
     var plaintext: [1400]u8 = undefined;
@@ -10745,6 +11009,7 @@ test "RFC 9000 §4.1, a peer past the stream limit is a connection error" {
         .stream_slots = &slots,
         .streams = &streams,
         .receive_limit = 1024,
+        .max_streams_bidi = 1,
     });
     const client_secret: [protection.secret_length]u8 = @splat(0x29);
     const server_secret: [protection.secret_length]u8 = @splat(0x2a);
@@ -10809,6 +11074,7 @@ test "RFC 9000 §4.1, a peer past the connection limit is a connection error" {
         .stream_slots = &slots,
         .streams = &streams,
         .receive_limit = 8,
+        .max_streams_bidi = 2,
     });
     const client_secret: [protection.secret_length]u8 = @splat(0x2b);
     const server_secret: [protection.secret_length]u8 = @splat(0x2c);
@@ -10947,6 +11213,7 @@ test "RFC 9000 §19.8, a segment out of the send half goes out in a STREAM frame
         .stream_slots = &server_slots,
         .streams = &server_streams,
         .receive_limit = 64,
+        .max_streams_bidi = 1,
     });
     const client_secret: [protection.secret_length]u8 = @splat(0x2d);
     const server_secret: [protection.secret_length]u8 = @splat(0x2e);
@@ -12595,6 +12862,9 @@ const FrameFixture = struct {
     server_loss: LossTables = .{},
     client: Conn = undefined,
     server: Conn = undefined,
+    client_ring: [64]u8 = undefined,
+    client_slots: [1]StreamTable.Slot = undefined,
+    client_streams: [1]Conn.Stream = undefined,
     acked: [8]Recovery.SentPacket = undefined,
     lost: [8]Recovery.SentPacket = undefined,
     report: Recovery.Events = undefined,
@@ -12607,12 +12877,16 @@ const FrameFixture = struct {
     fn init(self: *FrameFixture) void {
         const dcid = [_]u8{ 0xf1, 0xf2 };
         self.report = .init(&self.acked, &self.lost);
+        self.client_streams = .{Conn.Stream.init("", &self.client_ring, 64)};
         self.client = .init(.{
             .role = .client,
             .loss = self.client_loss.value(),
             .original_destination_connection_id = &dcid,
             .destination_connection_id = &dcid,
             .source_connection_id = &.{0xf3},
+            .stream_slots = &self.client_slots,
+            .streams = &self.client_streams,
+            .max_streams_bidi = 1,
         });
         self.server = .init(.{
             .role = .server,
@@ -12698,7 +12972,7 @@ test "RFC 9000 §12.4, DATA_BLOCKED and STREAM_DATA_BLOCKED in Handshake are PRO
 
     inline for (.{
         frame.Frame{ .data_blocked = 64 },
-        frame.Frame{ .stream_data_blocked = .{ .stream_id = 0, .maximum = 64 } },
+        frame.Frame{ .stream_data_blocked = .{ .stream_id = 1, .maximum = 64 } },
     }) |value| {
         try testing.expectError(
             error.WrongFrameSpace,
@@ -13362,7 +13636,7 @@ test "Conn.Datagram.next preserves earlier frame events on mid-packet TooManyGap
 
     // Exhaust the server's shared RangePool on stream 0 (8 inline + 1024 pool gaps).
     var big_ring: [8192]u8 = undefined;
-    const s0 = try f.server.streamFor(0);
+    const s0 = (try f.server.streamFor(0)).?;
     s0.recv.buffer = &big_ring;
     s0.recv.limit = big_ring.len;
     s0.recv.window_size = big_ring.len;

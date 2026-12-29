@@ -3648,6 +3648,32 @@ const TestPair = struct {
     }
 };
 
+const TestBufferPool = struct {
+    sends: [TestPair.stream_cap][4096]u8 = undefined,
+    recvs: [TestPair.stream_cap][4096]u8 = undefined,
+    used: [TestPair.stream_cap]bool = @splat(false),
+
+    fn create(ctx: *anyopaque) error{OutOfMemory}!Buffers {
+        const self: *TestBufferPool = @ptrCast(@alignCast(ctx));
+        for (&self.used, 0..) |*used, index| {
+            if (used.*) continue;
+            used.* = true;
+            return .{ .send = &self.sends[index], .recv = &self.recvs[index], .recv_limit = 0 };
+        }
+        return error.OutOfMemory;
+    }
+
+    fn destroy(ctx: *anyopaque, buffers: Buffers) void {
+        const self: *TestBufferPool = @ptrCast(@alignCast(ctx));
+        for (&self.sends, 0..) |*send, index| {
+            if (buffers.send.ptr != send) continue;
+            self.used[index] = false;
+            return;
+        }
+        unreachable;
+    }
+};
+
 var test_pair: TestPair = undefined;
 
 test "RFC 9001 §5.7, a server drops 1-RTT until the handshake completes" {
@@ -5652,6 +5678,59 @@ test "RFC 9002 §6.2.4, 1-RTT PTO probe retransmits unacked tail STREAM data dir
     try testing.expectEqual(.data_recvd, pair.client_conn.streams[h.index].send.state);
 }
 
+test "RFC 9000 §§2.1,3.2, Driver accepts implicit peer streams once in order" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 19_000_000_000;
+    try pair.init(5_000, 3, t0);
+    try pair.pump(t0);
+    var server_pool: TestBufferPool = .{};
+    pair.server_driver.pool = .{
+        .context = &server_pool,
+        .create = TestBufferPool.create,
+        .destroy = TestBufferPool.destroy,
+    };
+    for (&pair.server_streams) |*entry| entry.* = Conn.Stream.empty;
+    try pair.server_driver.arm(3);
+
+    var client_handles: [3]Held = undefined;
+    for (&client_handles, 0..) |*held, ordinal| {
+        held.* = try pair.client_driver.tryOpenStream(.bidi);
+        try testing.expectEqual(@as(u64, ordinal * 4), held.id);
+    }
+    // Only stream 8 ever carries a frame. Streams 0 and 4 exist implicitly.
+    _ = try pair.client_driver.writeStream(client_handles[2], "eight");
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    const tx = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(1), &out, &sc)) orelse
+        return error.TestUnexpectedResult;
+    pair.server_driver.feed(t0 + Recovery.ms(1), TestPair.client_addr, out[0..tx.len], &sc);
+
+    var server_handles: [3]Held = undefined;
+    for (&server_handles, 0..) |*held, ordinal| {
+        held.* = (try pair.server_driver.acceptStream()) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(u64, ordinal * 4), held.id);
+    }
+    try testing.expectEqual(@as(?Held, null), try pair.server_driver.acceptStream());
+
+    // The implicit holes are full bidirectional streams, not accept-only names.
+    for (server_handles) |held| {
+        try pair.server_driver.resetSending(held, 0x102);
+        try pair.server_driver.stopReceiving(held, 0x102);
+    }
+    try pair.pump(t0 + Recovery.ms(2));
+    for (client_handles) |held| {
+        const entry = try pair.client_driver.heldStream(held);
+        try testing.expectEqual(ReceiveStream.State.reset_recvd, entry.recv.state);
+        try testing.expectEqual(@as(?u64, 0x102), entry.recv.reset_code);
+        switch (entry.send.state) {
+            .reset_sent, .reset_recvd => {},
+            else => return error.TestUnexpectedResult,
+        }
+        try testing.expectEqual(@as(?u64, 0x102), entry.send.stop_sending_code);
+    }
+}
+
 // RFC 9000 §2.3: an endpoint "SHOULD ... not starve" one stream for another.
 // Eight backlogged streams and eight packets: every stream must get a frame,
 // not just the first few in ID order.
@@ -6175,9 +6254,15 @@ test "Driver: stream priority and automatic interactive preemption beat bulk str
         &sc,
     )).?;
     pair.server_driver.feed(t0 + Recovery.ms(41), TestPair.client_addr, wire[0..pkt1.len], &sc);
+    // Stream 8 implicitly opens both lower-numbered bulk streams first.
+    const accepted_a = (try pair.server_driver.acceptStream()).?;
+    const accepted_b = (try pair.server_driver.acceptStream()).?;
+    try testing.expectEqual(bulk_a.id, accepted_a.id);
+    try testing.expectEqual(bulk_b.id, accepted_b.id);
     const first_accepted = (try pair.server_driver.acceptStream()).?;
     try testing.expectEqual(small.id, first_accepted.id);
     try testing.expectEqualStrings("SELECT 1", try pair.server_driver.peekStream(first_accepted));
+    try testing.expectError(error.WouldBlock, pair.server_driver.peekStream(accepted_b));
 
     // Explicit priority 0 on bulk_b must preempt default-priority bulk_a even
     // though both have > effective_max_datagram queued.
@@ -6188,8 +6273,8 @@ test "Driver: stream priority and automatic interactive preemption beat bulk str
         &sc,
     )).?;
     pair.server_driver.feed(t0 + Recovery.ms(43), TestPair.client_addr, wire[0..pkt2.len], &sc);
-    const second_accepted = (try pair.server_driver.acceptStream()).?;
-    try testing.expectEqual(bulk_b.id, second_accepted.id);
+    try testing.expectEqual(@as(?Held, null), try pair.server_driver.acceptStream());
+    try testing.expect((try pair.server_driver.peekStream(accepted_b)).len > 0);
 }
 
 test "Driver: onPathMtuExceeded handles probe EMSGSIZE and 0-RTT mid-connection PMTU shrink" {
