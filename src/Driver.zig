@@ -684,6 +684,8 @@ pub const PathValidation = struct {
     bytes_sent: u64,
 };
 
+const LastTxKind = enum { other, stream };
+
 peer: Address,
 storage: Storage,
 phase: Phase,
@@ -751,6 +753,8 @@ stash_is_probe: bool,
 /// True when the most recent `pollTransmit` returned a DPLPMTUD probe so
 /// `pollTransmitBatch` emits it solo without coalescing data into the same GSO.
 last_tx_was_probe: bool,
+/// Whether a full poll most recently returned STREAM data.
+last_tx_kind: LastTxKind,
 /// True after `begin` initialized `self.conn` and before `reset`/`deinit`
 /// releases its AEAD contexts.
 conn_initialized: bool,
@@ -827,6 +831,7 @@ pub fn init(self: *Driver, options: Options) void {
         .stash_dest = Address.unspecified,
         .stash_is_probe = false,
         .last_tx_was_probe = false,
+        .last_tx_kind = .other,
         .conn_initialized = false,
         .pmtud = .init(options.enable_pmtud, storage.max_datagram),
     };
@@ -912,6 +917,7 @@ pub fn reset(self: *Driver, loss: Conn.Loss) void {
     self.stash_dest = Address.unspecified;
     self.stash_is_probe = false;
     self.last_tx_was_probe = false;
+    self.last_tx_kind = .other;
     self.pmtud = .init(self.pmtud.enabled, self.storage.max_datagram);
 }
 
@@ -954,6 +960,7 @@ pub fn begin(
     self.stash_dest = Address.unspecified;
     self.stash_is_probe = false;
     self.last_tx_was_probe = false;
+    self.last_tx_kind = .other;
     self.pmtud = .init(self.pmtud.enabled, self.storage.max_datagram);
     self.received_at = now;
     self.keepalive_sent_at = 0;
@@ -1359,6 +1366,7 @@ pub fn pollTransmit(
 ) TransmitError!?Transmit {
     if (out.len < self.storage.max_datagram) return error.BufferTooSmall;
     self.last_tx_was_probe = false;
+    self.last_tx_kind = .other;
 
     if (self.stash_len > 0) {
         const n = self.stash_len;
@@ -1405,11 +1413,7 @@ pub fn pollTransmit(
         if (self.phase == .closing) return self.emitPendingClose(now, buf, scratch);
         return null;
     };
-    if (!self.conn.ackOwed(.app)) {
-        self.app_ack_eliciting = 0;
-        self.app_ack_immediate = false;
-        self.app_ack_deadline = null;
-    }
+    self.afterPollOnePacket();
     if (len) |n| {
         if (self.path_validation) |*pv| {
             if (self.peer.eql(pv.peer)) pv.bytes_sent +|= n;
@@ -1417,6 +1421,57 @@ pub fn pollTransmit(
         return .{ .len = n, .dest = self.peer };
     }
     return null;
+}
+
+fn afterPollOnePacket(self: *Driver) void {
+    if (!self.conn.ackOwed(.app)) {
+        self.app_ack_eliciting = 0;
+        self.app_ack_immediate = false;
+        self.app_ack_deadline = null;
+    }
+}
+
+fn pollBatchPacket(
+    self: *Driver,
+    now: Duration,
+    out: []u8,
+    scratch: *Scratch,
+    fast_stream: *bool,
+) TransmitError!?Transmit {
+    if (fast_stream.*) {
+        const len = self.pollStreamBurst(now, out, scratch) catch |err| {
+            self.fail(err);
+            fast_stream.* = false;
+            return self.pollTransmit(now, out, scratch);
+        };
+        if (len) |n| {
+            if (self.path_validation) |*pv| {
+                if (self.peer.eql(pv.peer)) pv.bytes_sent +|= n;
+            }
+            return .{ .len = n, .dest = self.peer };
+        }
+        fast_stream.* = false;
+    }
+    const tx = try self.pollTransmit(now, out, scratch);
+    fast_stream.* = self.last_tx_kind == .stream;
+    return tx;
+}
+
+fn pollStreamBurst(self: *Driver, now: Duration, out: []u8, scratch: *Scratch) Failure!?u32 {
+    if (self.phase != .established or self.conn.app == null) return null;
+    const cc_cap = self.congestionPayloadCap();
+    if (cc_cap == 0) return null;
+    var pacer_state: PacerGate = .unchecked;
+    if (!self.checkPacerReady(&pacer_state, now)) return null;
+    const stream_cap = self.streamPayloadCap();
+    if (stream_cap == 0) return null;
+    // A full poll returned STREAM immediately before this call. Sending STREAM
+    // cannot create handshake, replay, probe, control, or receive-flow work,
+    // so only the stream scheduler and pacer need to run again. A null result
+    // falls back to a full poll for ACKs and every other packet class.
+    const len = try self.pollStreamPacket(now, out[0..self.effective_max_datagram], stream_cap, scratch);
+    self.afterPollOnePacket();
+    return len;
 }
 
 /// Assemble one GSO-ready burst into `out`, coalescing consecutive datagrams
@@ -1441,6 +1496,7 @@ pub fn pollTransmitBatch(
     if (limit < max_tx) return error.BufferTooSmall;
 
     const first = (try self.pollTransmit(now, out[0..max_tx], scratch)) orelse return null;
+    var fast_stream = self.last_tx_kind == .stream;
     var total: usize = first.len;
     const seg_size: usize = first.len;
     var segments: u16 = 1;
@@ -1464,7 +1520,7 @@ pub fn pollTransmitBatch(
     while (segments < options.max_segments and total + seg_size <= limit) {
         if (self.phase == .closed) break;
         if (total + max_tx <= out.len) {
-            const pkt = (try self.pollTransmit(now, out[total..][0..max_tx], scratch)) orelse break;
+            const pkt = (try self.pollBatchPacket(now, out[total..][0..max_tx], scratch, &fast_stream)) orelse break;
             if (!self.last_tx_was_probe and
                 pkt.dest.eql(dest) and
                 total + pkt.len <= limit and
@@ -1484,7 +1540,7 @@ pub fn pollTransmitBatch(
         // `out` has room for another `seg_size` packet (e.g. `out.len == 65507`
         // with `effective_max_datagram < max_tx`), so poll into `storage.stash`
         // and copy into `out` if it fits.
-        const pkt = (try self.pollTransmit(now, self.storage.stash[0..max_tx], scratch)) orelse break;
+        const pkt = (try self.pollBatchPacket(now, self.storage.stash[0..max_tx], scratch, &fast_stream)) orelse break;
         if (!self.last_tx_was_probe and
             pkt.dest.eql(dest) and
             total + pkt.len <= limit and
@@ -2512,6 +2568,7 @@ fn pollStreamPacket(
         .max_payload = cap,
         .now = now,
     })) orelse return null;
+    self.last_tx_kind = .stream;
     self.notePacedSend(now, pkt.length);
 
     if (aged_out or !best_is_interactive) {
@@ -3919,6 +3976,97 @@ const TestBufferPool = struct {
 };
 
 var test_pair: TestPair = undefined;
+var test_pair_b: TestPair = undefined;
+var test_batch_stash: [Defaults.jumbo_datagram]u8 = undefined;
+
+fn initBatchPairs(t0: Duration, payload: []const u8) !void {
+    const scalar = &test_pair;
+    const batched = &test_pair_b;
+    scalar.* = .{};
+    batched.* = .{};
+    try scalar.init(60_000, 2, t0);
+    try batched.init(60_000, 2, t0);
+    batched.client_driver.storage.stash = &test_batch_stash;
+    try scalar.pump(t0);
+    try batched.pump(t0);
+    for (0..2) |_| {
+        const scalar_stream = try scalar.client_driver.tryOpenStream(.bidi);
+        const batch_stream = try batched.client_driver.tryOpenStream(.bidi);
+        try testing.expectEqual(payload.len, try scalar.client_driver.writeStream(scalar_stream, payload));
+        try testing.expectEqual(payload.len, try batched.client_driver.writeStream(batch_stream, payload));
+    }
+}
+
+fn deinitBatchPairs() void {
+    test_pair.client_driver.deinit();
+    test_pair.server_driver.deinit();
+    test_pair_b.client_driver.deinit();
+    test_pair_b.server_driver.deinit();
+}
+
+fn expectTransmitStateMatches(scalar: *TestPair, batched: *TestPair) !void {
+    const left = &scalar.client_driver;
+    const right = &batched.client_driver;
+    try testing.expectEqual(left.phase, right.phase);
+    try testing.expectEqual(left.congestion.window, right.congestion.window);
+    try testing.expectEqual(left.congestion.bytes_in_flight, right.congestion.bytes_in_flight);
+    try testing.expectEqual(left.congestion.ssthresh, right.congestion.ssthresh);
+    try testing.expectEqual(left.pacer.tokens, right.pacer.tokens);
+    try testing.expectEqual(left.pacer.debt, right.pacer.debt);
+    try testing.expectEqual(left.pacer.last_send, right.pacer.last_send);
+    try testing.expectEqual(left.pacer.refilling, right.pacer.refilling);
+    try testing.expectEqual(left.conn.send_window.limit, right.conn.send_window.limit);
+    try testing.expectEqual(left.conn.send_window.sent, right.conn.send_window.sent);
+    try testing.expectEqual(left.conn.app.?.next_packet_number, right.conn.app.?.next_packet_number);
+    try testing.expectEqual(left.conn.app.?.recovery.sent_len, right.conn.app.?.recovery.sent_len);
+    try testing.expectEqual(left.conn.sent_stream_count, right.conn.sent_stream_count);
+    try testing.expectEqual(left.active_records, right.active_records);
+    try testing.expectEqual(left.owe_control, right.owe_control);
+    try testing.expectEqual(left.owe_local_cids, right.owe_local_cids);
+    try testing.expectEqual(left.conn.app_keys.key_phase, right.conn.app_keys.key_phase);
+    try testing.expectEqualSlices(u8, &left.conn.app_keys.send_secret, &right.conn.app_keys.send_secret);
+    try testing.expectEqualSlices(u8, &left.conn.app.?.send_keys.key, &right.conn.app.?.send_keys.key);
+    try testing.expectEqualSlices(u8, &left.conn.app.?.send_keys.iv, &right.conn.app.?.send_keys.iv);
+    try testing.expectEqualSlices(u8, &left.conn.app.?.send_keys.hp, &right.conn.app.?.send_keys.hp);
+    try testing.expectEqual(left.pending_replay == null, right.pending_replay == null);
+    try testing.expectEqual(left.pending_probe == null, right.pending_probe == null);
+}
+
+fn expectBatchMatchesScalar(scalar: *TestPair, batched: *TestPair, now: Duration) !void {
+    var scalar_scratch = scalar.scratch();
+    var expected: [12][Defaults.jumbo_datagram]u8 = undefined;
+    var lengths: [12]u32 = undefined;
+    var count: usize = 0;
+    while (try scalar.client_driver.pollTransmit(now, &expected[count], &scalar_scratch)) |tx| {
+        lengths[count] = tx.len;
+        count += 1;
+        if (count == expected.len) break;
+    }
+
+    var batch_scratch = batched.scratch();
+    var out: [16384]u8 = undefined;
+    var matched: usize = 0;
+    for (0..16) |_| {
+        const batch = (try batched.client_driver.pollTransmitBatch(now, &out, &batch_scratch, .{
+            .max_segments = 16,
+            .max_bytes = out.len,
+        })) orelse break;
+        var offset: usize = 0;
+        for (0..batch.segments) |_| {
+            try testing.expect(matched < count);
+            try testing.expectEqualSlices(
+                u8,
+                expected[matched][0..lengths[matched]],
+                out[offset..][0..lengths[matched]],
+            );
+            offset += lengths[matched];
+            matched += 1;
+        }
+        try testing.expectEqual(@as(usize, batch.len), offset);
+    }
+    try testing.expectEqual(count, matched);
+    try expectTransmitStateMatches(scalar, batched);
+}
 
 fn feedClientStopSending(pair: *TestPair, id: u64, code: u64, now: Duration) !void {
     var sc = pair.scratch();
@@ -6532,6 +6680,89 @@ test "Driver: pollTransmitBatch coalesces GSO runs, handles shorter tail, and st
     const n = try pair.server_driver.readStream(sh, &received);
     try testing.expectEqual(payload.len, n);
     try testing.expectEqualSlices(u8, &payload, received[0..n]);
+}
+
+test "Driver: pollTransmitBatch preserves scalar bytes and a short tail" {
+    const t0: Duration = 90_000_000_000;
+    var payload: [4000]u8 = undefined;
+    for (&payload, 0..) |*byte, index| byte.* = @truncate(index);
+    try initBatchPairs(t0, &payload);
+    defer deinitBatchPairs();
+    try expectBatchMatchesScalar(&test_pair, &test_pair_b, t0 + Recovery.ms(31));
+}
+
+test "Driver: pollStreamBurst preserves a pacing stop" {
+    const t0: Duration = 90_000_000_000;
+    var payload: [4000]u8 = undefined;
+    for (&payload, 0..) |*byte, index| byte.* = @truncate(index);
+    try initBatchPairs(t0, &payload);
+    defer deinitBatchPairs();
+    const now = t0 + Recovery.ms(31);
+    for ([_]*Driver{ &test_pair.client_driver, &test_pair_b.client_driver }) |driver| {
+        driver.congestion.window = 16 * 1024 * 1024;
+        driver.congestion.ssthresh = 0;
+        driver.pacer.max_burst = 2 * 1421;
+        driver.pacer.tokens = 2 * 1421;
+        driver.pacer.started = true;
+        driver.pacer.last_send = now;
+        driver.pacer.debt = 0;
+        driver.pacer.refilling = false;
+    }
+    try expectBatchMatchesScalar(&test_pair, &test_pair_b, now);
+}
+
+test "Driver: pollStreamBurst preserves a congestion-window stop" {
+    const t0: Duration = 90_000_000_000;
+    var payload: [4000]u8 = undefined;
+    for (&payload, 0..) |*byte, index| byte.* = @truncate(index);
+    try initBatchPairs(t0, &payload);
+    defer deinitBatchPairs();
+    for ([_]*Driver{ &test_pair.client_driver, &test_pair_b.client_driver }) |driver| {
+        driver.congestion.window = 2 * 1421;
+        driver.congestion.bytes_in_flight = 0;
+        driver.congestion.ssthresh = 0;
+    }
+    try expectBatchMatchesScalar(&test_pair, &test_pair_b, t0 + Recovery.ms(31));
+}
+
+test "Driver: pollStreamBurst preserves sent-record exhaustion" {
+    const t0: Duration = 90_000_000_000;
+    var payload: [4000]u8 = undefined;
+    for (&payload, 0..) |*byte, index| byte.* = @truncate(index);
+    try initBatchPairs(t0, &payload);
+    defer deinitBatchPairs();
+    for ([_]*Driver{ &test_pair.client_driver, &test_pair_b.client_driver }) |driver| {
+        const space = driver.conn.app.?;
+        space.recovery.sent = space.recovery.sent[0..2];
+        driver.conn.loss.sent_streams = driver.conn.loss.sent_streams[0..2];
+    }
+    try expectBatchMatchesScalar(&test_pair, &test_pair_b, t0 + Recovery.ms(31));
+}
+
+test "Driver: pollStreamBurst preserves pending control priority" {
+    const t0: Duration = 90_000_000_000;
+    var payload: [4000]u8 = undefined;
+    for (&payload, 0..) |*byte, index| byte.* = @truncate(index);
+    try initBatchPairs(t0, &payload);
+    defer deinitBatchPairs();
+    test_pair.client_driver.resetSendingIndex(0, 0x104);
+    test_pair_b.client_driver.resetSendingIndex(0, 0x104);
+    try expectBatchMatchesScalar(&test_pair, &test_pair_b, t0 + Recovery.ms(31));
+}
+
+test "Driver: pollStreamBurst honors effective MTU below batch storage" {
+    const t0: Duration = 90_000_000_000;
+    var payload: [4000]u8 = undefined;
+    for (&payload, 0..) |*byte, index| byte.* = @truncate(index);
+    try initBatchPairs(t0, &payload);
+    defer deinitBatchPairs();
+    for ([_]*Driver{ &test_pair.client_driver, &test_pair_b.client_driver }) |driver| {
+        driver.storage.max_datagram = Defaults.jumbo_datagram;
+        driver.effective_max_datagram = Defaults.standard_datagram;
+        driver.congestion.max_datagram_size = Defaults.standard_datagram;
+        driver.pacer.max_datagram_size = Defaults.standard_datagram;
+    }
+    try expectBatchMatchesScalar(&test_pair, &test_pair_b, t0 + Recovery.ms(31));
 }
 
 test "Driver: RFC 8899 DPLPMTUD promotes 1452 -> 4096 -> 8952, ignores probe loss, reverts on blackhole" {

@@ -113,7 +113,9 @@ All notable changes to quic are recorded here. The format follows
   - `Driver.pollTransmitBatch` (with optional `Storage.stash`) provides shared
     sans-I/O GSO burst assembly (65,507-byte cap, equal segments plus shorter
     tail, `allow_gso = false` runtime fallback, and `hasImmediateTransmit`
-    awareness).
+    awareness). Consecutive STREAM packets use a bounded dispatch fast path
+    that preserves per-packet pacing, congestion and flow credit, sent records,
+    control priority, short tails, and scalar packet bytes.
   - `packet.destinationConnectionId`, `packet.isInitial`, and
     `packet.initialDestinationConnectionId` expose shared unprotected wire
     routing helpers.
