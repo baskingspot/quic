@@ -19,6 +19,7 @@ const assert = std.debug.assert;
 const testing = std.testing;
 
 const RangePool = @import("RangePool.zig");
+const varint = @import("varint.zig");
 
 const SendStream = @This();
 
@@ -47,6 +48,8 @@ pub const Error = error{
     /// More bytes than the stream holds were written at an offset, or one
     /// contiguous slice was requested across the ring's physical end.
     OutOfBounds,
+    /// An application error code exceeds RFC 9000 §16's 62-bit varint range.
+    Overflow,
 };
 
 /// Selects the application error code for the RESET_STREAM that answers a
@@ -656,6 +659,8 @@ pub fn onStopSendingMapped(
         selected.map(selected.ctx, self.id, peer_code)
     else
         peer_code;
+    // Reject before mutation: an unencodable reset must not strand the send half.
+    if (response_code > varint.max) return error.Overflow;
     self.stop_sending_code = peer_code;
     try self.reset(response_code);
     return true;
@@ -955,6 +960,26 @@ fn inState(state: State, buffer: []u8) SendStream {
         },
     }
     return stream;
+}
+
+test "RFC 9000 §16 and §3.5, an unencodable mapped reset code changes nothing" {
+    const Mapper = struct {
+        fn map(_: ?*anyopaque, _: u64, _: u64) u64 {
+            return (1 << 62);
+        }
+    };
+    var buffer: [16]u8 = undefined;
+    var stream: SendStream = .init(0, &buffer, 1000);
+    try stream.write("abc");
+    const mapper: StopSendingMapper = .{ .ctx = null, .map = Mapper.map };
+
+    try testing.expectError(error.Overflow, stream.onStopSendingMapped(0x104, mapper));
+    try testing.expectEqual(State.ready, stream.state);
+    try testing.expectEqual(@as(?u64, null), stream.stop_sending_code);
+    try testing.expectEqual(@as(?u64, null), stream.reset_code);
+    try testing.expectEqual(@as(u64, 3), stream.written);
+    _ = stream.nextSegment(3).?;
+    try testing.expectEqual(State.send, stream.state);
 }
 
 test "RFC 9000 §3.1, every operation in every sending state" {
