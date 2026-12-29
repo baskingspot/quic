@@ -1173,7 +1173,7 @@ All notable changes to quic are recorded here. The format follows
 
 ### Fixed
 
-- A socket receive failure now ends the send task as well. `Socket.failAll`
+- A socket receive failure now ends the send task as well. The failure path
   wakes the parked sender, the sender exits when it sees the failure, and
   `Endpoint.accept` returns the error only after stopping the socket's tasks,
   so no task stays parked and a retry does not spawn a second pair.
