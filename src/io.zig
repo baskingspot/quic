@@ -685,7 +685,7 @@ pub fn Endpoint(comptime S: type) type {
         /// A full accept queue ends the newest connection and reuses its core.
         pub fn accept(self: *Self, io: Io) AcceptError!Connection {
             try self.socket.start();
-            var failure: ?Core.Failure = null;
+            var failure: ?ConnectionError = null;
             const accepted: ?Connection = blk: {
                 try self.socket.mutex.lock(io);
                 defer self.socket.mutex.unlock(io);
