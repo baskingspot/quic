@@ -3712,6 +3712,8 @@ test "RFC 9001 §5.7, a server drops 1-RTT until the handshake completes" {
     const n = try pair.server_driver.readStream(sh, &buf);
     try testing.expectEqualStrings("ping", buf[0..n]);
     try testing.expect(pair.server_conn.ackOwed(.app));
+}
+
 fn feedClientStopSending(pair: *TestPair, id: u64, code: u64, now: Duration) !void {
     var sc = pair.scratch();
     var out: [TestPair.max_dg]u8 = undefined;

@@ -9514,7 +9514,7 @@ test "RFC 9000 §19.13, STREAM_DATA_BLOCKED for a send-only stream is STREAM_STA
     const kind: stream_id.Kind = .{ .initiator = .server, .direction = .uni };
     const id = try kind.at(0);
     const entry = try f.server.openStream(id);
-    const blocked = frame.Frame{ .stream_data_blocked = .{ .stream_id = id, .maximum = 0 } };
+    const blocked: frame.Frame = .{ .stream_data_blocked = .{ .stream_id = id, .maximum = 0 } };
 
     try testing.expectError(error.StreamState, f.feed(blocked));
 
