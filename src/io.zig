@@ -1193,11 +1193,12 @@ pub const Connection = struct {
     /// will land in; a pool that cannot is not an error here, and the peer
     /// waits for credit until a stream closes (§4.6).
     ///
-    /// A peer that opens more than this endpoint advertised has broken §4.6,
-    /// and the connection ends, which this returns: `error.StreamLimit` when
-    /// the table is full, and otherwise `error.FlowControl` once its bytes
-    /// land in an entry with no buffers, because the machine does not count
-    /// the peer's streams against its credit.
+    /// An accepted implicit stream can have no bytes yet. `Stream.read` waits
+    /// for them.
+    ///
+    /// A peer that opens more than this endpoint advertised has broken §4.6.
+    /// The connection ends with `error.StreamLimit`, whether the peer exceeded
+    /// the advertised limit or the table has no free slot.
     pub fn acceptStream(self: Connection, io: Io) AcceptStreamError!Stream {
         return self.stream(try self.core.acceptStream(io, self.generation));
     }

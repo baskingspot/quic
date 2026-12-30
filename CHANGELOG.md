@@ -13,9 +13,6 @@ All notable changes to quic are recorded here. The format follows
   transmit. The default remains copying the peer's code (RFC 9000 §3.5).
   A mapped code above `varint.max` fails with `error.Overflow` before the
   send half changes.
-- `ReceiveStream.readReset` returns `ReceiveStream.Reset` with both
-  `error_code` and the exact wire `final_size`; `Driver.Event.stream_reset`
-  carries the same `final_size` alongside `stream_id` and `error_code`.
 - `quic-io` now sends the `version_information` transport parameter
   (RFC 9368 §3, required by RFC 9369 §4 for version 2 endpoints) with the
   connection's version as both Chosen Version and the sole Available Version.
@@ -1046,6 +1043,9 @@ All notable changes to quic are recorded here. The format follows
 
 ### Changed
 
+- `ReceiveStream.readReset` returns `ReceiveStream.Reset` with both
+  `error_code` and the exact wire `final_size`; `Driver.Event.stream_reset`
+  carries the same `final_size` alongside `stream_id` and `error_code`.
 - A public data struct no longer defaults its fields, so a bare `.{}` or a
   partial literal stops compiling and the defaults live in one named place.
   `Conn.Stream.init` and `Conn.Stream.empty` build a stream slot,
