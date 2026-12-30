@@ -855,6 +855,9 @@ All notable changes to quic are recorded here. The format follows
 - `ReceiveStream` reassembles out-of-order data into a contiguous stream in a
   ring the caller owns, enforces the §4.1 stream limit as FLOW_CONTROL_ERROR,
   pins the §4.5 final size, and reports the MAX_STREAM_DATA it owes.
+  `ReceiveStream.readReset` returns `ReceiveStream.Reset` with both
+  `error_code` and the exact wire `final_size`; `Driver.Event.stream_reset`
+  carries the same `final_size` alongside `stream_id` and `error_code`.
 - `FlowControl` is the connection-level §4.1 counter for both directions, and
   `stream_id` is the §2.1 arithmetic for the four stream kinds.
   `FlowControl.nextLimit` raises the limit by the window the receiver keeps
@@ -1043,9 +1046,6 @@ All notable changes to quic are recorded here. The format follows
 
 ### Changed
 
-- `ReceiveStream.readReset` returns `ReceiveStream.Reset` with both
-  `error_code` and the exact wire `final_size`; `Driver.Event.stream_reset`
-  carries the same `final_size` alongside `stream_id` and `error_code`.
 - A public data struct no longer defaults its fields, so a bare `.{}` or a
   partial literal stops compiling and the defaults live in one named place.
   `Conn.Stream.init` and `Conn.Stream.empty` build a stream slot,
