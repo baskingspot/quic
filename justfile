@@ -190,6 +190,7 @@ fmt:
     oxfmt README.md AGENTS.md .github
     just --fmt
 
-[doc("Everything CI runs")]
+[doc("Temporary DirectRecvHook sensitivity mutations; isolated branch only")]
 [group("ci")]
-ci: test lint
+ci:
+    python3 tools/direct_recv_sensitivity.py
