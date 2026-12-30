@@ -205,8 +205,8 @@ pub const Stub = struct {
     /// a machine that installs the 1-RTT space too late drops a coalesced
     /// packet that a driver like this one would have unlocked.
     app_secrets_after_feed: bool = false,
-    /// Whether the first `feed` also completes the handshake. A server can have
-    /// application secrets before this transition, so tests control it separately.
+    /// Whether a Handshake-level `feed` completes the handshake. A server can
+    /// have application secrets before this transition, so tests control it separately.
     confirm_after_feed: bool = false,
     /// What `errorCode` reports after a failed call.
     failure: u64 = 0,
@@ -248,6 +248,7 @@ pub const Stub = struct {
         self.fed_len += @intCast(bytes.len);
         self.fed_level = level;
         self.fed_calls += 1;
+        if (self.confirm_after_feed and level == .handshake) self.confirmed = true;
     }
 
     fn suite(ctx: *anyopaque) Suite {
@@ -295,7 +296,7 @@ pub const Stub = struct {
 
     fn isConfirmed(ctx: *anyopaque) bool {
         const self: *Stub = @ptrCast(@alignCast(ctx));
-        return self.confirmed or (self.confirm_after_feed and self.fed_calls != 0);
+        return self.confirmed;
     }
 
     fn alpn(ctx: *anyopaque) ?[]const u8 {

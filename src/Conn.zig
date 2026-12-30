@@ -7864,6 +7864,7 @@ test "RFC 9001 §4.9.2, a stub driver takes a client from Initial to 1-RTT" {
     var server_stub: seam.Stub = .{
         .handshake_secrets = .{ .client = &client_secret, .server = &server_secret },
         .app_secrets = .{ .client = &app_client_secret, .server = &app_server_secret },
+        .confirm_after_feed = true,
         .peer_parameters = identityParameters(.client, &dcid, &.{0x7a}),
     };
 
@@ -7933,6 +7934,7 @@ test "RFC 9001 §4.9.2, a stub driver takes a client from Initial to 1-RTT" {
     try server.installSpaces();
     try testing.expect(server.handshake != null);
     try testing.expect(server.app != null);
+    try testing.expect(!server.handshakeConfirmed());
 
     // The Finished bytes go out in a Handshake packet, in a space the machine
     // built from the driver's secrets. §17.2.2.1 then takes the client's
@@ -7947,6 +7949,7 @@ test "RFC 9001 §4.9.2, a stub driver takes a client from Initial to 1-RTT" {
     try testing.expectEqual(seam.Level.handshake, server_stub.fed_level.?);
     // A new level starts its CRYPTO stream at zero again (§19.6).
     try testing.expectEqualStrings(finished, server_stub.fed[hello.len..server_stub.fed_len]);
+    try testing.expect(server.handshakeConfirmed());
     // And the server's Initial keys went when it processed that packet.
     try testing.expectEqual(@as(?Space, null), server.initial);
 
