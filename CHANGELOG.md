@@ -1173,6 +1173,10 @@ All notable changes to quic are recorded here. The format follows
 
 ### Fixed
 
+- A server no longer decrypts, processes, or acknowledges incoming 1-RTT
+  packets before its TLS handshake completes (RFC 9001 §5.7). Early application
+  packets drop without changing receive state. A packet coalesced behind the
+  client's Finished is processed after the state transition.
 - A socket receive failure now ends the send task as well. The failure path
   wakes the parked sender, the sender exits when it sees the failure, and
   `Endpoint.accept` returns the error only after stopping the socket's tasks,

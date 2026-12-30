@@ -178,8 +178,10 @@ pub const Error = protection.Error ||
     ReceiveStream.Error ||
     FlowControl.Error ||
     error{
-        /// No traffic keys are installed for the space. Handshake and application
-        /// keys arrive from the TLS driver, and the space is absent until then.
+        /// No traffic keys are installed for the space, or receiving with them is
+        /// not yet legal. Handshake and application keys arrive from the TLS driver,
+        /// and the space is absent until then. RFC 9001 §5.7 makes a server's early
+        /// 1-RTT receive keys unavailable until the handshake completes.
         NoKeys,
         /// The bytes name a version this package does not implement, so the
         /// caller's answer is Version Negotiation, not a connection (§6).
@@ -1658,6 +1660,12 @@ const Raw = struct {
 /// Unprotect one packet and account for it: the packet number, the received
 /// range, and the key discards §17.2.2.1 orders.
 fn open(self: *Conn, at: Located, plaintext: []u8) Error!Raw {
+    // RFC 9001 §5.7: a server can have 1-RTT read keys before it verifies the
+    // client's Finished. Those keys are for sending only until then, so report
+    // the receive side as unavailable without unprotecting or accounting for it.
+    if (at.id == .app and self.role == .server and self.tls != null and
+        !self.handshakeConfirmed()) return error.NoKeys;
+
     const space = try self.spaceFor(at.id);
 
     const opened = if (at.id == .app and (at.bytes[0] & 0x80) == 0)
@@ -11062,6 +11070,7 @@ test "RFC 9001 §4.1.1, a coalesced 1-RTT packet opens once the Finished is fed"
         .handshake_secrets = .{ .client = &client_secret, .server = &server_secret },
         .app_secrets = .{ .client = &app_client_secret, .server = &app_server_secret },
         .app_secrets_after_feed = true,
+        .confirm_after_feed = true,
         .peer_parameters = identityParameters(.client, &dcid, &client_cid),
     };
 
@@ -11091,6 +11100,7 @@ test "RFC 9001 §4.1.1, a coalesced 1-RTT packet opens once the Finished is fed"
     try client.installSpaces();
     try server.installSpaces();
     try testing.expect(server.handshake != null);
+    try testing.expect(!server.handshakeConfirmed());
     // Not yet: nothing has told this endpoint that the handshake's last message
     // arrived, so there is no 1-RTT space to read with.
     try testing.expectEqual(@as(?Space, null), server.app);
@@ -11113,8 +11123,9 @@ test "RFC 9001 §4.1.1, a coalesced 1-RTT packet opens once the Finished is fed"
     try testing.expectEqual(.handshake, finished.space);
     try testing.expectEqual(@as(u32, 1), server_stub.fed_calls);
     // The driver learned what it needed from this packet's bytes, and the
-    // machine installed the level before locating the next packet. A machine
-    // that waited for the caller's next write would drop the packet below.
+    // machine completed the handshake and installed the level before locating
+    // the next packet. Waiting for the caller's next write would drop it.
+    try testing.expect(server.handshakeConfirmed());
     try testing.expect(server.app != null);
 
     const one_rtt = (try datagram.next(&server, &plaintext, &events, &stream_events, &report, 0)) orelse

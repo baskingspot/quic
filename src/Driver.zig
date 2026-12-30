@@ -3447,6 +3447,8 @@ const TestPair = struct {
     /// Set before `init`: use `server_event_buf` as the server's event queue.
     server_events_external: bool = false,
     server_event_buf: [128]Event = undefined,
+    /// Set before `init`: whether the server's TLS handshake has completed.
+    server_confirmed: bool = true,
 
     const client_addr: Address = .ip4(.{ 127, 0, 0, 1 }, 40001);
     const server_addr: Address = .ip4(.{ 127, 0, 0, 1 }, 40002);
@@ -3522,7 +3524,7 @@ const TestPair = struct {
         };
         self.server_stub = .{
             .app_secrets = .{ .client = &self.app_client_secret, .server = &self.app_server_secret },
-            .confirmed = true,
+            .confirmed = self.server_confirmed,
             .peer_parameters = cw.written(),
         };
 
@@ -3631,6 +3633,44 @@ const TestPair = struct {
 };
 
 var test_pair: TestPair = undefined;
+
+test "RFC 9001 §5.7, a server drops 1-RTT until the handshake completes" {
+    const pair = &test_pair;
+    pair.* = .{};
+    pair.server_confirmed = false;
+    const t0: Duration = 1_000_000_000;
+    try pair.init(5_000, 1, t0);
+    try pair.pump(t0);
+
+    // The server may send with these early keys. It may not receive with them
+    // until the client's Finished completes the handshake.
+    try testing.expect(pair.server_conn.app != null);
+    try testing.expect(!pair.server_conn.handshakeConfirmed());
+
+    const h = try pair.client_driver.tryOpenStream(.bidi);
+    _ = try pair.client_driver.writeStream(h, "ping");
+    var sc = pair.scratch();
+    var wire: [TestPair.max_dg]u8 = undefined;
+    const tx = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(1), &wire, &sc)).?;
+
+    pair.server_driver.feed(t0 + Recovery.ms(1), TestPair.client_addr, wire[0..tx.len], &sc);
+    try testing.expect(pair.server_conn.stream(0) == null);
+    try testing.expect((try pair.server_driver.acceptStream()) == null);
+    try testing.expect(!pair.server_conn.ackOwed(.app));
+    try testing.expectEqual(@as(?u64, null), pair.server_conn.app.?.largest_received);
+
+    // The drop did not unprotect or account for the packet. Completion makes
+    // the same wire bytes valid, and the stream arrives exactly once.
+    pair.server_stub.confirmed = true;
+    pair.server_driver.feed(t0 + Recovery.ms(2), TestPair.client_addr, wire[0..tx.len], &sc);
+    try testing.expect(pair.server_conn.handshakeConfirmed());
+    try testing.expectEqual(Phase.established, pair.server_driver.phase);
+    const sh = (try pair.server_driver.acceptStream()) orelse return error.TestUnexpectedResult;
+    var buf: [4]u8 = undefined;
+    const n = try pair.server_driver.readStream(sh, &buf);
+    try testing.expectEqualStrings("ping", buf[0..n]);
+    try testing.expect(pair.server_conn.ackOwed(.app));
+}
 
 // RFC 9000 §10.2 — local close enters `.closing` and emits CONNECTION_CLOSE on
 // the next `pollTransmit`, without sending inside `close()` or `feed()`.
