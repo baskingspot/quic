@@ -3746,6 +3746,13 @@ fn onStopSending(
     });
 }
 
+/// Whether this endpoint may never receive on `id`: a unidirectional stream it
+/// opened itself.
+fn sendOnly(self: *const Conn, id: u64) bool {
+    if (stream_id.direction(id) != .uni) return false;
+    return locallyInitiated(self, id);
+}
+
 /// Whether this endpoint may never send on `id`: a unidirectional stream the
 /// peer opened.
 fn receiveOnly(self: *const Conn, id: u64) bool {
