@@ -1191,6 +1191,10 @@ All notable changes to quic are recorded here. The format follows
   implicit stream once in ID order, and delayed frames for reclaimed IDs are
   ignored. `STREAM_DATA_BLOCKED` now creates its stream too. Creation checks
   peer credit and free slots before opening any gap.
+- Peer stream creation enforces only the limit sent to the peer. An unsent local
+  MAX_STREAMS grant cannot legalize a stream. `STREAM_DATA_BLOCKED` for a
+  send-only stream returns STREAM_STATE_ERROR. `Driver` accepts blocked implicit
+  streams without reporting them readable.
 - A socket receive failure now ends the send task as well. The failure path
   wakes the parked sender, the sender exits when it sees the failure, and
   `Endpoint.accept` returns the error only after stopping the socket's tasks,

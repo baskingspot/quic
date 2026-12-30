@@ -5731,6 +5731,43 @@ test "RFC 9000 §§2.1,3.2, Driver accepts implicit peer streams once in order" 
     }
 }
 
+test "RFC 9000 §§2.1,19.13, Driver accepts blocked implicit streams without data" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 19_100_000_000;
+    try pair.init(5_000, 3, t0);
+    try pair.pump(t0);
+    var server_pool: TestBufferPool = .{};
+    pair.server_driver.pool = .{
+        .context = &server_pool,
+        .create = TestBufferPool.create,
+        .destroy = TestBufferPool.destroy,
+    };
+    for (&pair.server_streams) |*entry| entry.* = Conn.Stream.empty;
+    try pair.server_driver.arm(3);
+    while (pair.server_driver.pollEvent()) |_| {}
+
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    var payload: [16]u8 = undefined;
+    var writer: Writer = .init(&payload);
+    try frame.write(&writer, .{ .stream_data_blocked = .{ .stream_id = 8, .maximum = 0 } });
+    const len = try pair.client_conn.writeFrames(.app, writer.written(), &out, .data(t0 + Recovery.ms(1)));
+    pair.server_driver.feed(t0 + Recovery.ms(1), TestPair.client_addr, out[0..len], &sc);
+
+    for (0..3) |ordinal| {
+        const held = (try pair.server_driver.acceptStream()) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(u64, ordinal * 4), held.id);
+        var byte: [1]u8 = undefined;
+        try testing.expectError(error.WouldBlock, pair.server_driver.readStream(held, &byte));
+        try testing.expectError(error.WouldBlock, pair.server_driver.peekStream(held));
+    }
+    try testing.expectEqual(@as(?Held, null), try pair.server_driver.acceptStream());
+    while (pair.server_driver.pollEvent()) |event| {
+        try testing.expect(event != .stream_readable);
+    }
+}
+
 // RFC 9000 §2.3: an endpoint "SHOULD ... not starve" one stream for another.
 // Eight backlogged streams and eight packets: every stream must get a frame,
 // not just the first few in ID order.

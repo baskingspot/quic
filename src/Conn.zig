@@ -1261,8 +1261,9 @@ receive_window: FlowControl,
 /// backward as streams close (§4.1, §4.2).
 closed_consumed: u64,
 send_window: FlowControl.Sender,
-/// §4.6: the stream counts the peer may open now, and the ones it has been told
-/// about.
+/// §4.6: credit granted locally, and the cumulative limit sent to the peer.
+/// Receive-side creation uses `streams_advertised`: a local grant has no wire
+/// effect until `onFlowControlSent` raises that counter.
 streams_allowed: StreamLimits,
 streams_advertised: StreamLimits,
 /// §2.1: how many streams this endpoint has opened, per direction, counting
@@ -3248,9 +3249,9 @@ pub fn joinStream(self: *Conn, id: u64) Error!*Stream {
 /// peer stream of the same type that §2.1 says must exist first.
 ///
 /// An absent ID below the high-water mark is a reclaimed stream, so a delayed
-/// frame returns null rather than reopening it. Credit and free slots are
-/// checked for the whole new range before any stream changes, which also bounds
-/// the creation loop by the caller's storage rather than by the wire ID.
+/// frame returns null rather than reopening it. Advertised credit and free slots
+/// are checked for the whole new range before any stream changes, which also
+/// bounds the creation loop by the caller's storage rather than by the wire ID.
 fn streamFor(self: *Conn, id: u64) Error!?*Stream {
     if (self.stream_table.get(id)) |slot| return streamOf(slot);
     if (locallyInitiated(self, id)) return error.StreamState;
@@ -3263,11 +3264,11 @@ fn streamFor(self: *Conn, id: u64) Error!?*Stream {
     const ordinal = stream_id.index(id);
     if (ordinal < opened) return null;
 
-    const allowed = switch (direction) {
-        .bidi => self.streams_allowed.bidi,
-        .uni => self.streams_allowed.uni,
+    const advertised = switch (direction) {
+        .bidi => self.streams_advertised.bidi,
+        .uni => self.streams_advertised.uni,
     };
-    if (ordinal >= allowed) return error.StreamLimit;
+    if (ordinal >= advertised) return error.StreamLimit;
     const needed = ordinal + 1 - opened;
     const free: u64 = @intCast(self.stream_table.capacity() - self.stream_table.count());
     if (needed > free) return error.StreamLimit;
@@ -3302,6 +3303,7 @@ fn openPeerStream(self: *Conn, id: u64) *Stream {
 /// names. A delayed frame for a reclaimed local or peer stream has no home and
 /// is ignored; a locally initiated stream that never existed is a state error.
 fn streamForReceive(self: *Conn, id: u64) Error!?*Stream {
+    if (sendOnly(self, id)) return error.StreamState;
     if (self.stream(id)) |known| {
         if (!known.canRecv()) return error.StreamState;
         return known;
@@ -3682,6 +3684,13 @@ fn onStopSending(
         .reset = false,
         .reset_owed = stop.error_code,
     });
+}
+
+/// Whether this endpoint may never receive on `id`: a unidirectional stream it
+/// opened itself.
+fn sendOnly(self: *const Conn, id: u64) bool {
+    if (stream_id.direction(id) != .uni) return false;
+    return locallyInitiated(self, id);
 }
 
 /// Whether this endpoint may never send on `id`: a unidirectional stream the
@@ -9499,6 +9508,23 @@ test "RFC 9000 §§2.1,3.2, every opening frame creates lower-numbered peer stre
     }
 }
 
+test "RFC 9000 §19.13, STREAM_DATA_BLOCKED for a send-only stream is STREAM_STATE_ERROR" {
+    var f: PeerStreamFixture = .{};
+    f.init();
+    const kind: stream_id.Kind = .{ .initiator = .server, .direction = .uni };
+    const id = try kind.at(0);
+    const entry = try f.server.openStream(id);
+    const blocked = frame.Frame{ .stream_data_blocked = .{ .stream_id = id, .maximum = 0 } };
+
+    try testing.expectError(error.StreamState, f.feed(blocked));
+
+    // Reclaiming the slot does not give a send-only stream a receive half.
+    try entry.send.reset(0);
+    try entry.send.onResetAcked();
+    try f.server.closeStream(id);
+    try testing.expectError(error.StreamState, f.feed(blocked));
+}
+
 test "RFC 9000 §2.1, reordered later frames join their existing implicit streams" {
     var f: PeerStreamFixture = .{};
     f.init();
@@ -9521,6 +9547,13 @@ test "RFC 9000 §§2.1,3.3, reclaimed peer stream IDs never reopen" {
     try expectStreamPayload(&f, 0, "gone");
     try f.server.closeStream(0);
     try testing.expect(f.server.stream(0) == null);
+
+    // The reclaimed credit applies only after MAX_STREAMS carries it.
+    var owed: [4]frame.Frame = undefined;
+    var control: [64]u8 = undefined;
+    _ = (try f.server.writeFlowControl(&owed, &control, &f.datagram, @intCast(f.datagram.len), 0)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 4), f.server.streams_advertised.bidi);
 
     // The next ID reuses the reclaimed entry without resurrecting stream 0.
     _ = try f.feed(.{ .stream = .{ .id = 12, .offset = 0, .data = "", .fin = false, .length_present = true } });
@@ -9555,10 +9588,10 @@ test "RFC 9000 §2.1, peer unidirectional and bidirectional creation are indepen
     try expectPeerStreams(&f, &.{ 0, 2, 4, 6, 8, 10, 12 });
 }
 
-test "RFC 9000 §4.6, an out-of-order peer stream beyond credit opens no gaps" {
+test "RFC 9000 §4.6, an unsent grant cannot open a peer stream beyond advertised credit" {
     var f: PeerStreamFixture = .{};
     f.init();
-    f.server.streams_allowed.bidi = 2;
+    f.server.streams_allowed.bidi = 3;
     f.server.streams_advertised.bidi = 2;
     try testing.expectError(error.StreamLimit, f.feed(.{ .stream = .{
         .id = 8,
