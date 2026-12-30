@@ -1726,6 +1726,10 @@ fn checkServerProfile(
     try client.fixed.engine.exportKeyingMaterial("EXPORTER-Channel-Binding", null, &client_export);
     try server.fixed.engine.exportKeyingMaterial("EXPORTER-Channel-Binding", "", &server_export);
     try testing.expectEqualSlices(u8, &client_export, &server_export);
+    const long_context: [256]u8 = @splat(0x63);
+    try client.fixed.engine.exportKeyingMaterial("EXPORTER-Channel-Binding", &long_context, &client_export);
+    try server.fixed.engine.exportKeyingMaterial("EXPORTER-Channel-Binding", &long_context, &server_export);
+    try testing.expectEqualSlices(u8, &client_export, &server_export);
     if (with_certificate) {
         try testing.expectEqualSlices(u8, &client.chain_der, server.fixed.engine.peerCertificate().?);
     } else {

@@ -42,7 +42,8 @@ All notable changes to quic are recorded here. The format follows
   `handshake.Driver.exportKeyingMaterial` derive RFC 8446 §7.5 exporters into
   caller-owned output, including RFC 9266 `EXPORTER-Channel-Binding` with an
   empty context and 32 bytes. Before connection the error is
-  `error.UnexpectedCall`; label, context, and output limits stay named.
+  `error.UnexpectedCall`; label and output limits stay named. Contexts of any
+  length are hashed.
 - `quic-io` now sends the `version_information` transport parameter
   (RFC 9368 §3, required by RFC 9369 §4 for version 2 endpoints) with the
   connection's version as both Chosen Version and the sole Available Version.

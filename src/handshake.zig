@@ -73,7 +73,6 @@ pub const ExportError = error{
     UnexpectedCall,
     EmptyLabel,
     LabelTooLong,
-    ContextTooLong,
     OutputTooLong,
 };
 
@@ -354,16 +353,13 @@ pub const Stub = struct {
     fn exportKeyingMaterial(
         ctx: *anyopaque,
         label: []const u8,
-        context: ?[]const u8,
+        _: ?[]const u8,
         out: []u8,
     ) ExportError!void {
         const self: *Stub = @ptrCast(@alignCast(ctx));
         if (!self.confirmed) return error.UnexpectedCall;
         if (label.len == 0) return error.EmptyLabel;
         if (label.len > 249) return error.LabelTooLong;
-        if (context) |bytes| {
-            if (bytes.len > 255) return error.ContextTooLong;
-        }
         if (out.len > 255 * 32) return error.OutputTooLong;
         @memset(out, self.export_byte);
     }
@@ -436,6 +432,8 @@ test "the seam binds a driver's context and passes levels through" {
     stub.confirmed = true;
     try driver.exportKeyingMaterial("EXPORTER-Channel-Binding", null, &exported);
     try testing.expectEqualSlices(u8, &@as([32]u8, @splat(0xa5)), &exported);
+    const long_context: [256]u8 = @splat(0x63);
+    try driver.exportKeyingMaterial("EXPORTER-Channel-Binding", &long_context, &exported);
     stub.confirmed = false;
     // A selected server profile has its own current bytes.
     stub.selected_parameters = "selected";
