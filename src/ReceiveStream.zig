@@ -412,6 +412,23 @@ pub fn peekContiguous(self: *ReceiveStream) Error![]const u8 {
     return self.buffer[start..][0..count];
 }
 
+/// Consume `n` in-order bytes without storing them in `buffer`.
+///
+/// The caller must verify `.recv`, no unread or out-of-order bytes, and an
+/// offset equal to `read_offset`. Advancing the read offset makes direct
+/// consumption replenish stream and connection credit like `advanceRead`.
+pub fn advanceInOrderDirect(self: *ReceiveStream, n: usize) void {
+    assert(self.state == .recv);
+    assert(self.readable() == 0);
+    assert(self.pending_len == 0);
+    const count: u64 = @intCast(n);
+    const end = self.read_offset + count;
+    assert(end <= self.limit);
+    self.read_offset = end;
+    self.contiguous_end = end;
+    self.highest = @max(self.highest, end);
+}
+
 /// Advance the read offset after consuming `n` bytes borrowed from
 /// `peekContiguous`, settling `.data_read` once `final_size` is reached.
 pub fn advanceRead(self: *ReceiveStream, n: usize) Error!void {

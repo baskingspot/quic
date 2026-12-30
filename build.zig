@@ -116,6 +116,20 @@ pub fn build(b: *std.Build) void {
     const run_vector_tests = b.addRunArtifact(vector_tests);
     test_step.dependOn(&run_vector_tests.step);
 
+    // Direct receive is a machine feature, so its deterministic model runs
+    // without the TLS driver or a socket. The named step keeps mutation and
+    // sensitivity checks short; the ordinary test step runs the same artifact.
+    const direct_recv_mod = b.createModule(.{
+        .root_source_file = b.path("tests/direct_recv_model.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "quic", .module = mod }},
+    });
+    const direct_recv_tests = b.addTest(.{ .root_module = direct_recv_mod });
+    const run_direct_recv_tests = b.addRunArtifact(direct_recv_tests);
+    test_step.dependOn(&run_direct_recv_tests.step);
+    b.step("test-direct-recv", "Run the deterministic direct receive model").dependOn(&run_direct_recv_tests.step);
+
     // The seam tests below check what the seam asks of a TLS driver against the
     // package that has to provide it. They exist to fail when baskingspot/tls
     // closes a gap: each one pins a place the two packages do not meet today,

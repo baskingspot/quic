@@ -407,6 +407,9 @@ pub const Options = struct {
     /// STOP_SENDING. Null copies the peer code. The mapper runs before the
     /// reset is stored or queued, so event draining cannot race the wire code.
     stop_sending_mapper: ?SendStream.StopSendingMapper = null,
+    /// Optional in-order STREAM callback that bypasses the receive ring.
+    /// `Conn.DirectRecvHook` defines the borrowed-data and consumption contract.
+    direct_recv: ?Conn.DirectRecvHook = null,
     /// Bytes every connection ID this driver issues via `NEW_CONNECTION_ID`
     /// begins with, so a router in front of many endpoints can pick the owner
     /// from the first bytes of a short header (RFC 9000 §5.1). Only the first
@@ -715,6 +718,7 @@ active_records: u16,
 opened: Conn.StreamLimits,
 pool: ?Pool,
 stop_sending_mapper: ?SendStream.StopSendingMapper,
+direct_recv: ?Conn.DirectRecvHook,
 peer_opened: Conn.StreamLimits,
 peer_backlog: Conn.StreamLimits,
 own_parameters_revision: u32,
@@ -799,6 +803,7 @@ pub fn init(self: *Driver, options: Options) void {
         .opened = Conn.StreamLimits.empty,
         .pool = options.pool,
         .stop_sending_mapper = options.stop_sending_mapper,
+        .direct_recv = options.direct_recv,
         .peer_opened = Conn.StreamLimits.empty,
         .peer_backlog = options.peer_streams,
         .own_parameters_revision = 0,
@@ -939,6 +944,7 @@ pub fn begin(
     assert(self.cid_prefix_len == 0 or self.cid_prefix_len < config.source_connection_id.len);
     var next_config = config;
     if (self.stop_sending_mapper) |mapper| next_config.stop_sending_mapper = mapper;
+    if (self.direct_recv) |hook| next_config.direct_recv = hook;
     self.conn.* = .init(next_config);
     self.conn_initialized = true;
     self.phase = .handshaking;
@@ -3703,6 +3709,9 @@ const TestPair = struct {
     server_peer_uni: u64 = 0,
     /// Set before `init`: reserve connection credit for server stream 3.
     server_control_data_reserve: ?Conn.ControlDataReserve = null,
+    /// Set before `init`: direct receive hooks for either endpoint.
+    client_direct_recv: ?Conn.DirectRecvHook = null,
+    server_direct_recv: ?Conn.DirectRecvHook = null,
 
     const client_addr: Address = .ip4(.{ 127, 0, 0, 1 }, 40001);
     const server_addr: Address = .ip4(.{ 127, 0, 0, 1 }, 40002);
@@ -3802,6 +3811,7 @@ const TestPair = struct {
             .pool = null,
             .peer_streams = .{ .bidi = 1, .uni = self.client_peer_uni },
             .stop_sending_mapper = self.client_stop_sending_mapper,
+            .direct_recv = self.client_direct_recv,
         });
         self.server_driver.init(.{
             .peer = client_addr,
@@ -3819,6 +3829,7 @@ const TestPair = struct {
             .max_ack_delay_ms = TransportParameters.default_max_ack_delay,
             .pool = null,
             .peer_streams = .{ .bidi = @intCast(peer_bidi), .uni = self.server_peer_uni },
+            .direct_recv = self.server_direct_recv,
             .cid_prefix = self.server_cid_prefix,
             .cid_prefix_len = self.server_cid_prefix_len,
         });
@@ -7725,4 +7736,107 @@ test "Conn.refuseInitial rejects client Initial statelessly and closes client im
     pair.client_driver.feed(t0 + Recovery.ms(1), TestPair.server_addr, reply[0..refused_len], &sc);
     try testing.expectEqual(Phase.closed, pair.client_driver.phase);
     try testing.expectEqual(error.ConnectionClosed, pair.client_driver.failure);
+}
+
+test "Driver: direct_recv accepts a peer stream without a readable event" {
+    const Sink = struct {
+        const Self = @This();
+
+        bytes: [8]u8 = undefined,
+        len: usize = 0,
+
+        fn onData(ctx: ?*anyopaque, _: u64, data: []const u8) usize {
+            const self: *Self = @ptrCast(@alignCast(ctx.?));
+            @memcpy(self.bytes[self.len..][0..data.len], data);
+            self.len += data.len;
+            return data.len;
+        }
+    };
+    const pair = &test_pair;
+    pair.* = .{};
+    var sink: Sink = .{};
+    pair.server_direct_recv = .{ .ctx = &sink, .on_data = Sink.onData };
+    const t0: Duration = 160_000_000_000;
+    try pair.init(60_000, 2, t0);
+    try pair.pump(t0);
+    while (pair.server_driver.pollEvent()) |_| {}
+
+    const ch = try pair.client_driver.tryOpenStream(.bidi);
+    _ = try pair.client_driver.writeStream(ch, "abc");
+    try pair.pump(t0 + Recovery.ms(2));
+    const sh = (try pair.server_driver.acceptStream()) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(ch.id, sh.id);
+    try testing.expectEqualStrings("abc", sink.bytes[0..sink.len]);
+    const entry = try pair.server_driver.heldStream(sh);
+    try testing.expectEqual(@as(u64, 0), entry.recv.readable());
+
+    var opened = false;
+    var readable: usize = 0;
+    while (pair.server_driver.pollEvent()) |event| switch (event) {
+        .stream_opened => |id| opened = opened or id == sh.id,
+        .stream_readable => |id| readable += @intFromBool(id == sh.id),
+        else => {},
+    };
+    try testing.expect(opened);
+    try testing.expectEqual(@as(usize, 0), readable);
+}
+
+test "Driver: direct_recv reset flag is applied by the caller after feed" {
+    const Sink = struct {
+        const Self = @This();
+
+        calls: usize = 0,
+        reset_requested: bool = false,
+
+        fn onData(ctx: ?*anyopaque, _: u64, data: []const u8) usize {
+            const self: *Self = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            self.reset_requested = true;
+            return data.len;
+        }
+    };
+    const pair = &test_pair;
+    pair.* = .{};
+    var sink: Sink = .{};
+    pair.client_direct_recv = .{ .ctx = &sink, .on_data = Sink.onData };
+    const t0: Duration = 165_000_000_000;
+    try pair.init(60_000, 2, t0);
+    try pair.pump(t0);
+
+    const ch = try pair.client_driver.tryOpenStream(.bidi);
+    _ = try pair.client_driver.writeStream(ch, "request");
+    try pair.pump(t0 + Recovery.ms(2));
+    const sh = (try pair.server_driver.acceptStream()) orelse
+        return error.TestUnexpectedResult;
+    _ = try pair.server_driver.writeStream(sh, "abc");
+    var sc = pair.scratch();
+    var wire: [TestPair.max_dg]u8 = undefined;
+    while (try pair.server_driver.pollTransmit(t0 + Recovery.ms(4), &wire, &sc)) |tx| {
+        pair.client_driver.feed(t0 + Recovery.ms(4), TestPair.server_addr, wire[0..tx.len], &sc);
+    }
+
+    const entry = try pair.client_driver.heldStream(ch);
+    try testing.expectEqual(@as(usize, 1), sink.calls);
+    try testing.expect(sink.reset_requested);
+    try testing.expectEqual(@as(?u64, null), entry.recv.stop_sending_code);
+    try testing.expect(!pair.client_slots[ch.index].owe_stop);
+
+    // The callback made no Driver or Conn call. The caller applies its flag
+    // after feed returns, and the ordinary first-code rule owns the request.
+    try pair.client_driver.stopReceiving(ch, 0x99);
+    try pair.client_driver.stopReceiving(ch, 0x9a);
+    try testing.expectEqual(@as(?u64, 0x99), entry.recv.stop_sending_code);
+    try testing.expect(pair.client_slots[ch.index].owe_stop);
+
+    while (pair.server_driver.pollEvent()) |_| {}
+    try pair.pump(t0 + Recovery.ms(8));
+    var stopped: usize = 0;
+    while (pair.server_driver.pollEvent()) |event| switch (event) {
+        .stream_stopped => |stop| stopped += @intFromBool(
+            stop.stream_id == sh.id and stop.error_code == 0x99,
+        ),
+        else => {},
+    };
+    try testing.expectEqual(@as(usize, 1), stopped);
 }

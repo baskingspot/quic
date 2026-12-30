@@ -7,6 +7,11 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- `Conn.Config.direct_recv` and `Driver.Options.direct_recv` accept an optional
+  `Conn.DirectRecvHook` for borrowed in-order 1-RTT STREAM data. The callback
+  returns the consumed prefix length. Direct consumption replenishes MAX_DATA
+  and MAX_STREAM_DATA credit like a read. FIN frames and unconsumed suffixes
+  use the ordinary buffered path.
 - `Driver.Options.stop_sending_mapper` and `Conn.Config.stop_sending_mapper`
   select the application error code for the `RESET_STREAM` answering a peer's
   `STOP_SENDING` synchronously in Ready, Send, and Data Sent, before any
