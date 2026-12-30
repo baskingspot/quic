@@ -309,8 +309,10 @@ const Schedule = struct {
     source: [max_stream_bytes]u8,
     len: u32,
     mode: ConsumeMode,
-    packets: [12]Packet = undefined,
+    packets: [13]Packet = undefined,
     count: u32 = 0,
+    expected_callbacks: u32 = 0,
+    reset_packet: ?u32 = null,
 
     fn init(seed: u64) Schedule {
         var prng: std.Random.DefaultPrng = .init(seed);
@@ -336,27 +338,87 @@ const Schedule = struct {
         const third = 3 * self.len / 7;
         const fourth = 4 * self.len / 7;
         const fifth = 5 * self.len / 7;
-        self.add(fourth, 0, false, .empty);
-        // Two direct calls prove that a consumed prefix advances rather than
-        // resets the read offset. A later call proves direct delivery resumes
-        // after the buffered gap and its suffix have drained.
-        self.add(0, first, false, .prefix);
-        self.add(first, second - first, false, .prefix);
-        if (random.boolean()) {
-            self.add(third, fourth - third, false, .reordered);
-            self.add(third, fourth - third, false, .duplicate);
-            self.add(fourth, fifth - fourth, false, .reordered);
-        } else {
-            self.add(fourth, fifth - fourth, false, .reordered);
-            self.add(fourth, fifth - fourth, false, .duplicate);
-            self.add(third, fourth - third, false, .reordered);
+        const sixth = 6 * self.len / 7;
+        const second_early = random.boolean();
+        const fin_on_data = random.boolean();
+        const empty_offset = fourth + random.uintLessThan(u32, self.len - fourth + 1);
+        const empty_position = random.uintLessThan(u32, 3);
+        var eligible: [3]u32 = undefined;
+        var eligible_count: u32 = 0;
+
+        if (empty_position == 0) self.add(empty_offset, 0, false, .empty);
+        self.addDirect(&eligible, &eligible_count, 0, first, .prefix);
+        if (empty_position == 1) self.add(empty_offset, 0, false, .empty);
+        if (second_early) {
+            self.addDirect(&eligible, &eligible_count, first, second - first, .prefix);
         }
-        self.add(first, third - first, false, .overlap);
-        self.add(first, third - first, false, .duplicate);
-        self.add(fourth, 0, false, .empty);
-        self.add(fifth, self.len - fifth, false, .resumed);
-        self.add(self.len, 0, true, .fin);
-        self.add(self.len, 0, true, .duplicate);
+        self.addTailPermutation(random, first, second, third, fourth, fifth, sixth, second_early);
+        if (empty_position == 2) self.add(empty_offset, 0, false, .empty);
+
+        const overlap_start = random.uintLessThan(u32, second);
+        const overlap_end = third + random.uintLessThan(u32, sixth - third + 1);
+        self.add(overlap_start, overlap_end - overlap_start, false, .overlap);
+        const overlap_duplicate = random.uintLessThan(u32, 3);
+        if (overlap_duplicate == 0) self.add(overlap_start, overlap_end - overlap_start, false, .duplicate);
+        self.add(empty_offset, 0, false, .empty);
+        if (overlap_duplicate == 1) self.add(overlap_start, overlap_end - overlap_start, false, .duplicate);
+        if (fin_on_data) {
+            self.add(sixth, self.len - sixth, true, .resumed);
+        } else {
+            self.addDirect(&eligible, &eligible_count, sixth, self.len - sixth, .resumed);
+        }
+        if (overlap_duplicate == 2) self.add(overlap_start, overlap_end - overlap_start, false, .duplicate);
+        if (fin_on_data) {
+            self.add(sixth, self.len - sixth, true, .duplicate);
+        } else {
+            self.add(self.len, 0, true, .fin);
+            self.add(self.len, 0, true, .duplicate);
+        }
+        self.expected_callbacks = eligible_count;
+        if (random.boolean()) self.reset_packet = eligible[random.uintLessThan(u32, eligible_count)];
+    }
+
+    fn addTailPermutation(
+        self: *Schedule,
+        random: std.Random,
+        first: u32,
+        second: u32,
+        third: u32,
+        fourth: u32,
+        fifth: u32,
+        sixth: u32,
+        second_early: bool,
+    ) void {
+        const offsets = [_]u32{ third, fourth, fifth };
+        const lengths = [_]u32{ fourth - third, fifth - fourth, sixth - fifth };
+        var order = [_]usize{ 0, 1, 2 };
+        for (0..3) |index| {
+            const other = index + random.uintLessThan(usize, 3 - index);
+            mem.swap(usize, &order[index], &order[other]);
+        }
+        const duplicate_position = 1 + random.uintLessThan(usize, 3);
+        const original = duplicate_position - 1 - random.uintLessThan(usize, duplicate_position);
+        const duplicate_tail = order[original];
+        for (order, 0..) |tail, position| {
+            self.add(offsets[tail], lengths[tail], false, .reordered);
+            if (position == 0 and !second_early) self.add(first, second - first, false, .prefix);
+            if (position + 1 == duplicate_position) {
+                self.add(offsets[duplicate_tail], lengths[duplicate_tail], false, .duplicate);
+            }
+        }
+    }
+
+    fn addDirect(
+        self: *Schedule,
+        eligible: *[3]u32,
+        eligible_count: *u32,
+        offset: u32,
+        len: u32,
+        class: PacketClass,
+    ) void {
+        eligible[eligible_count.*] = self.count;
+        eligible_count.* += 1;
+        self.add(offset, len, false, class);
     }
 
     fn add(self: *Schedule, offset: u32, len: u32, fin: bool, class: PacketClass) void {
@@ -381,6 +443,7 @@ const Model = struct {
     highest: u64 = 0,
     read_offset: u64 = 0,
     final_size: ?u64 = null,
+    stop_code: ?u64 = null,
 
     fn apply(self: *Model, packet: Packet) void {
         const end = packet.offset + packet.len;
@@ -403,7 +466,9 @@ const Model = struct {
 const Coverage = struct {
     cases: u32 = 0,
     packets: u32 = 0,
+    expected_packets: u32 = 0,
     callbacks: u32 = 0,
+    expected_callbacks: u32 = 0,
     empty: u32 = 0,
     reordered: u32 = 0,
     duplicate: u32 = 0,
@@ -416,6 +481,9 @@ const Coverage = struct {
     full: u32 = 0,
     buffered_suffix: u32 = 0,
     direct_only: u32 = 0,
+    reset_flags: u32 = 0,
+    reset_prefix: u32 = 0,
+    reset_resumed: u32 = 0,
 
     fn note(self: *Coverage, class: PacketClass) void {
         switch (class) {
@@ -439,20 +507,23 @@ const Coverage = struct {
 
     fn check(self: *const Coverage) !void {
         try testing.expectEqual(@as(u32, property_cases), self.cases);
-        try testing.expectEqual(@as(u32, 12 * property_cases), self.packets);
-        try testing.expectEqual(@as(u32, 3 * property_cases), self.callbacks);
+        try testing.expectEqual(self.expected_packets, self.packets);
+        try testing.expectEqual(self.expected_callbacks, self.callbacks);
         try testing.expectEqual(@as(u32, 2 * property_cases), self.empty);
-        try testing.expectEqual(@as(u32, 2 * property_cases), self.reordered);
+        try testing.expectEqual(@as(u32, 3 * property_cases), self.reordered);
         try testing.expectEqual(@as(u32, 3 * property_cases), self.duplicate);
         try testing.expectEqual(@as(u32, 2 * property_cases), self.prefix);
         try testing.expectEqual(@as(u32, property_cases), self.overlap);
         try testing.expectEqual(@as(u32, property_cases), self.resumed);
         try testing.expectEqual(@as(u32, 2 * property_cases), self.fin);
-        try testing.expect(self.zero >= 3 * property_cases / 4);
-        try testing.expect(self.partial >= 3 * property_cases / 4);
-        try testing.expect(self.full >= 3 * property_cases / 4);
-        try testing.expect(self.buffered_suffix >= 3 * property_cases / 4);
-        try testing.expect(self.direct_only >= 3 * property_cases / 4);
+        try testing.expect(self.zero >= property_cases / 4);
+        try testing.expect(self.partial >= property_cases / 4);
+        try testing.expect(self.full >= property_cases / 4);
+        try testing.expect(self.buffered_suffix >= property_cases / 4);
+        try testing.expect(self.direct_only >= property_cases / 4);
+        try testing.expect(self.reset_flags > 0);
+        try testing.expect(self.reset_prefix > 0);
+        try testing.expect(self.reset_resumed > 0);
     }
 
     fn report(self: *const Coverage) void {
@@ -462,9 +533,12 @@ const Coverage = struct {
         print("direct-recv schedules empty={d} reordered={d} duplicate={d} overlap={d} fin={d}\n", .{
             self.empty, self.reordered, self.duplicate, self.overlap, self.fin,
         });
-        print("direct-recv direct frames prefix={d} resumed={d}\n", .{ self.prefix, self.resumed });
+        print("direct-recv schedule frames prefix={d} resumed={d}\n", .{ self.prefix, self.resumed });
         print("direct-recv callbacks zero={d} partial={d} full={d} buffered_suffix={d} direct_only={d}\n", .{
             self.zero, self.partial, self.full, self.buffered_suffix, self.direct_only,
+        });
+        print("direct-recv reset timing flags={d} prefix={d} resumed={d}\n", .{
+            self.reset_flags, self.reset_prefix, self.reset_resumed,
         });
     }
 };
@@ -556,6 +630,8 @@ fn expectModelEqual(
     try testing.expectEqual(model.read_offset, right.read_offset);
     try testing.expectEqual(model.final_size, left.final_size);
     try testing.expectEqual(model.final_size, right.final_size);
+    try testing.expectEqual(model.stop_code, left.stop_sending_code);
+    try testing.expectEqual(model.stop_code, right.stop_sending_code);
     try testing.expectEqual(model.highest, ordinary.conn.receive_window.used);
     try testing.expectEqual(model.highest, direct.conn.receive_window.used);
     try testing.expectEqual(left.limit, right.limit);
@@ -565,8 +641,66 @@ fn expectModelEqual(
     try expectCreditEqual(ordinary, direct, now);
 }
 
+fn pendingLen(endpoint: *Endpoint) usize {
+    const entry = endpoint.conn.stream(test_stream_id) orelse return 0;
+    return entry.recv.pending_len;
+}
+
+fn expectEmptyPacket(
+    ordinary: *Endpoint,
+    direct: *Endpoint,
+    opened: *const Delivery,
+    highest_before: u64,
+    ordinary_pending: usize,
+    direct_pending: usize,
+    index: usize,
+) !void {
+    try testing.expectEqual(@as(usize, 0), opened.ordinary.streams.len);
+    try testing.expectEqual(@as(usize, 0), opened.direct.streams.len);
+    try testing.expectEqual(highest_before, ordinary.recv().highest);
+    try testing.expectEqual(highest_before, direct.recv().highest);
+    try testing.expectEqual(highest_before, ordinary.conn.receive_window.used);
+    try testing.expectEqual(highest_before, direct.conn.receive_window.used);
+    try testing.expectEqual(ordinary_pending, ordinary.recv().pending_len);
+    try testing.expectEqual(direct_pending, direct.recv().pending_len);
+    if (index == 0) {
+        const untouched: [ring_capacity]u8 = @splat(0xa5);
+        try testing.expectEqualSlices(u8, &untouched, ordinary.recv().buffer);
+        try testing.expectEqualSlices(u8, &untouched, direct.recv().buffer);
+    }
+}
+
+fn applyScheduledReset(
+    ordinary: *Endpoint,
+    direct: *Endpoint,
+    callback: *Callback,
+    model: *Model,
+    class: PacketClass,
+    reset_here: bool,
+    coverage: *Coverage,
+) !void {
+    if (!reset_here) {
+        try testing.expectEqual(@as(?u64, null), callback.reset_requested);
+        return;
+    }
+    try testing.expectEqual(@as(?u64, 0x99), callback.reset_requested);
+    try testing.expectEqual(@as(?u64, null), ordinary.recv().stop_sending_code);
+    try testing.expectEqual(@as(?u64, null), direct.recv().stop_sending_code);
+    try testing.expectEqual(@as(?u64, 0x99), ordinary.recv().onStopSending(0x99));
+    try testing.expectEqual(@as(?u64, 0x99), direct.recv().onStopSending(0x99));
+    model.stop_code = 0x99;
+    coverage.reset_flags += 1;
+    switch (class) {
+        .prefix => coverage.reset_prefix += 1,
+        .resumed => coverage.reset_resumed += 1,
+        else => unreachable,
+    }
+}
+
 fn runPropertyCase(seed: u64, coverage: *Coverage) !void {
     const schedule: Schedule = .init(seed);
+    coverage.expected_packets += schedule.count;
+    coverage.expected_callbacks += schedule.expected_callbacks;
     var sender: Endpoint = .{};
     var ordinary: Endpoint = .{};
     var direct: Endpoint = .{};
@@ -584,22 +718,27 @@ fn runPropertyCase(seed: u64, coverage: *Coverage) !void {
     for (schedule.packets[0..schedule.count], 0..) |packet, index| {
         const now: Conn.Duration = index * 1_000;
         const before_direct = callback.len;
+        const highest_before = model.highest;
+        const ordinary_pending = pendingLen(&ordinary);
+        const direct_pending = pendingLen(&direct);
+        const reset_here = if (schedule.reset_packet) |value| value == @as(u32, @intCast(index)) else false;
+        callback.reset_code = if (reset_here) 0x99 else null;
+        callback.reset_requested = null;
         const opened = try deliver(&sender, &ordinary, &direct, &.{schedule.toFrame(packet)}, now);
         model.apply(packet);
         model.drain(schedule.len);
-        if (index == 0) {
-            const untouched: [ring_capacity]u8 = @splat(0xa5);
-            try testing.expectEqual(@as(usize, 0), opened.ordinary.streams.len);
-            try testing.expectEqual(@as(usize, 0), opened.direct.streams.len);
-            try testing.expectEqual(@as(u64, 0), ordinary.recv().highest);
-            try testing.expectEqual(@as(u64, 0), direct.recv().highest);
-            try testing.expectEqual(@as(u64, 0), ordinary.conn.receive_window.used);
-            try testing.expectEqual(@as(u64, 0), direct.conn.receive_window.used);
-            try testing.expectEqual(@as(u64, 0), direct.recv().readable());
-            try testing.expectEqual(@as(usize, 0), direct.recv().pending_len);
-            try testing.expectEqualSlices(u8, &untouched, ordinary.recv().buffer);
-            try testing.expectEqualSlices(u8, &untouched, direct.recv().buffer);
+        if (packet.class == .empty) {
+            try expectEmptyPacket(
+                &ordinary,
+                &direct,
+                &opened,
+                highest_before,
+                ordinary_pending,
+                direct_pending,
+                index,
+            );
         }
+        try applyScheduledReset(&ordinary, &direct, &callback, &model, packet.class, reset_here, coverage);
         if (callback.len > before_direct) {
             if (direct.recv().readable() == 0) {
                 coverage.direct_only += 1;
@@ -623,9 +762,7 @@ fn runPropertyCase(seed: u64, coverage: *Coverage) !void {
         coverage.note(packet.class);
         if (packet.fin) coverage.fin += 1;
     }
-    // Two adjacent frames take the direct path before reordering. The third
-    // takes it again after the overlap and its buffered suffix have drained.
-    try testing.expectEqual(@as(u32, 3), callback.calls);
+    try testing.expectEqual(schedule.expected_callbacks, callback.calls);
     coverage.merge(&callback);
 }
 
