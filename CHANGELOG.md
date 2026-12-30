@@ -13,9 +13,6 @@ All notable changes to quic are recorded here. The format follows
   transmit. The default remains copying the peer's code (RFC 9000 §3.5).
   A mapped code above `varint.max` fails with `error.Overflow` before the
   send half changes.
-- `ReceiveStream.readReset` returns `ReceiveStream.Reset` with both
-  `error_code` and the exact wire `final_size`; `Driver.Event.stream_reset`
-  carries the same `final_size` alongside `stream_id` and `error_code`.
 - `quic-tls.ServerProfile` and `Config.server.profiles` select opaque
   transport-parameter bytes and an optional verified-client-certificate policy
   after ClientHello ALPN selection and before the server flight.
@@ -888,6 +885,9 @@ All notable changes to quic are recorded here. The format follows
 - `ReceiveStream` reassembles out-of-order data into a contiguous stream in a
   ring the caller owns, enforces the §4.1 stream limit as FLOW_CONTROL_ERROR,
   pins the §4.5 final size, and reports the MAX_STREAM_DATA it owes.
+  `ReceiveStream.readReset` returns `ReceiveStream.Reset` with both
+  `error_code` and the exact wire `final_size`; `Driver.Event.stream_reset`
+  carries the same `final_size` alongside `stream_id` and `error_code`.
 - `FlowControl` is the connection-level §4.1 counter for both directions, and
   `stream_id` is the §2.1 arithmetic for the four stream kinds.
   `FlowControl.nextLimit` raises the limit by the window the receiver keeps
@@ -1219,11 +1219,19 @@ All notable changes to quic are recorded here. The format follows
   delivery at the same or a larger size. Loss evidence uses send time and
   packet number for reordering and checks the largest unmatched loss. MTU and
   path resets clear it (RFC 8899 §5.2).
+- A server no longer decrypts, processes, or acknowledges incoming 1-RTT
+  packets before its TLS handshake completes (RFC 9001 §5.7). Early application
+  packets drop without changing receive state. A packet coalesced behind the
+  client's Finished is processed after the state transition.
 - Peer streams opened out of order now create every lower-numbered stream of
   the same type (RFC 9000 §§2.1 and 3.2). `Driver.acceptStream` returns each
   implicit stream once in ID order, and delayed frames for reclaimed IDs are
   ignored. `STREAM_DATA_BLOCKED` now creates its stream too. Creation checks
   peer credit and free slots before opening any gap.
+- Peer stream creation enforces only the limit sent to the peer. An unsent local
+  MAX_STREAMS grant cannot legalize a stream. `STREAM_DATA_BLOCKED` for a
+  send-only stream returns STREAM_STATE_ERROR. `Driver` accepts blocked implicit
+  streams without reporting them readable.
 - A socket receive failure now ends the send task as well. The failure path
   wakes the parked sender, the sender exits when it sees the failure, and
   `Endpoint.accept` returns the error only after stopping the socket's tasks,

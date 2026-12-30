@@ -178,8 +178,10 @@ pub const Error = protection.Error ||
     ReceiveStream.Error ||
     FlowControl.Error ||
     error{
-        /// No traffic keys are installed for the space. Handshake and application
-        /// keys arrive from the TLS driver, and the space is absent until then.
+        /// No traffic keys are installed for the space, or receiving with them is
+        /// not yet legal. Handshake and application keys arrive from the TLS driver,
+        /// and the space is absent until then. RFC 9001 §5.7 makes a server's early
+        /// 1-RTT receive keys unavailable until the handshake completes.
         NoKeys,
         /// The bytes name a version this package does not implement, so the
         /// caller's answer is Version Negotiation, not a connection (§6).
@@ -1277,8 +1279,9 @@ send_window: FlowControl.Sender,
 /// Active control-stream reserve and how much of it that stream has spent.
 control_data_reserve: ?ControlDataReserve,
 control_data_reserve_used: u64,
-/// §4.6: the stream counts the peer may open now, and the ones it has been told
-/// about.
+/// §4.6: credit granted locally, and the cumulative limit sent to the peer.
+/// Receive-side creation uses `streams_advertised`: a local grant has no wire
+/// effect until `onFlowControlSent` raises that counter.
 streams_allowed: StreamLimits,
 streams_advertised: StreamLimits,
 /// §2.1: how many streams this endpoint has opened, per direction, counting
@@ -1691,6 +1694,12 @@ const Raw = struct {
 /// Unprotect one packet and account for it: the packet number, the received
 /// range, and the key discards §17.2.2.1 orders.
 fn open(self: *Conn, at: Located, plaintext: []u8) Error!Raw {
+    // RFC 9001 §5.7: a server can have 1-RTT read keys before it verifies the
+    // client's Finished. Those keys are for sending only until then, so report
+    // the receive side as unavailable without unprotecting or accounting for it.
+    if (at.id == .app and self.role == .server and self.tls != null and
+        !self.handshakeConfirmed()) return error.NoKeys;
+
     const space = try self.spaceFor(at.id);
 
     const opened = if (at.id == .app and (at.bytes[0] & 0x80) == 0)
@@ -3300,9 +3309,9 @@ pub fn joinStream(self: *Conn, id: u64) Error!*Stream {
 /// peer stream of the same type that §2.1 says must exist first.
 ///
 /// An absent ID below the high-water mark is a reclaimed stream, so a delayed
-/// frame returns null rather than reopening it. Credit and free slots are
-/// checked for the whole new range before any stream changes, which also bounds
-/// the creation loop by the caller's storage rather than by the wire ID.
+/// frame returns null rather than reopening it. Advertised credit and free slots
+/// are checked for the whole new range before any stream changes, which also
+/// bounds the creation loop by the caller's storage rather than by the wire ID.
 fn streamFor(self: *Conn, id: u64) Error!?*Stream {
     if (self.stream_table.get(id)) |slot| return streamOf(slot);
     if (locallyInitiated(self, id)) return error.StreamState;
@@ -3315,11 +3324,11 @@ fn streamFor(self: *Conn, id: u64) Error!?*Stream {
     const ordinal = stream_id.index(id);
     if (ordinal < opened) return null;
 
-    const allowed = switch (direction) {
-        .bidi => self.streams_allowed.bidi,
-        .uni => self.streams_allowed.uni,
+    const advertised = switch (direction) {
+        .bidi => self.streams_advertised.bidi,
+        .uni => self.streams_advertised.uni,
     };
-    if (ordinal >= allowed) return error.StreamLimit;
+    if (ordinal >= advertised) return error.StreamLimit;
     const needed = ordinal + 1 - opened;
     const free: u64 = @intCast(self.stream_table.capacity() - self.stream_table.count());
     if (needed > free) return error.StreamLimit;
@@ -3354,6 +3363,7 @@ fn openPeerStream(self: *Conn, id: u64) *Stream {
 /// names. A delayed frame for a reclaimed local or peer stream has no home and
 /// is ignored; a locally initiated stream that never existed is a state error.
 fn streamForReceive(self: *Conn, id: u64) Error!?*Stream {
+    if (sendOnly(self, id)) return error.StreamState;
     if (self.stream(id)) |known| {
         if (!known.canRecv()) return error.StreamState;
         return known;
@@ -7977,6 +7987,7 @@ test "RFC 9001 §4.9.2, a stub driver takes a client from Initial to 1-RTT" {
     var server_stub: seam.Stub = .{
         .handshake_secrets = .{ .client = &client_secret, .server = &server_secret },
         .app_secrets = .{ .client = &app_client_secret, .server = &app_server_secret },
+        .confirm_after_feed = true,
         .peer_parameters = identityParameters(.client, &dcid, &.{0x7a}),
     };
 
@@ -8046,6 +8057,7 @@ test "RFC 9001 §4.9.2, a stub driver takes a client from Initial to 1-RTT" {
     try server.installSpaces();
     try testing.expect(server.handshake != null);
     try testing.expect(server.app != null);
+    try testing.expect(!server.handshakeConfirmed());
 
     // The Finished bytes go out in a Handshake packet, in a space the machine
     // built from the driver's secrets. §17.2.2.1 then takes the client's
@@ -8060,6 +8072,7 @@ test "RFC 9001 §4.9.2, a stub driver takes a client from Initial to 1-RTT" {
     try testing.expectEqual(seam.Level.handshake, server_stub.fed_level.?);
     // A new level starts its CRYPTO stream at zero again (§19.6).
     try testing.expectEqualStrings(finished, server_stub.fed[hello.len..server_stub.fed_len]);
+    try testing.expect(server.handshakeConfirmed());
     // And the server's Initial keys went when it processed that packet.
     try testing.expectEqual(@as(?Space, null), server.initial);
 
@@ -9635,6 +9648,23 @@ test "RFC 9000 §§2.1,3.2, every opening frame creates lower-numbered peer stre
     }
 }
 
+test "RFC 9000 §19.13, STREAM_DATA_BLOCKED for a send-only stream is STREAM_STATE_ERROR" {
+    var f: PeerStreamFixture = .{};
+    f.init();
+    const kind: stream_id.Kind = .{ .initiator = .server, .direction = .uni };
+    const id = try kind.at(0);
+    const entry = try f.server.openStream(id);
+    const blocked: frame.Frame = .{ .stream_data_blocked = .{ .stream_id = id, .maximum = 0 } };
+
+    try testing.expectError(error.StreamState, f.feed(blocked));
+
+    // Reclaiming the slot does not give a send-only stream a receive half.
+    try entry.send.reset(0);
+    try entry.send.onResetAcked();
+    try f.server.closeStream(id);
+    try testing.expectError(error.StreamState, f.feed(blocked));
+}
+
 test "RFC 9000 §2.1, reordered later frames join their existing implicit streams" {
     var f: PeerStreamFixture = .{};
     f.init();
@@ -9657,6 +9687,13 @@ test "RFC 9000 §§2.1,3.3, reclaimed peer stream IDs never reopen" {
     try expectStreamPayload(&f, 0, "gone");
     try f.server.closeStream(0);
     try testing.expect(f.server.stream(0) == null);
+
+    // The reclaimed credit applies only after MAX_STREAMS carries it.
+    var owed: [4]frame.Frame = undefined;
+    var control: [64]u8 = undefined;
+    _ = (try f.server.writeFlowControl(&owed, &control, &f.datagram, @intCast(f.datagram.len), 0)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 4), f.server.streams_advertised.bidi);
 
     // The next ID reuses the reclaimed entry without resurrecting stream 0.
     _ = try f.feed(.{ .stream = .{ .id = 12, .offset = 0, .data = "", .fin = false, .length_present = true } });
@@ -9691,10 +9728,10 @@ test "RFC 9000 §2.1, peer unidirectional and bidirectional creation are indepen
     try expectPeerStreams(&f, &.{ 0, 2, 4, 6, 8, 10, 12 });
 }
 
-test "RFC 9000 §4.6, an out-of-order peer stream beyond credit opens no gaps" {
+test "RFC 9000 §4.6, an unsent grant cannot open a peer stream beyond advertised credit" {
     var f: PeerStreamFixture = .{};
     f.init();
-    f.server.streams_allowed.bidi = 2;
+    f.server.streams_allowed.bidi = 3;
     f.server.streams_advertised.bidi = 2;
     try testing.expectError(error.StreamLimit, f.feed(.{ .stream = .{
         .id = 8,
@@ -11484,6 +11521,7 @@ test "RFC 9001 §4.1.1, a coalesced 1-RTT packet opens once the Finished is fed"
         .handshake_secrets = .{ .client = &client_secret, .server = &server_secret },
         .app_secrets = .{ .client = &app_client_secret, .server = &app_server_secret },
         .app_secrets_after_feed = true,
+        .confirm_after_feed = true,
         .peer_parameters = identityParameters(.client, &dcid, &client_cid),
     };
 
@@ -11513,6 +11551,7 @@ test "RFC 9001 §4.1.1, a coalesced 1-RTT packet opens once the Finished is fed"
     try client.installSpaces();
     try server.installSpaces();
     try testing.expect(server.handshake != null);
+    try testing.expect(!server.handshakeConfirmed());
     // Not yet: nothing has told this endpoint that the handshake's last message
     // arrived, so there is no 1-RTT space to read with.
     try testing.expectEqual(@as(?Space, null), server.app);
@@ -11535,8 +11574,9 @@ test "RFC 9001 §4.1.1, a coalesced 1-RTT packet opens once the Finished is fed"
     try testing.expectEqual(.handshake, finished.space);
     try testing.expectEqual(@as(u32, 1), server_stub.fed_calls);
     // The driver learned what it needed from this packet's bytes, and the
-    // machine installed the level before locating the next packet. A machine
-    // that waited for the caller's next write would drop the packet below.
+    // machine completed the handshake and installed the level before locating
+    // the next packet. Waiting for the caller's next write would drop it.
+    try testing.expect(server.handshakeConfirmed());
     try testing.expect(server.app != null);
 
     const one_rtt = (try datagram.next(&server, &plaintext, &events, &stream_events, &report, 0)) orelse

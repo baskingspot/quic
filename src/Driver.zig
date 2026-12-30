@@ -3692,6 +3692,8 @@ const TestPair = struct {
     /// Set before `init`: use `server_event_buf` as the server's event queue.
     server_events_external: bool = false,
     server_event_buf: [128]Event = undefined,
+    /// Set before `init`: whether the server's TLS handshake has completed.
+    server_confirmed: bool = true,
     /// Set before `init`: maps a peer's STOP_SENDING code to the reset response.
     client_stop_sending_mapper: ?SendStream.StopSendingMapper = null,
     /// Set before `init`: the client's connection MAX_DATA and uni stream credit.
@@ -3780,7 +3782,7 @@ const TestPair = struct {
         };
         self.server_stub = .{
             .app_secrets = .{ .client = &self.app_client_secret, .server = &self.app_server_secret },
-            .confirmed = true,
+            .confirmed = self.server_confirmed,
             .peer_parameters = cw.written(),
         };
 
@@ -3919,6 +3921,44 @@ const TestBufferPool = struct {
 };
 
 var test_pair: TestPair = undefined;
+
+test "RFC 9001 §5.7, a server drops 1-RTT until the handshake completes" {
+    const pair = &test_pair;
+    pair.* = .{};
+    pair.server_confirmed = false;
+    const t0: Duration = 1_000_000_000;
+    try pair.init(5_000, 1, t0);
+    try pair.pump(t0);
+
+    // The server may send with these early keys. It may not receive with them
+    // until the client's Finished completes the handshake.
+    try testing.expect(pair.server_conn.app != null);
+    try testing.expect(!pair.server_conn.handshakeConfirmed());
+
+    const h = try pair.client_driver.tryOpenStream(.bidi);
+    _ = try pair.client_driver.writeStream(h, "ping");
+    var sc = pair.scratch();
+    var wire: [TestPair.max_dg]u8 = undefined;
+    const tx = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(1), &wire, &sc)).?;
+
+    pair.server_driver.feed(t0 + Recovery.ms(1), TestPair.client_addr, wire[0..tx.len], &sc);
+    try testing.expect(pair.server_conn.stream(0) == null);
+    try testing.expect((try pair.server_driver.acceptStream()) == null);
+    try testing.expect(!pair.server_conn.ackOwed(.app));
+    try testing.expectEqual(@as(?u64, null), pair.server_conn.app.?.largest_received);
+
+    // The drop did not unprotect or account for the packet. Completion makes
+    // the same wire bytes valid, and the stream arrives exactly once.
+    pair.server_stub.confirmed = true;
+    pair.server_driver.feed(t0 + Recovery.ms(2), TestPair.client_addr, wire[0..tx.len], &sc);
+    try testing.expect(pair.server_conn.handshakeConfirmed());
+    try testing.expectEqual(Phase.established, pair.server_driver.phase);
+    const sh = (try pair.server_driver.acceptStream()) orelse return error.TestUnexpectedResult;
+    var buf: [4]u8 = undefined;
+    const n = try pair.server_driver.readStream(sh, &buf);
+    try testing.expectEqualStrings("ping", buf[0..n]);
+    try testing.expect(pair.server_conn.ackOwed(.app));
+}
 
 fn feedClientStopSending(pair: *TestPair, id: u64, code: u64, now: Duration) !void {
     var sc = pair.scratch();
@@ -6229,6 +6269,43 @@ test "RFC 9000 §§2.1,3.2, Driver accepts implicit peer streams once in order" 
             else => return error.TestUnexpectedResult,
         }
         try testing.expectEqual(@as(?u64, 0x102), entry.send.stop_sending_code);
+    }
+}
+
+test "RFC 9000 §§2.1,19.13, Driver accepts blocked implicit streams without data" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 19_100_000_000;
+    try pair.init(5_000, 3, t0);
+    try pair.pump(t0);
+    var server_pool: TestBufferPool = .{};
+    pair.server_driver.pool = .{
+        .context = &server_pool,
+        .create = TestBufferPool.create,
+        .destroy = TestBufferPool.destroy,
+    };
+    for (&pair.server_streams) |*entry| entry.* = Conn.Stream.empty;
+    try pair.server_driver.arm(3);
+    while (pair.server_driver.pollEvent()) |_| {}
+
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    var payload: [16]u8 = undefined;
+    var writer: Writer = .init(&payload);
+    try frame.write(&writer, .{ .stream_data_blocked = .{ .stream_id = 8, .maximum = 0 } });
+    const len = try pair.client_conn.writeFrames(.app, writer.written(), &out, .data(t0 + Recovery.ms(1)));
+    pair.server_driver.feed(t0 + Recovery.ms(1), TestPair.client_addr, out[0..len], &sc);
+
+    for (0..3) |ordinal| {
+        const held = (try pair.server_driver.acceptStream()) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(u64, ordinal * 4), held.id);
+        var byte: [1]u8 = undefined;
+        try testing.expectError(error.WouldBlock, pair.server_driver.readStream(held, &byte));
+        try testing.expectError(error.WouldBlock, pair.server_driver.peekStream(held));
+    }
+    try testing.expectEqual(@as(?Held, null), try pair.server_driver.acceptStream());
+    while (pair.server_driver.pollEvent()) |event| {
+        try testing.expect(event != .stream_readable);
     }
 }
 

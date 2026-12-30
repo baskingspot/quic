@@ -1152,7 +1152,12 @@ const LossFixture = struct {
             .grease_quic_bit = false,
         });
         self.client_stub = .{ .handshake_secrets = both, .app_secrets = app, .peer_parameters = server_parameters };
-        self.server_stub = .{ .handshake_secrets = both, .app_secrets = app, .peer_parameters = client_parameters };
+        self.server_stub = .{
+            .handshake_secrets = both,
+            .app_secrets = app,
+            .peer_parameters = client_parameters,
+            .confirmed = true,
+        };
 
         self.streams = .{Conn.Stream.init(&self.send_buffer, &self.recv_buffer, 0)};
         self.server_streams = .{
