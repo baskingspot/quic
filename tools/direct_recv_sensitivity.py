@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 
@@ -19,7 +20,7 @@ MUTATIONS = (
         CONN,
         "if (!ready or value.fin or value.data.len == 0) return 0;",
         "if (!ready or value.data.len == 0) return 0;",
-        ("FIN stays buffered", MODEL_FAILURE),
+        ("FIN stays buffered when direct delivery is eligible' failed:", MODEL_FAILURE),
     ),
     (
         "partial-as-full",
@@ -40,7 +41,7 @@ MUTATIONS = (
         CONN,
         "if (recv.state != .recv) return 0;",
         "if (recv.state == .data_read) return 0;",
-        ("RESET_STREAM orders around direct delivery",),
+        ("RESET_STREAM orders around direct delivery' failed:",),
     ),
     (
         "spurious-readable",
@@ -49,7 +50,7 @@ MUTATIONS = (
 """,
         """    const readable_before = entry.recv.contiguous_end;
 """,
-        ("direct-only delivery accepts", MODEL_FAILURE),
+        ("direct-only delivery accepts a peer stream without a readable event' failed:", MODEL_FAILURE),
     ),
     (
         "direct-credit-loss",
@@ -106,6 +107,7 @@ def apply_mutation(originals: dict[Path, str], path: Path, old: str, new: str) -
 
 
 def main() -> int:
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     originals = {CONN: CONN.read_text(), RECV: RECV.read_text()}
     assert_clean(originals)
     try:
@@ -120,6 +122,12 @@ def main() -> int:
                 if current.count(previous) != 1:
                     raise RuntimeError("readable result target is not unique")
                 path.write_text(current.replace(previous, replacement))
+            if name == "reset-before-delivery":
+                current = RECV.read_text()
+                previous = "    assert(self.state == .recv);\n"
+                if current.count(previous) != 1:
+                    raise RuntimeError("direct state assertion target is not unique")
+                RECV.write_text(current.replace(previous, ""))
             log = ROOT / ".zig-cache" / f"sensitivity-{name}.log"
             status, output = run(
                 ["zig", "build", "test-direct-recv", "-Dno-tls", "-j2", "--summary", "all"],
