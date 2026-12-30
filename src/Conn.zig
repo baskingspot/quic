@@ -406,6 +406,21 @@ pub const PeerStreamLimits = struct {
     }
 };
 
+/// An optional callback for in-order 1-RTT STREAM data that can bypass the
+/// receive ring. The hook runs only when the stream has no unread or
+/// out-of-order bytes and the frame starts at the application read offset.
+///
+/// `data` is borrowed until `on_data` returns. Return the number of leading
+/// bytes consumed. Zero and short returns buffer the whole frame or the
+/// unconsumed suffix, respectively. FIN frames always bypass the hook.
+/// Do not retain `data`. Do not call any `Driver` or `Conn` method from the
+/// callback. To request a receive-half reset, set a flag in `ctx`. Call
+/// `Driver.stopReceiving` after `feed` returns.
+pub const DirectRecvHook = struct {
+    ctx: ?*anyopaque,
+    on_data: *const fn (ctx: ?*anyopaque, stream_id: u64, data: []const u8) usize,
+};
+
 /// What the peer's transport parameters set (§18.2), with every default
 /// applied, so a reader never has to know which parameters were absent.
 ///
@@ -566,6 +581,8 @@ pub const Config = struct {
     /// §3.5: optional application selection of the RESET_STREAM code that
     /// answers STOP_SENDING. Null copies the peer's code.
     stop_sending_mapper: ?SendStream.StopSendingMapper = null,
+    /// Optional in-order STREAM callback that bypasses `ReceiveStream.store`.
+    direct_recv: ?DirectRecvHook = null,
     /// Reassembly storage for the CRYPTO stream at each level (§19.6). The
     /// caller sizes it for the largest handshake it expects; a frame that would
     /// reach past what it holds is `error.NoSpace`.
@@ -1231,6 +1248,8 @@ tls: ?seam.Driver,
 transport_parameters: []const u8,
 /// §3.5: the application's synchronous STOP_SENDING response-code mapper.
 stop_sending_mapper: ?SendStream.StopSendingMapper,
+/// Optional in-order STREAM callback that bypasses the receive ring.
+direct_recv: ?DirectRecvHook,
 /// RFC 9287 §3: this endpoint advertised `grease_quic_bit`, so the peer may
 /// clear the QUIC bit and `locate` must accept it. Mirrors one field of the
 /// parameters in `transport_parameters`, which are encoded bytes and cannot be
@@ -1373,6 +1392,7 @@ pub fn init(config: Config) Conn {
         .tls = config.tls,
         .transport_parameters = config.transport_parameters,
         .stop_sending_mapper = config.stop_sending_mapper,
+        .direct_recv = config.direct_recv,
         .crypto = .{
             .init(config.crypto.initial),
             .init(config.crypto.handshake),
@@ -3424,13 +3444,14 @@ fn onStreamFrame(
 
     const entry = (try self.streamForReceive(frame_stream.id)) orelse return;
     const before = entry.recv.highest;
-    // §3.2: what the application can see is the contiguous run from its read
-    // point, so that end and the Data Recvd state are what a report is about.
-    // Both are read before the frame lands; the transitions afterwards are the
-    // facts the caller could not have known.
-    const readable_before = entry.recv.contiguous_end;
+    // Direct consumption moves the read point, so event accounting compares
+    // unread bytes rather than the contiguous end alone.
+    const readable_before = entry.recv.readable();
     const done_before = entry.recv.state == .data_recvd;
-    switch (try entry.recv.onData(frame_stream.offset, frame_stream.data, frame_stream.fin)) {
+    const direct = try self.directReceive(entry, frame_stream);
+    const offset = frame_stream.offset + @as(u64, @intCast(direct));
+    const data = frame_stream.data[direct..];
+    switch (try entry.recv.onData(offset, data, frame_stream.fin)) {
         .accepted => {},
         // The ring is smaller than the window this stream advertised. The
         // caller sized both, and the machine cannot honour a limit it cannot
@@ -3438,7 +3459,6 @@ fn onStreamFrame(
         // truncation here.
         .backpressure => return error.NoSpace,
     }
-
     // §4.1: the connection window counts the highest offset reached on every
     // stream, so what moves it is the delta of this stream's own highest. The
     // counter inside the stream is the only thing that may raise it, and this
@@ -3452,7 +3472,7 @@ fn onStreamFrame(
 
     const news: StreamEvent = .{
         .stream_id = frame_stream.id,
-        .readable = entry.recv.contiguous_end > readable_before,
+        .readable = entry.recv.readable() > readable_before,
         .finished = entry.recv.state == .data_recvd and !done_before,
         .reset = false,
         .reset_owed = null,
@@ -3461,6 +3481,34 @@ fn onStreamFrame(
     // changes no answer the application can see yet.
     if (!news.readable and !news.finished) return;
     try noteStreamEvent(stream_events, stream_count, news);
+}
+
+/// Deliver the eligible prefix synchronously. The whole frame's new highest
+/// offset is checked before the callback has an externally visible side effect.
+fn directReceive(self: *Conn, entry: *Stream, value: frame.Stream) Error!usize {
+    const hook = self.direct_recv orelse return 0;
+    const ready = switch (self.role) {
+        .server => self.handshakeConfirmed(),
+        .client => self.app != null and self.peer != null,
+    };
+    if (!ready or value.fin or value.data.len == 0) return 0;
+    const recv = &entry.recv;
+    if (recv.state != .recv) return 0;
+    if (recv.readable() != 0 or recv.pending_len != 0) return 0;
+    if (value.offset != recv.read_offset) return 0;
+
+    const data_len: u64 = @intCast(value.data.len);
+    const end = math.add(u64, value.offset, data_len) catch return error.FlowControl;
+    if (end > recv.limit) return error.FlowControl;
+    const delta = end -| recv.highest;
+    if (delta > self.receive_window.limit -| self.receive_window.used) {
+        return error.FlowControl;
+    }
+
+    const consumed = hook.on_data(hook.ctx, value.id, value.data);
+    assert(consumed <= value.data.len);
+    if (consumed > 0) recv.advanceInOrderDirect(consumed);
+    return consumed;
 }
 
 /// §19.4: the peer gave up on the sending half of a stream it opened.
@@ -9424,6 +9472,8 @@ const PeerStreamFixture = struct {
     plaintext: [1400]u8 = undefined,
     frames: [8]frame.Frame = undefined,
     payload: [128]u8 = undefined,
+    direct_recv: ?DirectRecvHook = null,
+    receive_limit: u64 = 1024,
 
     fn init(self: *PeerStreamFixture) void {
         const dcid = [_]u8{ 0x2d, 0x2e };
@@ -9450,20 +9500,27 @@ const PeerStreamFixture = struct {
             .source_connection_id = &dcid,
             .stream_slots = &self.server_slots,
             .streams = &self.server_streams,
-            .receive_limit = 1024,
+            .receive_limit = self.receive_limit,
             .max_streams_bidi = 3,
             .max_streams_uni = 3,
+            .direct_recv = self.direct_recv,
             .peer = .{
                 .stream_data = .{ .bidi_remote = 64, .bidi_local = 64, .uni = 64 },
                 .max_streams = .{ .bidi = 8, .uni = 8 },
             },
         });
         installApp(&self.client, &self.server, @splat(0x30), @splat(0x31));
+        if (self.direct_recv != null) self.server.handshake_done = true;
     }
 
     fn feed(self: *PeerStreamFixture, value: frame.Frame) !Opened {
+        return self.feedTwo(value, null);
+    }
+
+    fn feedTwo(self: *PeerStreamFixture, first: frame.Frame, second: ?frame.Frame) !Opened {
         var writer: Writer = .init(&self.payload);
-        try frame.write(&writer, value);
+        try frame.write(&writer, first);
+        if (second) |value| try frame.write(&writer, value);
         const sent = try self.client.writeFrames(.app, writer.written(), &self.datagram, .data(0));
         return self.server.feed(
             self.datagram[0..sent],
@@ -9486,6 +9543,177 @@ fn expectStreamPayload(f: *PeerStreamFixture, id: u64, expected: []const u8) !vo
     var buffer: [32]u8 = undefined;
     const read = try entry.recv.readInto(&buffer);
     try testing.expectEqualStrings(expected, buffer[0..read]);
+}
+
+const TestDirectSink = struct {
+    bytes: [128]u8 = undefined,
+    len: usize = 0,
+    calls: usize = 0,
+    take: usize = math.maxInt(usize),
+    last_id: u64 = 0,
+
+    fn onData(ctx: ?*anyopaque, stream_id_value: u64, data: []const u8) usize {
+        const self: *TestDirectSink = @ptrCast(@alignCast(ctx.?));
+        self.calls += 1;
+        self.last_id = stream_id_value;
+        const count = @min(self.take, data.len);
+        @memcpy(self.bytes[self.len..][0..count], data[0..count]);
+        self.len += count;
+        return count;
+    }
+
+    fn hook(self: *TestDirectSink) DirectRecvHook {
+        return .{ .ctx = self, .on_data = onData };
+    }
+
+    fn written(self: *const TestDirectSink) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
+fn streamTestFrame(id: u64, offset: u64, data: []const u8, fin: bool) frame.Frame {
+    return .{ .stream = .{
+        .id = id,
+        .offset = offset,
+        .data = data,
+        .fin = fin,
+        .length_present = true,
+    } };
+}
+
+test "RFC 9000 §4.2, direct consumption replenishes connection and stream credit" {
+    var sink: TestDirectSink = .{};
+    var f: PeerStreamFixture = .{ .direct_recv = sink.hook(), .receive_limit = 64 };
+    f.init();
+    const body = "0123456789abcdef";
+    const opened = try f.feed(streamTestFrame(0, 0, body, false));
+    const entry = f.server.stream(0) orelse return error.TestUnexpectedResult;
+
+    try testing.expectEqualStrings(body, sink.written());
+    try testing.expectEqual(@as(usize, 0), opened.streams.len);
+    try testing.expectEqual(@as(u64, 16), entry.recv.read_offset);
+    try testing.expectEqual(@as(u64, 16), f.server.receive_window.used);
+    var owed: [4]frame.Frame = undefined;
+    const due = f.server.flowControlOwed(&owed, 0);
+    try testing.expectEqual(@as(usize, 2), due.len);
+    try testing.expectEqual(@as(u64, 80), due[0].max_data);
+    try testing.expectEqual(@as(u64, 80), due[1].max_stream_data.maximum);
+
+    // A duplicate cannot enter the callback or charge either window again.
+    const repeated = try f.feed(streamTestFrame(0, 0, body, false));
+    try testing.expectEqual(@as(usize, 1), sink.calls);
+    try testing.expectEqual(@as(usize, 0), repeated.streams.len);
+    try testing.expectEqual(@as(u64, 16), f.server.receive_window.used);
+
+    // An overlapping frame keeps its new suffix in the ring. The direct prefix
+    // behind the read point is neither copied nor delivered a second time.
+    const overlap = try f.feed(streamTestFrame(0, 8, "89abcdefijklmnop", false));
+    try testing.expectEqual(@as(usize, 1), sink.calls);
+    try testing.expectEqual(@as(u64, 24), f.server.receive_window.used);
+    try testing.expectEqual(@as(usize, 1), overlap.streams.len);
+    try testing.expect(overlap.streams[0].readable);
+    try expectStreamPayload(&f, 0, "ijklmnop");
+}
+
+test "RFC 9000 §2.2, reordered bytes use the ring before direct delivery resumes" {
+    var sink: TestDirectSink = .{};
+    var f: PeerStreamFixture = .{ .direct_recv = sink.hook() };
+    f.init();
+    _ = try f.feed(streamTestFrame(0, 0, "abc", false));
+    _ = try f.feed(streamTestFrame(0, 7, "XYZ", false));
+    try testing.expectEqual(@as(usize, 1), sink.calls);
+
+    const joined = try f.feed(streamTestFrame(0, 3, "defg", false));
+    try testing.expectEqual(@as(usize, 1), sink.calls);
+    try testing.expectEqual(@as(usize, 1), joined.streams.len);
+    try expectStreamPayload(&f, 0, "defgXYZ");
+
+    const direct = try f.feed(streamTestFrame(0, 10, "tail", false));
+    try testing.expectEqualStrings("abctail", sink.written());
+    try testing.expectEqual(@as(usize, 0), direct.streams.len);
+    try testing.expectEqual(@as(u64, 14), f.server.receive_window.used);
+}
+
+test "RFC 9000 §3.2, direct zero and partial consumption leave FIN buffered" {
+    var zero_sink: TestDirectSink = .{ .take = 0 };
+    var zero: PeerStreamFixture = .{ .direct_recv = zero_sink.hook() };
+    zero.init();
+    const buffered = try zero.feed(streamTestFrame(0, 0, "zero", false));
+    try testing.expectEqual(@as(usize, 1), zero_sink.calls);
+    try testing.expectEqual(@as(usize, 0), zero_sink.len);
+    try testing.expectEqual(@as(usize, 1), buffered.streams.len);
+    try testing.expect(buffered.streams[0].readable);
+    try expectStreamPayload(&zero, 0, "zero");
+
+    var partial_sink: TestDirectSink = .{ .take = 3 };
+    var partial: PeerStreamFixture = .{ .direct_recv = partial_sink.hook() };
+    partial.init();
+    const split = try partial.feed(streamTestFrame(0, 0, "abcdef", false));
+    try testing.expectEqualStrings("abc", partial_sink.written());
+    try testing.expectEqual(@as(usize, 1), split.streams.len);
+    try testing.expect(split.streams[0].readable);
+    try testing.expect(!split.streams[0].finished);
+    try expectStreamPayload(&partial, 0, "def");
+
+    var fin_sink: TestDirectSink = .{};
+    var fin: PeerStreamFixture = .{ .direct_recv = fin_sink.hook() };
+    fin.init();
+    const finished = try fin.feed(streamTestFrame(0, 0, "done", true));
+    try testing.expectEqual(@as(usize, 0), fin_sink.calls);
+    try testing.expectEqual(@as(usize, 1), finished.streams.len);
+    try testing.expect(finished.streams[0].readable);
+    try testing.expect(finished.streams[0].finished);
+    try expectStreamPayload(&fin, 0, "done");
+    const fin_entry = fin.server.stream(0) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(ReceiveStream.State.data_read, fin_entry.recv.state);
+}
+
+test "RFC 9000 §19.8, empty frames preserve accounting around direct delivery" {
+    var sink: TestDirectSink = .{};
+    var f: PeerStreamFixture = .{ .direct_recv = sink.hook() };
+    f.init();
+    const empty = try f.feed(streamTestFrame(0, 8, "", false));
+    const entry = f.server.stream(0) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 0), entry.recv.highest);
+    try testing.expectEqual(@as(u64, 0), f.server.receive_window.used);
+    try testing.expectEqual(@as(usize, 0), empty.streams.len);
+
+    _ = try f.feed(streamTestFrame(0, 0, "abc", false));
+    _ = try f.feed(streamTestFrame(0, 8, "", false));
+    try testing.expectEqual(@as(u64, 3), entry.recv.highest);
+    try testing.expectEqual(@as(u64, 3), f.server.receive_window.used);
+    _ = try f.feed(streamTestFrame(0, 3, "defgh", false));
+    _ = try f.feed(streamTestFrame(0, 8, "i", false));
+    try testing.expectEqualStrings("abcdefghi", sink.written());
+    try testing.expectEqual(@as(u64, 9), entry.recv.highest);
+    try testing.expectEqual(@as(u64, 9), f.server.receive_window.used);
+}
+
+test "RFC 9000 §19.4, RESET_STREAM orders around direct delivery in one packet" {
+    var sink: TestDirectSink = .{};
+    var f: PeerStreamFixture = .{ .direct_recv = sink.hook() };
+    f.init();
+    const after = try f.feedTwo(
+        streamTestFrame(0, 0, "abc", false),
+        .{ .reset_stream = .{ .stream_id = 0, .error_code = 7, .final_size = 3 } },
+    );
+    try testing.expectEqualStrings("abc", sink.written());
+    try testing.expectEqual(@as(usize, 1), after.streams.len);
+    try testing.expect(after.streams[0].reset);
+    try testing.expect(!after.streams[0].readable);
+    const first = f.server.stream(0) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(ReceiveStream.State.reset_recvd, first.recv.state);
+
+    const before = try f.feedTwo(
+        .{ .reset_stream = .{ .stream_id = 4, .error_code = 9, .final_size = 3 } },
+        streamTestFrame(4, 0, "abc", false),
+    );
+    try testing.expectEqual(@as(usize, 1), sink.calls);
+    try testing.expectEqual(@as(usize, 1), before.streams.len);
+    try testing.expect(before.streams[0].reset);
+    const second = f.server.stream(4) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(ReceiveStream.State.reset_recvd, second.recv.state);
+    try testing.expectEqual(@as(u64, 0), second.recv.read_offset);
 }
 
 test "RFC 9000 §§2.1,3.2, every opening frame creates lower-numbered peer streams" {
