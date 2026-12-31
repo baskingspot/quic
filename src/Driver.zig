@@ -80,9 +80,9 @@ const pmtud_steps = [_]u32{ 4096, Defaults.jumbo_datagram };
 /// RFC 8899 §5.1 `MAX_PROBES`: consecutive unacknowledged probes before giving
 /// up on a larger size.
 const pmtud_max_probes: u8 = 3;
-/// Consecutive 1-RTT PTOs or distinct RTT loss epochs without an oversized
-/// ACK before reverting to standard MTU (RFC 8899 §5.2 blackhole detection).
-const pmtud_blackhole_ptos: u8 = 3;
+/// Distinct RTT loss epochs without an oversized ACK before reverting to
+/// standard MTU (RFC 8899 §5.2 blackhole detection).
+const pmtud_blackhole_loss_epochs: u8 = 3;
 /// RFC 8899 §5.1.1 periodic raise interval (600 s) before re-probing a path
 /// whose probing previously stopped below `pmtud.max_size`.
 const pmtud_raise_interval: Duration = 600 * Recovery.ms(1000);
@@ -521,7 +521,6 @@ const Pmtud = struct {
     probe_pn: ?u64 = null,
     probe_size: u32 = 0,
     probe_deadline: ?Duration = null,
-    blackhole_ptos: u8 = 0,
     oversized_loss_epochs: u8 = 0,
     oversized_loss_epoch_end: Duration = 0,
     /// Actual oversized ACKs. Newer equal/larger packets prune dominated entries;
@@ -553,7 +552,6 @@ const Pmtud = struct {
     }
 
     fn resetEvidence(self: *Pmtud) void {
-        self.blackhole_ptos = 0;
         self.clearOversizedLosses();
         self.acked_oversized_len = 0;
     }
@@ -2315,7 +2313,7 @@ fn pollProbePacket(
     }
     var writer: Writer = .init(scratch.scratch);
     try frame.write(&writer, .ping);
-    const payload = self.padded(id, &writer, scratch.scratch, out, self.payloadCap()) orelse return null;
+    const payload = self.padded(id, &writer, scratch.scratch, out, self.ptoPayloadCap(id)) orelse return null;
     const length = try self.conn.writeFrames(id, payload, out, .data(now));
     self.congestion.onPacketSentAt(length, true, now);
     probe_state.remaining -= 1;
@@ -2329,7 +2327,7 @@ fn pollAppStreamProbe(
     out: []u8,
     scratch: *Scratch,
 ) Failure!?u32 {
-    const cap = self.payloadCap();
+    const cap = self.ptoPayloadCap(.app);
     if (cap == 0) return null;
     // 1. Prefer unsent or already-declared-lost STREAM data (bypassing cwnd/pacer),
     //    skipping new-data offers that are blocked on zero connection credit.
@@ -2943,9 +2941,6 @@ fn notePmtudAcked(self: *Driver, packets: []const Recovery.SentPacket) void {
     for (packets) |pkt| {
         if (pkt.sent_bytes <= Defaults.standard_datagram) continue;
         saw_oversized = true;
-        // PTO detection asks whether anything above standard gets through.
-        // The per-size loss epochs enforce a larger current MTU separately.
-        self.pmtud.blackhole_ptos = 0;
         const evidence: PmtudEvidence = .init(pkt);
         self.pmtud.noteAcked(evidence);
         self.pmtud.coverLosses(evidence);
@@ -2970,7 +2965,7 @@ fn onPmtudLost(self: *Driver, now: Duration, packets: []const Recovery.SentPacke
 
     self.pmtud.oversized_loss_epochs +|= 1;
     self.pmtud.oversized_loss_epoch_end = now;
-    if (self.pmtud.oversized_loss_epochs < pmtud_blackhole_ptos) return;
+    if (self.pmtud.oversized_loss_epochs < pmtud_blackhole_loss_epochs) return;
     const fallback = @min(self.storage.max_datagram, Defaults.standard_datagram);
     if (fallback < self.effective_max_datagram) self.revertPathMtu(fallback, now);
 }
@@ -3188,18 +3183,6 @@ fn pollRecovery(self: *Driver, now: Duration, scratch: *Scratch) Failure!void {
             self.onLost(id, now, scratch.events);
         },
         .probe => {
-            if (id == .app and self.pmtud.enabled and
-                self.effective_max_datagram > Defaults.standard_datagram and
-                self.hasOversizedInFlight())
-            {
-                self.pmtud.blackhole_ptos +|= 1;
-                if (self.pmtud.blackhole_ptos >= pmtud_blackhole_ptos) {
-                    const fallback = @min(self.storage.max_datagram, Defaults.standard_datagram);
-                    if (fallback < self.effective_max_datagram) {
-                        self.revertPathMtu(fallback, now);
-                    }
-                }
-            }
             self.pending_probe = .{ .space = id, .remaining = @max(fired.probes, 1) };
         },
     }
@@ -3511,6 +3494,17 @@ pub fn payloadCap(self: *const Driver) u32 {
     return capFor(self.effectiveAmplificationBudget(), self.effective_max_datagram);
 }
 
+/// PTO probes on a PMTUD-enabled jumbo path use the standard datagram size.
+/// Their ACKs can then distinguish an oversized-packet blackhole from a peer
+/// that is simply not acknowledging anything.
+fn ptoPayloadCap(self: *const Driver, id: Conn.SpaceId) u32 {
+    const datagram = if (id == .app and self.pmtud.enabled)
+        @min(self.effective_max_datagram, Defaults.standard_datagram)
+    else
+        self.effective_max_datagram;
+    return capFor(self.effectiveAmplificationBudget(), datagram);
+}
+
 /// Payload cap for congestion-controlled packets: the smaller of the
 /// anti-amplification/datagram cap and the remaining congestion window
 /// (RFC 9002 §7.1). Zero means the congestion window is currently full.
@@ -3542,14 +3536,6 @@ fn spaceInFlightBytes(self: *const Driver, id: Conn.SpaceId) u64 {
         if (pkt.in_flight) sum += pkt.sent_bytes;
     }
     return sum;
-}
-
-fn hasOversizedInFlight(self: *const Driver) bool {
-    const app = self.conn.app orelse return false;
-    for (app.recovery.inFlight()) |pkt| {
-        if (pkt.in_flight and pkt.sent_bytes > Defaults.standard_datagram) return true;
-    }
-    return false;
 }
 
 fn eventsInFlightBytes(events: *const Recovery.Events) u64 {
@@ -7090,7 +7076,7 @@ test "Driver: pollTransmitBatch coalesces GSO runs, handles shorter tail, and st
     try testing.expectEqualSlices(u8, &payload, received[0..n]);
 }
 
-test "Driver: RFC 8899 DPLPMTUD promotes 1452 -> 4096 -> 8952, ignores probe loss, reverts on blackhole" {
+test "Driver: RFC 8899 DPLPMTUD promotes 1452 -> 4096 -> 8952 and keeps MTU while peer is quiet" {
     const jumbo_dg: u32 = Defaults.jumbo_datagram;
     const pair = &test_pair;
     pair.* = .{};
@@ -7173,38 +7159,107 @@ test "Driver: RFC 8899 DPLPMTUD promotes 1452 -> 4096 -> 8952, ignores probe los
     try testing.expectEqual(jumbo_dg, pair.client_driver.effective_max_datagram);
     try testing.expect(pair.client_driver.pmtud.done);
 
-    // Step 3a: PTOs with only <=1452 B packets in flight are not PMTUD
-    // blackholes and must not revert jumbo MTU.
+    // Step 3: pause the peer for 1 s with an oversized packet in flight.
+    // Every PTO probe uses the standard size, but zero ACKs means there is no
+    // blackhole evidence and the validated jumbo MTU must be retained.
     const ch = try pair.client_driver.tryOpenStream(.bidi);
-    _ = try pair.client_driver.writeStream(ch, "small-pto-check");
-    const small_dropped = (try pair.client_driver.pollTransmit(tick, &pkt_buf, &sc)) orelse
-        return error.TestUnexpectedResult;
-    try testing.expect(small_dropped.len > 0 and small_dropped.len <= Defaults.standard_datagram);
-    for (0..pmtud_blackhole_ptos) |_| {
-        const due = pair.client_driver.recovery.deadline(pair.client_driver.conn.recoveryOptions());
-        try testing.expectEqual(@as(@TypeOf(due.kind), .probe), due.kind);
-        pair.client_driver.advance(due.at, &sc);
-        while (try pair.client_driver.pollTransmit(due.at, &pkt_buf, &sc)) |_| {}
-        tick = due.at;
-    }
-    try testing.expectEqual(jumbo_dg, pair.client_driver.effective_max_datagram);
-    try testing.expectEqual(@as(u8, 0), pair.client_driver.pmtud.blackhole_ptos);
-
-    // Step 3b: Blackhole detection — send an oversized (>1452 B) stream packet
-    // and drop it across 3 consecutive 1-RTT PTOs -> must revert to 1452 B.
     const oversized_payload: [Defaults.standard_datagram + 512]u8 = @splat('b');
     _ = try pair.client_driver.writeStream(ch, &oversized_payload);
-    const dropped = (try pair.client_driver.pollTransmit(tick, &pkt_buf, &sc)) orelse
-        return error.TestUnexpectedResult;
-    try testing.expect(dropped.len > Defaults.standard_datagram);
-    for (0..pmtud_blackhole_ptos) |_| {
+    var oversized_in_flight = false;
+    for (0..8) |_| {
+        const dropped = (try pair.client_driver.pollTransmit(tick, &pkt_buf, &sc)) orelse break;
+        if (dropped.len <= 1500) continue;
+        oversized_in_flight = true;
+        break;
+    }
+    try testing.expect(oversized_in_flight);
+
+    const pause_end = tick + Recovery.ms(1_000);
+    var saw_pto_probe = false;
+    while (true) {
         const due = pair.client_driver.recovery.deadline(pair.client_driver.conn.recoveryOptions());
         try testing.expectEqual(@as(@TypeOf(due.kind), .probe), due.kind);
-        pair.client_driver.advance(due.at, &sc);
-        while (try pair.client_driver.pollTransmit(due.at, &pkt_buf, &sc)) |_| {}
+        if (due.at > pause_end) break;
         tick = due.at;
+        pair.client_driver.advance(tick, &sc);
+        while (pair.client_driver.pending_probe != null) {
+            const probe = (try pair.client_driver.pollTransmit(tick, &pkt_buf, &sc)) orelse
+                return error.TestUnexpectedResult;
+            try testing.expect(probe.len <= Defaults.standard_datagram);
+            saw_pto_probe = true;
+        }
     }
-    try testing.expectEqual(@as(u32, Defaults.standard_datagram), pair.client_driver.effective_max_datagram);
+    try testing.expect(saw_pto_probe);
+    tick = pause_end;
+    pair.client_driver.advance(tick, &sc);
+    try testing.expectEqual(jumbo_dg, pair.client_driver.effective_max_datagram);
+}
+
+test "Driver: DPLPMTUD standard PTO probes revert a silent oversized-packet blackhole" {
+    const jumbo_dg: u32 = Defaults.jumbo_datagram;
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 101_000_000_000;
+    try pair.init(60_000, 4, t0);
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+
+    pair.client_driver.storage.max_datagram = jumbo_dg;
+    pair.client_driver.pmtud = Pmtud.init(true, jumbo_dg);
+    pair.client_driver.pmtud.done = true;
+    pair.client_driver.effective_max_datagram = jumbo_dg;
+    pair.client_driver.congestion.setMaxDatagramSize(jumbo_dg);
+    pair.client_driver.pacer.setMaxDatagramSize(jumbo_dg);
+    pair.server_driver.storage.max_datagram = jumbo_dg;
+    pair.server_driver.max_ack_delay = 0;
+
+    var scratch_buf: [jumbo_dg]u8 = undefined;
+    var plaintext_buf: [jumbo_dg]u8 = undefined;
+    var sc = pair.scratch();
+    sc.scratch = &scratch_buf;
+    sc.plaintext = &plaintext_buf;
+    var wire: [jumbo_dg]u8 = undefined;
+    const payload: [3000]u8 = @splat('x');
+    var now = t0 + Recovery.ms(40);
+    var saw_oversized_drop = false;
+    var saw_standard_pto = false;
+
+    // Each round leaves fresh oversized data in flight. The path drops it,
+    // delivers the standard-sized PTO retransmission, and returns its ACK.
+    // That ACK declares the older oversized packets lost; three distinct loss
+    // epochs revert the path MTU without relying on a blind PTO count.
+    for (0..pmtud_blackhole_loss_epochs) |_| {
+        const ch = try pair.client_driver.tryOpenStream(.bidi);
+        _ = try pair.client_driver.writeStream(ch, &payload);
+
+        now += Recovery.ms(1);
+        while (try pair.client_driver.pollTransmit(now, &wire, &sc)) |tx| {
+            if (tx.len > 1500) {
+                saw_oversized_drop = true;
+                continue;
+            }
+            pair.server_driver.feed(now, TestPair.client_addr, wire[0..tx.len], &sc);
+        }
+
+        const due = pair.client_driver.recovery.deadline(pair.client_driver.conn.recoveryOptions());
+        try testing.expectEqual(@as(@TypeOf(due.kind), .probe), due.kind);
+        now = due.at;
+        pair.client_driver.advance(now, &sc);
+        while (pair.client_driver.pending_probe != null) {
+            const probe = (try pair.client_driver.pollTransmit(now, &wire, &sc)) orelse
+                return error.TestUnexpectedResult;
+            try testing.expect(probe.len <= Defaults.standard_datagram);
+            saw_standard_pto = true;
+            pair.server_driver.feed(now, TestPair.client_addr, wire[0..probe.len], &sc);
+        }
+        while (try pair.server_driver.pollTransmit(now, &wire, &sc)) |ack| {
+            pair.client_driver.feed(now, TestPair.server_addr, wire[0..ack.len], &sc);
+        }
+    }
+
+    try testing.expect(saw_oversized_drop);
+    try testing.expect(saw_standard_pto);
+    try testing.expectEqual(Defaults.standard_datagram, pair.client_driver.effective_max_datagram);
 }
 
 test "Driver: peekStream and advanceStream deliver zero-copy slices through FIN" {
@@ -7749,10 +7804,8 @@ test "Driver: DPLPMTUD intermediate shrink keeps smaller ACKs below larger losse
     try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(1), &.{pmtudPacket(1, t0, 2048)}, &.{});
     try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(2), &.{}, &.{pmtudPacket(2, t0 + Recovery.ms(1), 4096)});
     try testing.expectEqual(@as(u8, 1), pair.client_driver.pmtud.oversized_loss_epochs);
-    pair.client_driver.pmtud.blackhole_ptos = 2;
     try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(3), &.{pmtudPacket(3, t0 + Recovery.ms(2), 2048)}, &.{});
-    // A 2048 ACK proves the >1452 PTO signal, not delivery at 4096.
-    try testing.expectEqual(@as(u8, 0), pair.client_driver.pmtud.blackhole_ptos);
+    // A 2048 ACK proves delivery above 1452, but not at the current 4096 MTU.
     try testing.expectEqual(@as(u8, 1), pair.client_driver.pmtud.oversized_loss_epochs);
     try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(4), &.{}, &.{pmtudPacket(4, t0 + Recovery.ms(3), 4096)});
     try testing.expectEqual(@as(u8, 2), pair.client_driver.pmtud.oversized_loss_epochs);
@@ -7760,12 +7813,12 @@ test "Driver: DPLPMTUD intermediate shrink keeps smaller ACKs below larger losse
     // Only a newer ACK at the loss size resets the epochs.
     try feedPmtudBatch(&pair.client_driver, t0 + Recovery.ms(5), &.{pmtudPacket(5, t0 + Recovery.ms(4), 4096)}, &.{});
     try testing.expectEqual(@as(u8, 0), pair.client_driver.pmtud.oversized_loss_epochs);
-    for (0..pmtud_blackhole_ptos) |index| {
+    for (0..pmtud_blackhole_loss_epochs) |index| {
         const at = t0 + Recovery.ms(6 + index * 2);
         try feedPmtudBatch(&pair.client_driver, at, &.{}, &.{pmtudPacket(6 + index * 2, at, 4096)});
-        const expected: u8 = if (index == pmtud_blackhole_ptos - 1) 0 else @intCast(index + 1);
+        const expected: u8 = if (index == pmtud_blackhole_loss_epochs - 1) 0 else @intCast(index + 1);
         try testing.expectEqual(expected, pair.client_driver.pmtud.oversized_loss_epochs);
-        if (index == pmtud_blackhole_ptos - 1) continue;
+        if (index == pmtud_blackhole_loss_epochs - 1) continue;
         try feedPmtudBatch(&pair.client_driver, at + Recovery.ms(1), &.{pmtudPacket(7 + index * 2, at, 2048)}, &.{});
         try testing.expectEqual(expected, pair.client_driver.pmtud.oversized_loss_epochs);
     }
@@ -7798,7 +7851,7 @@ test "Driver: DPLPMTUD newer small ACKs preserve large ACK evidence in one batch
     pair.client_driver.pmtud = Pmtud.init(true, Defaults.jumbo_datagram);
     pair.client_driver.effective_max_datagram = Defaults.jumbo_datagram;
 
-    for (0..pmtud_blackhole_ptos) |index| {
+    for (0..pmtud_blackhole_loss_epochs) |index| {
         const at = t0 + Recovery.ms(index * 3);
         const acked = [_]Recovery.SentPacket{
             pmtudPacket(index * 3 + 2, at + Recovery.ms(1), 8909),
@@ -7915,7 +7968,7 @@ test "Driver: DPLPMTUD paired losses clear in separate ACK callbacks across epoc
     pair.client_driver.pmtud = Pmtud.init(true, Defaults.jumbo_datagram);
     pair.client_driver.effective_max_datagram = Defaults.jumbo_datagram;
 
-    for (0..pmtud_blackhole_ptos) |index| {
+    for (0..pmtud_blackhole_loss_epochs) |index| {
         const at = t0 + Recovery.ms(index * 4);
         const lost = [_]Recovery.SentPacket{
             pmtudPacket(index * 4 + 1, at, 8909),
@@ -7996,7 +8049,7 @@ test "Driver: DPLPMTUD full success recovers evicted loss evidence across epochs
     pair.client_driver.effective_max_datagram = Defaults.jumbo_datagram;
     const sizes = [_]u32{ 8909, 8000, 7000, 6000, 5000 };
 
-    for (0..pmtud_blackhole_ptos) |epoch| {
+    for (0..pmtud_blackhole_loss_epochs) |epoch| {
         const at = t0 + Recovery.ms(epoch * 6);
         var lost: [sizes.len]Recovery.SentPacket = undefined;
         for (sizes, 0..) |size, index| {
