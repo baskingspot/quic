@@ -1350,6 +1350,9 @@ opened_peer: StreamLimits,
 peer_max_streams: StreamLimits,
 /// Shared per-connection overflow pool for out-of-order stream byte ranges.
 range_pool: RangePool,
+/// Successful 1-RTT opens with `prev_receive_keys`, over the connection's
+/// lifetime. This makes reordered cross-phase coverage observable in tests.
+app_prev_keys_opened: u64,
 
 /// Whether the connection is still at the address it was first used from.
 ///
@@ -1444,6 +1447,7 @@ pub fn init(config: Config) Conn {
         .app_keys_opened = 0,
         .key_update_count = 0,
         .app_auth_failures = 0,
+        .app_prev_keys_opened = 0,
         .max_packets_per_key = config.max_packets_per_key,
         .bytes_received = 0,
         .bytes_sent = 0,
@@ -1847,6 +1851,7 @@ fn openShortHeader(
     if (use_prev) {
         if (self.app_keys.prev_receive_keys) |*prev| {
             const opened = try protection.decryptPayloadWith(prev, bytes, hdr, plaintext);
+            self.app_prev_keys_opened +|= 1;
             if (packet.reservedBitsSet(bytes[0])) return error.ProtocolViolation;
             return opened;
         }
@@ -1914,15 +1919,25 @@ fn openShortHeader(
 fn maybeAutoKeyUpdate(self: *Conn) Error!void {
     if (self.app_keys_sealed < self.max_packets_per_key and
         self.app_keys_opened < self.max_packets_per_key) return;
+    // A client confirms its handshake only when HANDSHAKE_DONE arrives. Until
+    // the newest copy is acknowledged, a server-initiated phase change could
+    // therefore be the client's first authenticated key update and would be a
+    // KEY_UPDATE_ERROR if that frame was lost. `Latest.idle` after at least one
+    // send is precisely the acknowledged state.
+    if (self.role == .server and
+        (!self.confirmation_sent or self.confirmation != .idle)) return;
     if (self.app_keys.has_secrets and self.handshakeConfirmed() and self.app_keys.send_acked) {
         try self.initiateKeyUpdate();
-        return;
     }
-    // A soft budget may be exceeded while §6.2 withholds permission. The hard
-    // AES-GCM ceiling may not: stop before sealing another packet with it.
-    const space = self.app orelse return;
-    if (space.send_keys.suite == .aes_128_gcm and
-        self.app_keys_sealed >= aead_aes_gcm_confidentiality_limit) return error.AeadLimit;
+}
+
+/// Check the hard AES-GCM confidentiality ceiling before any packet or stream
+/// state moves. Ordinary traffic reserves the final seal for CONNECTION_CLOSE;
+/// a close packet may spend that slot, but no call may cross the ceiling.
+fn checkAppSealBudget(self: *const Conn, space: *const Space, close_packet: bool) Error!void {
+    if (space.send_keys.suite != .aes_128_gcm) return;
+    const limit = aead_aes_gcm_confidentiality_limit - @as(u64, @intFromBool(!close_packet));
+    if (self.app_keys_sealed >= limit) return error.AeadLimit;
 }
 
 /// RFC 9001 §6.2: initiate a 1-RTT key update locally.
@@ -4046,6 +4061,10 @@ pub fn writeStreams(self: *Conn, packing: Packing) Error!?Packet {
     const number = space.next_packet_number;
     const record = self.freeRecord(number) orelse return error.NoSpace;
     const header_len = 1 + self.destination_connection_id.len + @as(usize, self.packet_number_len);
+    // The hard AEAD budget is preflighted before `nextSegment` moves a stream
+    // cursor: an exhausted key must not consume queued data into a packet that
+    // can never be sealed.
+    try self.checkAppSealBudget(space, false);
 
     // Zero-copy fast path: when no 1-RTT ACK is owed and the first offer's
     // contiguous segment either fills the packet or is the sole complete offer,
@@ -4906,7 +4925,7 @@ pub fn writeFrames(self: *Conn, id: SpaceId, frames: []const u8, out: []u8, writ
     // §10.2.1: a closing endpoint sends nothing but CONNECTION_CLOSE, and this
     // is where every other frame this machine writes goes out.
     if (self.state != .open) return error.Closed;
-    return self.sealFrames(id, frames, out, write);
+    return self.sealFrames(id, frames, out, write, false);
 }
 
 /// RFC 9287 §3.1: whether the next packet this endpoint writes clears the QUIC
@@ -4930,9 +4949,17 @@ fn clearsQuicBit(self: *const Conn) bool {
 /// The body of `writeFrames`, without the closing check: the close itself has to
 /// go out while the connection is already closing (§10.2.1 lets a closing
 /// endpoint answer a late packet, and the answer is another CONNECTION_CLOSE).
-fn sealFrames(self: *Conn, id: SpaceId, frames: []const u8, out: []u8, write: Write) Error!u32 {
-    if (id == .app) try self.maybeAutoKeyUpdate();
+fn sealFrames(
+    self: *Conn,
+    id: SpaceId,
+    frames: []const u8,
+    out: []u8,
+    write: Write,
+    close_packet: bool,
+) Error!u32 {
+    if (id == .app and !close_packet) try self.maybeAutoKeyUpdate();
     const space = try self.spaceFor(id);
+    if (id == .app) try self.checkAppSealBudget(space, close_packet);
     const pn = space.next_packet_number;
     const pn_len = self.packet_number_len;
 
@@ -4991,7 +5018,7 @@ fn sealFrames(self: *Conn, id: SpaceId, frames: []const u8, out: []u8, write: Wr
         self.app_keys_sealed += 1;
         if (self.app_keys.send_first_pn == null) self.app_keys.send_first_pn = pn;
         if (self.attempt) |*attempt| attempt.onOneRttSent();
-        try self.maybeAutoKeyUpdate();
+        if (!close_packet) try self.maybeAutoKeyUpdate();
     }
 
     return sealed;
@@ -5007,6 +5034,7 @@ fn sealAppFrames2(
 ) Error!u32 {
     try self.maybeAutoKeyUpdate();
     const space = try self.spaceFor(.app);
+    try self.checkAppSealBudget(space, false);
     const pn = space.next_packet_number;
     const pn_len = self.packet_number_len;
     const payload_len = head.len + body.len;
@@ -5389,7 +5417,7 @@ pub fn close(
         .now = now,
         .ack_eliciting = false,
         .in_flight = false,
-    });
+    }, true);
     self.state = .closing;
     return total;
 }

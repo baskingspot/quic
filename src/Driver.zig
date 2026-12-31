@@ -4811,6 +4811,176 @@ test "Driver: server-initiated automatic key updates carry bulk streams" {
     try runAutoKeyBulk(.server);
 }
 
+// RFC 9001 §4.1.2 & §6.2 — a server does not initiate its first key update
+// until HANDSHAKE_DONE is acknowledged, so losing that frame cannot make an
+// early phase change arrive while the client's handshake is unconfirmed.
+test "Driver: lost HANDSHAKE_DONE holds the server's first automatic key update" {
+    const pair = &test_pair;
+    pair.* = .{ .server_max_packets_per_key = 4 };
+    const t0: Duration = 3_125_000_000;
+    try pair.init(5_000, 1, t0);
+
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    var dropped_done = false;
+    var handshake_rounds: usize = 0;
+    while (!dropped_done and handshake_rounds < 16) : (handshake_rounds += 1) {
+        while (try pair.client_driver.pollTransmit(t0, &out, &sc)) |tx| {
+            pair.server_driver.feed(t0, TestPair.client_addr, out[0..tx.len], &sc);
+        }
+        while (true) {
+            const sent_before = pair.server_conn.confirmation_sent;
+            const tx = (try pair.server_driver.pollTransmit(t0, &out, &sc)) orelse break;
+            if (!sent_before and pair.server_conn.confirmation_sent) {
+                dropped_done = true;
+                break;
+            }
+            pair.client_driver.feed(t0, TestPair.server_addr, out[0..tx.len], &sc);
+        }
+    }
+    try testing.expect(dropped_done);
+    try testing.expectEqual(Phase.established, pair.client_driver.phase);
+    try testing.expectEqual(Phase.established, pair.server_driver.phase);
+    try testing.expect(!pair.client_driver.receivedHandshakeDone());
+
+    const client_handle = try pair.client_driver.tryOpenStream(.bidi);
+    _ = try pair.client_driver.writeStream(client_handle, "before-done");
+    while (try pair.client_driver.pollTransmit(t0 + Recovery.ms(1), &out, &sc)) |tx| {
+        pair.server_driver.feed(t0 + Recovery.ms(1), TestPair.client_addr, out[0..tx.len], &sc);
+    }
+    const server_handle = (try pair.server_driver.acceptStream()) orelse
+        return error.TestUnexpectedResult;
+    var request: [32]u8 = undefined;
+    try testing.expectEqualStrings(
+        "before-done",
+        request[0..try pair.server_driver.readStream(server_handle, &request)],
+    );
+
+    // Cross the server's small budget while its only HANDSHAKE_DONE is lost.
+    // This must remain the original key phase until the retransmission is ACKed.
+    var response: [4096]u8 = undefined;
+    for (&response, 0..) |*byte, index| byte.* = @truncate(index);
+    const response_len = try pair.server_driver.writeStream(server_handle, &response);
+    try testing.expect(response_len > 0);
+    while (try pair.server_driver.pollTransmit(t0 + Recovery.ms(2), &out, &sc)) |tx| {
+        pair.client_driver.feed(t0 + Recovery.ms(2), TestPair.server_addr, out[0..tx.len], &sc);
+    }
+    try testing.expectEqual(Phase.established, pair.client_driver.phase);
+    try testing.expectEqual(Phase.established, pair.server_driver.phase);
+    try testing.expect(pair.server_conn.app_keys_sealed >= pair.server_conn.max_packets_per_key);
+    try testing.expectEqual(@as(u64, 0), pair.server_conn.key_update_count);
+    var received_response: [4096]u8 = undefined;
+    const received_len = try pair.client_driver.readStream(client_handle, &received_response);
+    try testing.expectEqualSlices(u8, response[0..response_len], received_response[0..received_len]);
+
+    // Loss recovery retransmits HANDSHAKE_DONE; its ACK then releases the
+    // deferred update without ever exposing an unconfirmed client to it.
+    var now = t0 + Recovery.ms(3);
+    var recovery_rounds: usize = 0;
+    while (recovery_rounds < 256) : (recovery_rounds += 1) {
+        pair.client_driver.advance(now, &sc);
+        pair.server_driver.advance(now, &sc);
+        try pair.pump(now);
+        if (pair.client_driver.receivedHandshakeDone() and
+            pair.server_conn.confirmation_sent and
+            pair.server_conn.confirmation == .idle) break;
+        now += Recovery.ms(1);
+    }
+    try testing.expect(pair.client_driver.receivedHandshakeDone());
+    try testing.expect(pair.server_conn.confirmation == .idle);
+    try testing.expect(pair.client_driver.failure != error.KeyUpdate);
+    try testing.expect(pair.server_driver.failure != error.KeyUpdate);
+    try testing.expectEqual(Phase.established, pair.client_driver.phase);
+    try testing.expectEqual(Phase.established, pair.server_driver.phase);
+
+    _ = try pair.client_driver.writeStream(client_handle, "after-done");
+    try pair.pump(now + Recovery.ms(1));
+    try testing.expectEqualStrings(
+        "after-done",
+        request[0..try pair.server_driver.readStream(server_handle, &request)],
+    );
+    _ = try pair.server_driver.writeStream(server_handle, "reply");
+    try pair.pump(now + Recovery.ms(2));
+    try testing.expectEqualStrings(
+        "reply",
+        received_response[0..try pair.client_driver.readStream(client_handle, &received_response)],
+    );
+    try testing.expect(pair.server_conn.key_update_count > 0);
+}
+
+// RFC 9001 §6.6 — the final permitted AES-GCM seal is reserved for the close
+// that reports AEAD_LIMIT_REACHED, rather than consumed by queued stream data.
+test "Driver: AES-GCM limit delivers CONNECTION_CLOSE with the reserved seal" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 3_150_000_000;
+    try pair.init(5_000, 1, t0);
+    try pair.pump(t0);
+
+    const h = try pair.client_driver.tryOpenStream(.bidi);
+    _ = try pair.client_driver.writeStream(h, "must not consume the final seal");
+    pair.client_conn.app_keys_sealed = Conn.aead_aes_gcm_confidentiality_limit - 1;
+    pair.client_conn.app_keys.send_acked = false;
+    const updates = pair.client_conn.key_update_count;
+    const next_pn = pair.client_conn.app.?.next_packet_number;
+
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    const close_tx = (try pair.client_driver.pollTransmit(t0 + Recovery.ms(1), &out, &sc)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(Phase.closed, pair.client_driver.phase);
+    try testing.expectEqual(error.AeadLimit, pair.client_driver.failure);
+    try testing.expectEqual(updates, pair.client_conn.key_update_count);
+    try testing.expectEqual(next_pn + 1, pair.client_conn.app.?.next_packet_number);
+    try testing.expectEqual(
+        Conn.aead_aes_gcm_confidentiality_limit,
+        pair.client_conn.app_keys_sealed,
+    );
+
+    pair.server_driver.feed(t0 + Recovery.ms(1), TestPair.client_addr, out[0..close_tx.len], &sc);
+    try testing.expectEqual(Phase.closed, pair.server_driver.phase);
+    try testing.expectEqual(error.ConnectionClosed, pair.server_driver.failure);
+    const received = pair.server_driver.peerClose() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 0x0f), received.error_code);
+    try testing.expect(!received.application);
+    try testing.expect(pair.client_conn.app_keys_sealed <= Conn.aead_aes_gcm_confidentiality_limit);
+}
+
+// RFC 9000 §10.2.1 — a closing endpoint may repeat CONNECTION_CLOSE without an
+// automatic key update trying to rotate keys on an already-closing connection.
+test "Conn: repeated close skips automatic key rotation" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 3_175_000_000;
+    try pair.init(5_000, 1, t0);
+    try pair.pump(t0);
+
+    const conn = &pair.client_conn;
+    conn.max_packets_per_key = 1;
+    conn.app_keys_sealed = 1;
+    conn.app_keys.send_acked = false;
+    const updates = conn.key_update_count;
+    const args: Conn.Close = .{
+        .error_code = 0,
+        .application = true,
+        .frame_type = 0,
+        .reason = "",
+    };
+    var frames: [64]u8 = undefined;
+    var out: [TestPair.max_dg]u8 = undefined;
+    _ = (try conn.close(args, &frames, &out, @intCast(out.len), t0)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(Conn.State.closing, conn.state);
+
+    // This used to enter initiateKeyUpdate from the repeated close and return
+    // error.Closed because the connection was already in `.closing`.
+    conn.app_keys.send_acked = true;
+    _ = (try conn.close(args, &frames, &out, @intCast(out.len), t0 + 1)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(updates, conn.key_update_count);
+    try testing.expectEqual(@as(u64, 3), conn.app_keys_sealed);
+}
+
 // RFC 9001 §6.2 — crossing the budget without a current-phase ACK neither
 // starts another update nor spins; the first later ACK permits the pending one.
 test "Driver: automatic key update waits for current key phase acknowledgment" {
@@ -4979,6 +5149,9 @@ test "Driver: simultaneous automatic key updates survive loss and reordering" {
     try testing.expectEqual(auto_key_bulk_len, client_read);
     try testing.expectEqual(auto_key_bulk_len, server_read);
     try testing.expect(client_dropped > 0 and server_dropped > 0);
+    try testing.expect(
+        pair.client_conn.app_prev_keys_opened + pair.server_conn.app_prev_keys_opened > 0,
+    );
     try testing.expect(pair.client_conn.key_update_count >= 4);
     try testing.expect(pair.server_conn.key_update_count >= 4);
     try testing.expectEqual(@as(u64, 0), pair.client_conn.app_auth_failures);
