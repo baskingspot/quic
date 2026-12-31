@@ -7,6 +7,14 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- `Conn.Config.max_packets_per_key` and `Driver.Options.max_packets_per_key`
+  automatically rotate 1-RTT keys after the configured number of packets sealed
+  or opened in one key generation. The default is 2^22 packets, half RFC 9001
+  §6.6's AES-GCM confidentiality limit, and rotation waits for the current key
+  phase's acknowledgment as RFC 9001 §6.2 requires. If that acknowledgment is
+  still absent near the absolute AES-GCM ceiling, ordinary sending fails with
+  `error.AeadLimit` while preserving the final permitted seal for
+  `CONNECTION_CLOSE`.
 - `Conn.Config.direct_recv` and `Driver.Options.direct_recv` accept an optional
   `Conn.DirectRecvHook` for borrowed in-order 1-RTT STREAM data. The callback
   returns the consumed prefix length. Direct consumption replenishes MAX_DATA
@@ -1221,6 +1229,12 @@ All notable changes to quic are recorded here. The format follows
 
 ### Fixed
 
+- Reaching the AES-GCM confidentiality ceiling now delivers
+  `AEAD_LIMIT_REACHED` (`0x0f`) to the peer instead of sealing a final ordinary
+  packet and then discarding the close. Repeated `Conn.close` calls bypass
+  automatic rotation, and a server's first automatic update waits for
+  HANDSHAKE_DONE acknowledgment so loss of that frame cannot close the client
+  with `KEY_UPDATE_ERROR`.
 - DPLPMTUD no longer counts an oversized loss epoch when a newer ACK proves
   delivery at the same or a larger size. Loss evidence uses send time and
   packet number for reordering and checks the largest unmatched loss. MTU and

@@ -113,9 +113,7 @@ const AppKeyState = struct {
     fn clear(self: *AppKeyState) void {
         std.crypto.secureZero(u8, &self.send_secret);
         std.crypto.secureZero(u8, &self.receive_secret);
-        if (self.prev_receive_keys) |*prev| {
-            std.crypto.secureZero(u8, mem.asBytes(prev));
-        }
+        if (self.prev_receive_keys) |*prev| prev.deinit();
         self.* = empty;
     }
 };
@@ -146,6 +144,14 @@ const ack_range_scratch_len = range_capacity * 2 * max_varint_len;
 const ack_payload_len = ack_range_scratch_len + 32;
 
 pub const Role = enum { client, server };
+
+/// RFC 9001 §6.6's AES-GCM confidentiality ceiling. Automatic rotation uses a
+/// lower, uniform limit for every supported suite so tests and ChaCha20
+/// connections follow the same deterministic schedule.
+pub const aead_aes_gcm_confidentiality_limit: u64 = 1 << 23;
+/// Half the AES-GCM ceiling, leaving ample room for packets already in flight
+/// while a key update waits for the acknowledgment required by §6.2.
+pub const default_max_packets_per_key: u64 = 1 << 22;
 
 /// What a connection may still do, once it is over (§10.2 of RFC 9000).
 ///
@@ -208,6 +214,9 @@ pub const Error = protection.Error ||
         /// confirmation or while a prior update is still unacknowledged).
         /// Closes with KEY_UPDATE_ERROR (0x0e).
         KeyUpdate,
+        /// RFC 9001 §6.6: the AES-GCM confidentiality ceiling was reached and
+        /// §6.2 does not yet permit another key update.
+        AeadLimit,
         /// §2.1: the stream cannot carry data in this direction, or it is the
         /// other endpoint's to open.
         WrongDirection,
@@ -630,6 +639,18 @@ pub const Config = struct {
     /// never coexist: `init` asserts it. Without either, the peer has granted
     /// nothing, which is what its transport parameters say until they arrive.
     peer: ?PeerParameters = null,
+    /// Automatically rotate 1-RTT keys after this many packets sealed or
+    /// successfully opened under the current generation. The uniform default
+    /// is half RFC 9001 §6.6's AES-GCM limit and is also safe for ChaCha20.
+    /// Rotation still waits for handshake confirmation and acknowledgment of a
+    /// packet sent in the current key phase (§6.2).
+    ///
+    /// This is the confidentiality budget, not §6.6's separate integrity
+    /// budget: failed authentications remain discarded packets and are counted
+    /// diagnostically in `app_auth_failures`; the connection-lifetime integrity
+    /// ceilings (2^52 for AES-GCM and 2^36 for ChaCha20-Poly1305) are not key
+    /// rotation thresholds.
+    max_packets_per_key: u64 = default_max_packets_per_key,
 };
 
 /// What a server learns from a client's first Initial, before it has a `Conn`.
@@ -1248,6 +1269,18 @@ handshake: ?Space = null,
 app: ?Space = null,
 /// RFC 9001 §6: 1-RTT traffic secrets and key-phase tracking for key updates.
 app_keys: AppKeyState,
+/// Packets sealed and opened under the current 1-RTT key generation. Both reset
+/// on every send/receive rotation. Previous-generation opens do not inflate the
+/// current generation's budget.
+app_keys_sealed: u64,
+app_keys_opened: u64,
+/// Total local and peer-initiated 1-RTT rotations over this connection.
+key_update_count: u64,
+/// Failed 1-RTT authentications, retained for diagnostics and loss/integrity
+/// tests. RFC 9001 §6.6 integrity limits are connection-lifetime limits, not a
+/// reason to rotate keys.
+app_auth_failures: u64,
+max_packets_per_key: u64,
 /// Whether the driver's Handshake and 1-RTT secrets have been installed once.
 /// Discarding a space sets the field back to null; these flags keep
 /// `installSecrets` from re-deriving keys that were already discarded.
@@ -1317,6 +1350,9 @@ opened_peer: StreamLimits,
 peer_max_streams: StreamLimits,
 /// Shared per-connection overflow pool for out-of-order stream byte ranges.
 range_pool: RangePool,
+/// Successful 1-RTT opens with `prev_receive_keys`, over the connection's
+/// lifetime. This makes reordered cross-phase coverage observable in tests.
+app_prev_keys_opened: u64,
 
 /// Whether the connection is still at the address it was first used from.
 ///
@@ -1338,6 +1374,8 @@ pub fn init(config: Config) Conn {
     assert(config.packet_number_len <= 4);
     // §18.2: an exponent above 20 describes a delay nobody can measure.
     assert(config.ack_delay_exponent <= 20);
+    assert(config.max_packets_per_key > 0);
+    assert(config.max_packets_per_key < aead_aes_gcm_confidentiality_limit);
     // §7.4: with a driver the peer's parameters come from the handshake, and a
     // second source for the same limits is the bug this refuses.
     assert(config.tls == null or config.peer == null);
@@ -1405,6 +1443,12 @@ pub fn init(config: Config) Conn {
         .app_largest_received_at = 0,
         .spaces_installed = SpacesInstalled.none,
         .app_keys = AppKeyState.empty,
+        .app_keys_sealed = 0,
+        .app_keys_opened = 0,
+        .key_update_count = 0,
+        .app_auth_failures = 0,
+        .app_prev_keys_opened = 0,
+        .max_packets_per_key = config.max_packets_per_key,
         .bytes_received = 0,
         .bytes_sent = 0,
         .tls = config.tls,
@@ -1542,6 +1586,8 @@ fn clear(self: *Conn, id: SpaceId) void {
         .app => {
             self.app = null;
             self.app_keys.clear();
+            self.app_keys_sealed = 0;
+            self.app_keys_opened = 0;
             self.forgetSent();
         },
     }
@@ -1638,6 +1684,7 @@ fn commitPacket(self: *Conn, id: SpaceId, number: u64, ack_eliciting: bool, now:
     // the Opened it asked for.
     if (self.state != .open) return;
     try self.installSpaces();
+    if (id == .app) try self.maybeAutoKeyUpdate();
 }
 
 /// One packet of a datagram, located and assigned to a space, before it is
@@ -1723,7 +1770,10 @@ fn open(self: *Conn, at: Located, plaintext: []u8) Error!Raw {
     const space = try self.spaceFor(at.id);
 
     const opened = if (at.id == .app and (at.bytes[0] & 0x80) == 0)
-        try self.openShortHeader(space, at.bytes, at.pn_offset, plaintext)
+        self.openShortHeader(space, at.bytes, at.pn_offset, plaintext) catch |err| {
+            if (err == error.AuthenticationFailed) self.app_auth_failures +|= 1;
+            return err;
+        }
     else blk: {
         const dec = try protection.openPacketWith(
             &space.receive_keys,
@@ -1783,6 +1833,7 @@ fn openShortHeader(
 
     if (hdr.key_phase == self.app_keys.key_phase) {
         const opened = try protection.decryptPayloadWith(&space.receive_keys, bytes, hdr, plaintext);
+        self.app_keys_opened += 1;
         if (packet.reservedBitsSet(bytes[0])) return error.ProtocolViolation;
         if (self.app_keys.awaiting_peer_update) {
             self.app_keys.receive_first_pn = hdr.packet_number;
@@ -1800,6 +1851,7 @@ fn openShortHeader(
     if (use_prev) {
         if (self.app_keys.prev_receive_keys) |*prev| {
             const opened = try protection.decryptPayloadWith(prev, bytes, hdr, plaintext);
+            self.app_prev_keys_opened +|= 1;
             if (packet.reservedBitsSet(bytes[0])) return error.ProtocolViolation;
             return opened;
         }
@@ -1854,8 +1906,38 @@ fn openShortHeader(
     self.app_keys.send_secret = next_send_secret;
     self.app_keys.send_first_pn = null;
     self.app_keys.send_acked = false;
+    self.app_keys_sealed = 0;
+    self.app_keys_opened = 1;
+    self.key_update_count += 1;
 
     return opened;
+}
+
+/// Rotate after the configured confidentiality budget is exhausted, but only
+/// when §6.2 permits a new key phase. A false `send_acked` is a pending update:
+/// leave it untouched and retry on the next received ACK or outgoing packet.
+fn maybeAutoKeyUpdate(self: *Conn) Error!void {
+    if (self.app_keys_sealed < self.max_packets_per_key and
+        self.app_keys_opened < self.max_packets_per_key) return;
+    // A client confirms its handshake only when HANDSHAKE_DONE arrives. Until
+    // the newest copy is acknowledged, a server-initiated phase change could
+    // therefore be the client's first authenticated key update and would be a
+    // KEY_UPDATE_ERROR if that frame was lost. `Latest.idle` after at least one
+    // send is precisely the acknowledged state.
+    if (self.role == .server and
+        (!self.confirmation_sent or self.confirmation != .idle)) return;
+    if (self.app_keys.has_secrets and self.handshakeConfirmed() and self.app_keys.send_acked) {
+        try self.initiateKeyUpdate();
+    }
+}
+
+/// Check the hard AES-GCM confidentiality ceiling before any packet or stream
+/// state moves. Ordinary traffic reserves the final seal for CONNECTION_CLOSE;
+/// a close packet may spend that slot, but no call may cross the ceiling.
+fn checkAppSealBudget(self: *const Conn, space: *const Space, close_packet: bool) Error!void {
+    if (space.send_keys.suite != .aes_128_gcm) return;
+    const limit = aead_aes_gcm_confidentiality_limit - @as(u64, @intFromBool(!close_packet));
+    if (self.app_keys_sealed >= limit) return error.AeadLimit;
 }
 
 /// RFC 9001 §6.2: initiate a 1-RTT key update locally.
@@ -1905,6 +1987,9 @@ pub fn initiateKeyUpdate(self: *Conn) Error!void {
     self.app_keys.receive_first_pn = null;
     self.app_keys.awaiting_peer_update = true;
     self.app_keys.key_phase = !self.app_keys.key_phase;
+    self.app_keys_sealed = 0;
+    self.app_keys_opened = 0;
+    self.key_update_count += 1;
 }
 
 /// §7.2: learn the name this endpoint sends to, and discard a long header that
@@ -3976,6 +4061,10 @@ pub fn writeStreams(self: *Conn, packing: Packing) Error!?Packet {
     const number = space.next_packet_number;
     const record = self.freeRecord(number) orelse return error.NoSpace;
     const header_len = 1 + self.destination_connection_id.len + @as(usize, self.packet_number_len);
+    // The hard AEAD budget is preflighted before `nextSegment` moves a stream
+    // cursor: an exhausted key must not consume queued data into a packet that
+    // can never be sealed.
+    try self.checkAppSealBudget(space, false);
 
     // Zero-copy fast path: when no 1-RTT ACK is owed and the first offer's
     // contiguous segment either fills the packet or is the sole complete offer,
@@ -4836,7 +4925,7 @@ pub fn writeFrames(self: *Conn, id: SpaceId, frames: []const u8, out: []u8, writ
     // §10.2.1: a closing endpoint sends nothing but CONNECTION_CLOSE, and this
     // is where every other frame this machine writes goes out.
     if (self.state != .open) return error.Closed;
-    return self.sealFrames(id, frames, out, write);
+    return self.sealFrames(id, frames, out, write, false);
 }
 
 /// RFC 9287 §3.1: whether the next packet this endpoint writes clears the QUIC
@@ -4860,8 +4949,17 @@ fn clearsQuicBit(self: *const Conn) bool {
 /// The body of `writeFrames`, without the closing check: the close itself has to
 /// go out while the connection is already closing (§10.2.1 lets a closing
 /// endpoint answer a late packet, and the answer is another CONNECTION_CLOSE).
-fn sealFrames(self: *Conn, id: SpaceId, frames: []const u8, out: []u8, write: Write) Error!u32 {
+fn sealFrames(
+    self: *Conn,
+    id: SpaceId,
+    frames: []const u8,
+    out: []u8,
+    write: Write,
+    close_packet: bool,
+) Error!u32 {
+    if (id == .app and !close_packet) try self.maybeAutoKeyUpdate();
     const space = try self.spaceFor(id);
+    if (id == .app) try self.checkAppSealBudget(space, close_packet);
     const pn = space.next_packet_number;
     const pn_len = self.packet_number_len;
 
@@ -4917,8 +5015,10 @@ fn sealFrames(self: *Conn, id: SpaceId, frames: []const u8, out: []u8, write: Wr
     // §17.2.5.2: a Retry that arrives after this endpoint has sent a 1-RTT
     // packet is discarded, because the handshake has plainly moved on.
     if (id == .app) {
+        self.app_keys_sealed += 1;
         if (self.app_keys.send_first_pn == null) self.app_keys.send_first_pn = pn;
         if (self.attempt) |*attempt| attempt.onOneRttSent();
+        if (!close_packet) try self.maybeAutoKeyUpdate();
     }
 
     return sealed;
@@ -4932,7 +5032,9 @@ fn sealAppFrames2(
     out: []u8,
     write: Write,
 ) Error!u32 {
+    try self.maybeAutoKeyUpdate();
     const space = try self.spaceFor(.app);
+    try self.checkAppSealBudget(space, false);
     const pn = space.next_packet_number;
     const pn_len = self.packet_number_len;
     const payload_len = head.len + body.len;
@@ -4974,8 +5076,10 @@ fn sealAppFrames2(
     );
 
     space.next_packet_number += 1;
+    self.app_keys_sealed += 1;
     if (self.app_keys.send_first_pn == null) self.app_keys.send_first_pn = pn;
     if (self.attempt) |*attempt| attempt.onOneRttSent();
+    try self.maybeAutoKeyUpdate();
     return sealed;
 }
 
@@ -5313,7 +5417,7 @@ pub fn close(
         .now = now,
         .ack_eliciting = false,
         .in_flight = false,
-    });
+    }, true);
     self.state = .closing;
     return total;
 }
@@ -13761,6 +13865,11 @@ test "RFC 9000 §13.2, writeFlowControl bounds piggybacked ACK by output buffer 
     try testing.expect(f.client.ackOwed(.app));
 }
 
+test "RFC 9001 §6.6, the automatic key budget leaves half the AES-GCM ceiling in reserve" {
+    try testing.expectEqual(@as(u64, 1 << 22), default_max_packets_per_key);
+    try testing.expect(default_max_packets_per_key < aead_aes_gcm_confidentiality_limit);
+}
+
 test "RFC 9001 §6, 1-RTT key update rotates phases, handles reordered packets, and resists forged flips" {
     const dcid = [_]u8{ 0x11, 0x22, 0x33, 0x44 };
     const scid = [_]u8{ 0x55, 0x66, 0x77, 0x88 };
@@ -13899,6 +14008,23 @@ test "RFC 9001 §6, 1-RTT key update rotates phases, handles reordered packets, 
     const c2 = try client.writeFrames(.app, &pings(1), &buf, .data(0));
     _ = try server.feed(buf[0..c2], &plaintext, &frames_buf, &stream_events, &report, 0);
     try testing.expect(!server.app_keys.awaiting_peer_update);
+
+    // A one-packet budget rotates automatically on the next send once the
+    // current phase is acknowledged. Both generations reset their accounting.
+    const server_ack2 = (try server.writeAck(.app, &buf, @intCast(buf.len), 0)).?;
+    _ = try client.feed(buf[0..server_ack2], &plaintext, &frames_buf, &stream_events, &report, 0);
+    try testing.expect(client.app_keys.send_acked);
+    client.max_packets_per_key = 1;
+    const updates_before = client.key_update_count;
+    const phase_before = client.app_keys.key_phase;
+    const automatic = try client.writeFrames(.app, &pings(1), &buf, .data(0));
+    try testing.expectEqual(updates_before + 1, client.key_update_count);
+    try testing.expectEqual(!phase_before, client.app_keys.key_phase);
+    try testing.expectEqual(@as(u64, 1), client.app_keys_sealed);
+    try testing.expect(!client.app_keys.send_acked);
+    _ = try server.feed(buf[0..automatic], &plaintext, &frames_buf, &stream_events, &report, 0);
+    try testing.expectEqual(client.app_keys.key_phase, server.app_keys.key_phase);
+    try testing.expectEqual(@as(u64, 1), server.app_keys_opened);
 
     // Discarding `.app` zeroes the retained traffic secrets.
     try client.discard(.app);
