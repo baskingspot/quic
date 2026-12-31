@@ -17,7 +17,9 @@ const assert = std.debug.assert;
 const mem = std.mem;
 const testing = std.testing;
 
-pub const HkdfSha256 = std.crypto.kdf.hkdf.HkdfSha256;
+const backend = @import("crypto");
+
+pub const HkdfSha256 = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.Hmac(backend.sha2.Sha256));
 
 /// A traffic secret for SHA-256 is 32 bytes.
 pub const secret_length = 32;
