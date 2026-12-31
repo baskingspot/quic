@@ -169,6 +169,9 @@ pub const Handle = enum {
     released,
 };
 
+/// Default per-generation 1-RTT packet budget (RFC 9001 §6.6).
+pub const default_max_packets_per_key: u64 = Conn.default_max_packets_per_key;
+
 /// Default RFC 9218 stream urgency (0 = highest priority, 7 = lowest).
 pub const default_stream_priority: u8 = 3;
 /// Lowest RFC 9218 stream urgency.
@@ -399,6 +402,9 @@ pub const Options = struct {
     /// delayed-ACK timer. Two is RFC 9000 §13.2.1's recommendation; larger
     /// values reduce ACK traffic for bulk transfers.
     ack_eliciting_threshold: u8 = 2,
+    /// Automatic 1-RTT key rotation budget for packets sealed or opened under
+    /// one key generation. The default is half RFC 9001 §6.6's AES-GCM limit.
+    max_packets_per_key: u64 = default_max_packets_per_key,
     /// Congestion-control algorithm (defaults to RFC 9438 CUBIC).
     congestion: Congestion.Algorithm = .cubic,
     pool: ?Pool,
@@ -708,6 +714,7 @@ max_ack_delay: Duration,
 app_ack_deadline: ?Duration,
 app_ack_eliciting: u8,
 ack_eliciting_threshold: u8,
+max_packets_per_key: u64,
 app_ack_immediate: bool,
 app_last_pn: ?u64,
 app_prev_rx_at: Duration,
@@ -793,6 +800,7 @@ pub fn init(self: *Driver, options: Options) void {
         .app_ack_deadline = null,
         .app_ack_eliciting = 0,
         .ack_eliciting_threshold = options.ack_eliciting_threshold,
+        .max_packets_per_key = options.max_packets_per_key,
         .app_ack_immediate = false,
         .app_last_pn = null,
         .app_prev_rx_at = 0,
@@ -943,6 +951,7 @@ pub fn begin(
     assert(scratch.scratch.len >= initial_payload_floor);
     assert(self.cid_prefix_len == 0 or self.cid_prefix_len < config.source_connection_id.len);
     var next_config = config;
+    next_config.max_packets_per_key = self.max_packets_per_key;
     if (self.stop_sending_mapper) |mapper| next_config.stop_sending_mapper = mapper;
     if (self.direct_recv) |hook| next_config.direct_recv = hook;
     self.conn.* = .init(next_config);
@@ -3712,6 +3721,9 @@ const TestPair = struct {
     /// Set before `init`: direct receive hooks for either endpoint.
     client_direct_recv: ?Conn.DirectRecvHook = null,
     server_direct_recv: ?Conn.DirectRecvHook = null,
+    /// Set before `init`: automatic key-rotation budgets for either endpoint.
+    client_max_packets_per_key: u64 = default_max_packets_per_key,
+    server_max_packets_per_key: u64 = default_max_packets_per_key,
 
     const client_addr: Address = .ip4(.{ 127, 0, 0, 1 }, 40001);
     const server_addr: Address = .ip4(.{ 127, 0, 0, 1 }, 40002);
@@ -3812,6 +3824,7 @@ const TestPair = struct {
             .peer_streams = .{ .bidi = 1, .uni = self.client_peer_uni },
             .stop_sending_mapper = self.client_stop_sending_mapper,
             .direct_recv = self.client_direct_recv,
+            .max_packets_per_key = self.client_max_packets_per_key,
         });
         self.server_driver.init(.{
             .peer = client_addr,
@@ -3830,6 +3843,7 @@ const TestPair = struct {
             .pool = null,
             .peer_streams = .{ .bidi = @intCast(peer_bidi), .uni = self.server_peer_uni },
             .direct_recv = self.server_direct_recv,
+            .max_packets_per_key = self.server_max_packets_per_key,
             .cid_prefix = self.server_cid_prefix,
             .cid_prefix_len = self.server_cid_prefix_len,
         });
@@ -4699,6 +4713,278 @@ test "Driver: peer-initiated 1-RTT key update" {
         pair.client_driver.conn.app_keys.key_phase,
     );
     try testing.expect(pair.client_driver.conn.app_keys.key_phase);
+}
+
+const auto_key_bulk_len = 256 * 1024 + 137;
+
+fn autoKeyByte(offset: u64, salt: u64) u8 {
+    return @truncate((offset *% 131 +% salt) % 251);
+}
+
+fn writeAutoKeyBulk(driver: *Driver, h: Held, written: *usize, salt: u64) !void {
+    if (written.* == auto_key_bulk_len) return;
+    var bytes: [2048]u8 = undefined;
+    const count = @min(bytes.len, auto_key_bulk_len - written.*);
+    for (bytes[0..count], 0..) |*byte, index| {
+        byte.* = autoKeyByte(@intCast(written.* + index), salt);
+    }
+    const accepted = driver.writeStream(h, bytes[0..count]) catch |err| switch (err) {
+        error.WouldBlock => return,
+        else => |e| return e,
+    };
+    written.* += accepted;
+    if (written.* == auto_key_bulk_len) try driver.finishSending(h);
+}
+
+fn readAutoKeyBulk(driver: *Driver, h: Held, read_total: *usize, salt: u64) !void {
+    var bytes: [2048]u8 = undefined;
+    const count = driver.readStream(h, &bytes) catch |err| switch (err) {
+        error.WouldBlock => return,
+        else => |e| return e,
+    };
+    if (count == 0) return;
+    for (bytes[0..count], 0..) |byte, index| {
+        try testing.expectEqual(autoKeyByte(@intCast(read_total.* + index), salt), byte);
+    }
+    read_total.* += count;
+    try testing.expect(read_total.* <= auto_key_bulk_len);
+}
+
+fn runAutoKeyBulk(active_role: Conn.Role) !void {
+    const pair = &test_pair;
+    pair.* = .{};
+    if (active_role == .client) {
+        pair.client_max_packets_per_key = 16;
+    } else {
+        pair.server_max_packets_per_key = 16;
+    }
+    const t0: Duration = 3_100_000_000;
+    try pair.init(5_000, 1, t0);
+    try pair.pump(t0);
+
+    const client_handle = try pair.client_driver.tryOpenStream(.bidi);
+    var server_handle: ?Held = null;
+    var client_written: usize = 0;
+    var server_written: usize = 0;
+    var client_read: usize = 0;
+    var server_read: usize = 0;
+    var rounds: usize = 0;
+    while (rounds < 4096) : (rounds += 1) {
+        try writeAutoKeyBulk(&pair.client_driver, client_handle, &client_written, 17);
+        if (server_handle) |handle| {
+            try writeAutoKeyBulk(&pair.server_driver, handle, &server_written, 203);
+        }
+        try pair.pump(t0 + Recovery.ms(@intCast(rounds + 1)));
+        if (server_handle == null) server_handle = try pair.server_driver.acceptStream();
+        try readAutoKeyBulk(&pair.client_driver, client_handle, &client_read, 203);
+        if (server_handle) |handle| {
+            try readAutoKeyBulk(&pair.server_driver, handle, &server_read, 17);
+        }
+        if (client_written == auto_key_bulk_len and server_written == auto_key_bulk_len and
+            client_read == auto_key_bulk_len and server_read == auto_key_bulk_len) break;
+    }
+
+    try testing.expectEqual(auto_key_bulk_len, client_written);
+    try testing.expectEqual(auto_key_bulk_len, server_written);
+    try testing.expectEqual(auto_key_bulk_len, client_read);
+    try testing.expectEqual(auto_key_bulk_len, server_read);
+    const active = if (active_role == .client) &pair.client_conn else &pair.server_conn;
+    const passive = if (active_role == .client) &pair.server_conn else &pair.client_conn;
+    try testing.expect(active.key_update_count >= 4);
+    try testing.expect(passive.key_update_count >= 4);
+    try testing.expectEqual(active.key_update_count % 2 == 1, active.app_keys.key_phase);
+    try testing.expectEqual(passive.key_update_count % 2 == 1, passive.app_keys.key_phase);
+    try testing.expectEqual(@as(u64, 0), active.app_auth_failures);
+    try testing.expectEqual(@as(u64, 0), passive.app_auth_failures);
+    try testing.expect(pair.client_driver.phase == .established);
+    try testing.expect(pair.server_driver.phase == .established);
+}
+
+// RFC 9001 §6.2 & §6.6 — the client rotates automatically through many key
+// generations while 256 KiB travels in each direction without changing a byte.
+test "Driver: client-initiated automatic key updates carry bulk streams" {
+    try runAutoKeyBulk(.client);
+}
+
+// RFC 9001 §6.2 & §6.6 — the same transfer with only the server's budget low.
+test "Driver: server-initiated automatic key updates carry bulk streams" {
+    try runAutoKeyBulk(.server);
+}
+
+// RFC 9001 §6.2 — crossing the budget without a current-phase ACK neither
+// starts another update nor spins; the first later ACK permits the pending one.
+test "Driver: automatic key update waits for current key phase acknowledgment" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const t0: Duration = 3_200_000_000;
+    try pair.init(5_000, 1, t0);
+    try pair.pump(t0);
+    try pair.pump(t0 + Recovery.ms(30));
+    try testing.expect(pair.client_conn.app_keys.send_acked);
+
+    pair.client_conn.max_packets_per_key = 1;
+    const initial_count = pair.client_conn.key_update_count;
+    const initial_phase = pair.client_conn.app_keys.key_phase;
+    var packets: [6][128]u8 = undefined;
+    var lengths: [6]u32 = undefined;
+    lengths[0] = try pair.client_conn.writeFrames(.app, &.{0x01}, &packets[0], .data(t0 + Recovery.ms(31)));
+    try testing.expectEqual(initial_count + 1, pair.client_conn.key_update_count);
+    try testing.expectEqual(!initial_phase, pair.client_conn.app_keys.key_phase);
+    try testing.expect(!pair.client_conn.app_keys.send_acked);
+
+    // No packet from this new phase is acknowledged. More sends are legal, but
+    // none may initiate a second update, however far past the soft budget they go.
+    for (1..packets.len) |index| {
+        lengths[index] = try pair.client_conn.writeFrames(
+            .app,
+            &.{0x01},
+            &packets[index],
+            .data(t0 + Recovery.ms(@intCast(31 + index))),
+        );
+        try testing.expectEqual(initial_count + 1, pair.client_conn.key_update_count);
+        try testing.expectEqual(!initial_phase, pair.client_conn.app_keys.key_phase);
+        try testing.expectError(error.KeyUpdate, pair.client_conn.initiateKeyUpdate());
+    }
+
+    var sc = pair.scratch();
+    for (&packets, lengths) |*bytes, len| {
+        pair.server_driver.feed(t0 + Recovery.ms(40), TestPair.client_addr, bytes[0..len], &sc);
+    }
+    try pair.pump(t0 + Recovery.ms(41));
+    try testing.expect(pair.client_conn.key_update_count > initial_count + 1);
+    try testing.expect(pair.client_driver.phase == .established);
+    try testing.expect(pair.server_driver.phase == .established);
+
+    // The configurable budget is soft while an update is unconfirmed; the RFC's
+    // absolute AES-GCM ceiling is not. Refuse before sealing past that ceiling.
+    pair.client_conn.app_keys_sealed = Conn.aead_aes_gcm_confidentiality_limit;
+    pair.client_conn.app_keys.send_acked = false;
+    var blocked: [128]u8 = undefined;
+    try testing.expectError(
+        error.AeadLimit,
+        pair.client_conn.writeFrames(.app, &.{0x01}, &blocked, .data(t0 + Recovery.ms(42))),
+    );
+}
+
+const lossy_batch_capacity = 16;
+
+fn exchangeLossyBatch(
+    sender: *Driver,
+    receiver: *Driver,
+    source: Address,
+    sequence: *u64,
+    dropped: *u64,
+    now: Duration,
+    scratch: *Scratch,
+) !u64 {
+    var packets: [lossy_batch_capacity][TestPair.max_dg]u8 = undefined;
+    var lengths: [lossy_batch_capacity]u32 = undefined;
+    var count: usize = 0;
+    var polled: u64 = 0;
+    while (count < packets.len) {
+        const tx = (try sender.pollTransmit(now, &packets[count], scratch)) orelse break;
+        polled += 1;
+        const index = sequence.*;
+        sequence.* += 1;
+        if (index % 7 == 0) {
+            dropped.* += 1;
+            continue;
+        }
+        lengths[count] = tx.len;
+        count += 1;
+    }
+    // Reverse every surviving flight: adjacent packets, including packets on
+    // opposite sides of a key-phase boundary, arrive in the opposite order.
+    mem.reverse([TestPair.max_dg]u8, packets[0..count]);
+    mem.reverse(u32, lengths[0..count]);
+    for (0..count) |index| receiver.feed(now, source, packets[index][0..lengths[index]], scratch);
+    return polled;
+}
+
+// RFC 9001 §6.2, §6.5 & §6.6 — both endpoints rotate at a 16-packet budget
+// while deterministic 1-in-7 loss and reversed flights exercise old-key opens.
+test "Driver: simultaneous automatic key updates survive loss and reordering" {
+    const pair = &test_pair;
+    pair.* = .{
+        .client_max_packets_per_key = 16,
+        .server_max_packets_per_key = 16,
+    };
+    const t0: Duration = 3_300_000_000;
+    try pair.init(5_000, 1, t0);
+    try pair.pump(t0);
+
+    const client_handle = try pair.client_driver.tryOpenStream(.bidi);
+    var server_handle: ?Held = null;
+    var client_written: usize = 0;
+    var server_written: usize = 0;
+    var client_read: usize = 0;
+    var server_read: usize = 0;
+    var client_sequence: u64 = 0;
+    var server_sequence: u64 = 0;
+    var client_dropped: u64 = 0;
+    var server_dropped: u64 = 0;
+    var sc = pair.scratch();
+    var now = t0 + Recovery.ms(1);
+    var rounds: usize = 0;
+    while (rounds < 20_000) : (rounds += 1) {
+        try writeAutoKeyBulk(&pair.client_driver, client_handle, &client_written, 29);
+        if (server_handle) |handle| {
+            try writeAutoKeyBulk(&pair.server_driver, handle, &server_written, 211);
+        }
+        const up = try exchangeLossyBatch(
+            &pair.client_driver,
+            &pair.server_driver,
+            TestPair.client_addr,
+            &client_sequence,
+            &client_dropped,
+            now,
+            &sc,
+        );
+        if (server_handle == null) server_handle = try pair.server_driver.acceptStream();
+        const down = try exchangeLossyBatch(
+            &pair.server_driver,
+            &pair.client_driver,
+            TestPair.server_addr,
+            &server_sequence,
+            &server_dropped,
+            now,
+            &sc,
+        );
+        try readAutoKeyBulk(&pair.client_driver, client_handle, &client_read, 211);
+        if (server_handle) |handle| {
+            try readAutoKeyBulk(&pair.server_driver, handle, &server_read, 29);
+        }
+        if (client_written == auto_key_bulk_len and server_written == auto_key_bulk_len and
+            client_read == auto_key_bulk_len and server_read == auto_key_bulk_len) break;
+
+        if (up == 0 and down == 0) {
+            const client_deadline = pair.client_driver.nextDeadline();
+            const server_deadline = pair.server_driver.nextDeadline();
+            const next = if (client_deadline != null and server_deadline != null)
+                @min(client_deadline.?, server_deadline.?)
+            else
+                client_deadline orelse server_deadline orelse return error.TestUnexpectedResult;
+            now = @max(next, now + 1);
+        } else {
+            now += Recovery.ms(1);
+        }
+        pair.client_driver.advance(now, &sc);
+        pair.server_driver.advance(now, &sc);
+        try testing.expect(pair.client_driver.phase == .established);
+        try testing.expect(pair.server_driver.phase == .established);
+    }
+
+    try testing.expectEqual(auto_key_bulk_len, client_written);
+    try testing.expectEqual(auto_key_bulk_len, server_written);
+    try testing.expectEqual(auto_key_bulk_len, client_read);
+    try testing.expectEqual(auto_key_bulk_len, server_read);
+    try testing.expect(client_dropped > 0 and server_dropped > 0);
+    try testing.expect(pair.client_conn.key_update_count >= 4);
+    try testing.expect(pair.server_conn.key_update_count >= 4);
+    try testing.expectEqual(@as(u64, 0), pair.client_conn.app_auth_failures);
+    try testing.expectEqual(@as(u64, 0), pair.server_conn.app_auth_failures);
+    try testing.expect(pair.client_driver.phase == .established);
+    try testing.expect(pair.server_driver.phase == .established);
 }
 
 // RFC 9000 §4.6 — a bounded pending-open queue above `Driver` drains

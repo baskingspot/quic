@@ -7,6 +7,13 @@ All notable changes to quic are recorded here. The format follows
 
 ### Added
 
+- `Conn.Config.max_packets_per_key` and `Driver.Options.max_packets_per_key`
+  automatically rotate 1-RTT keys after the configured number of packets sealed
+  or opened in one key generation. The default is 2^22 packets, half RFC 9001
+  §6.6's AES-GCM confidentiality limit, and rotation waits for the current key
+  phase's acknowledgment as RFC 9001 §6.2 requires. If that acknowledgment is
+  still absent at the absolute AES-GCM ceiling, sending fails with
+  `error.AeadLimit` instead of exhausting the key.
 - `Conn.Config.direct_recv` and `Driver.Options.direct_recv` accept an optional
   `Conn.DirectRecvHook` for borrowed in-order 1-RTT STREAM data. The callback
   returns the consumed prefix length. Direct consumption replenishes MAX_DATA
