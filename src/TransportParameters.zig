@@ -610,7 +610,7 @@ fn putIntParam(writer: *Writer, id: u64, value: u64) !void {
 }
 
 test "RFC 9000 §18.2, an empty extension means every default" {
-    var params: TransportParameters = TransportParameters.empty;
+    var params: TransportParameters = .empty;
     try decode(&.{}, .client, &params);
     try expectEqual(@as(?u64, null), params.max_ack_delay);
     try expectEqual(default_max_udp_payload_size, params.maxUdpPayloadSize());
@@ -645,7 +645,7 @@ test "RFC 9000 §18.2, the whole list round trips" {
     var writer: Writer = .init(&buf);
     try encode(&writer, source, .server);
 
-    var decoded: TransportParameters = TransportParameters.empty;
+    var decoded: TransportParameters = .empty;
     try decode(writer.written(), .client, &decoded);
 
     try testing.expectEqualSlices(
@@ -683,7 +683,7 @@ test "RFC 9287 §3, grease_quic_bit is empty and a value is refused" {
     try encode(&writer, source, .client);
     try testing.expectEqualSlices(u8, &.{ 0x6a, 0xb2, 0x00 }, writer.written());
 
-    var decoded: TransportParameters = TransportParameters.empty;
+    var decoded: TransportParameters = .empty;
     try decode(writer.written(), .server, &decoded);
     try expect(decoded.grease_quic_bit);
 
@@ -719,7 +719,7 @@ test "RFC 9368 §3, version_information round trips and carries both roles' rule
         0x00, 0x01,
     }, writer.written());
 
-    var decoded: TransportParameters = TransportParameters.empty;
+    var decoded: TransportParameters = .empty;
     try decode(writer.written(), .server, &decoded);
     const info = decoded.version_information.?;
     try expectEqual(Version.v1, info.chosen);
@@ -738,7 +738,7 @@ test "RFC 9368 §3, version_information round trips and carries both roles' rule
     var answer_buf: [32]u8 = undefined;
     var answer_writer: Writer = .init(&answer_buf);
     try encode(&answer_writer, answer, .server);
-    var answer_decoded: TransportParameters = TransportParameters.empty;
+    var answer_decoded: TransportParameters = .empty;
     try decode(answer_writer.written(), .client, &answer_decoded);
     try expectEqual(Version.v2, answer_decoded.version_information.?.chosen);
     try expectEqual(@as(u32, 0), answer_decoded.version_information.?.count());
@@ -755,7 +755,7 @@ test "RFC 9368 §3, version_information round trips and carries both roles' rule
     var client_buf: [32]u8 = undefined;
     var client_writer: Writer = .init(&client_buf);
     try putParam(&client_writer, 0x11, &.{ 0x00, 0x00, 0x00, 0x01, 0x6b, 0x33, 0x43, 0xcf });
-    var params: TransportParameters = TransportParameters.empty;
+    var params: TransportParameters = .empty;
     try testing.expectError(error.InvalidValue, decode(client_writer.written(), .server, &params));
     // The same bytes are ordinary when a client reads them: a server's list
     // does not have to name its choice.
@@ -824,7 +824,7 @@ test "RFC 9000 §18.2, preferred_address round trips" {
     var writer: Writer = .init(&buf);
     try encode(&writer, source, .server);
 
-    var decoded: TransportParameters = TransportParameters.empty;
+    var decoded: TransportParameters = .empty;
     try decode(writer.written(), .client, &decoded);
 
     const address = decoded.preferred_address.?;
@@ -858,7 +858,7 @@ test "RFC 9000 §18.2, a duplicated parameter is refused" {
     try putIntParam(&writer, 0x01, 1000);
     try putIntParam(&writer, 0x01, 2000);
 
-    var params: TransportParameters = TransportParameters.empty;
+    var params: TransportParameters = .empty;
     try testing.expectError(error.DuplicateParameter, decode(writer.written(), .client, &params));
 }
 
@@ -872,7 +872,7 @@ test "RFC 9000 §18.2, a server refuses the server-only parameters" {
             0x02 => try putParam(&writer, id, &token),
             else => try putParam(&writer, id, &.{1}),
         }
-        var params: TransportParameters = TransportParameters.empty;
+        var params: TransportParameters = .empty;
         try testing.expectError(error.NotAllowed, decode(writer.written(), .server, &params));
     }
 
@@ -880,7 +880,7 @@ test "RFC 9000 §18.2, a server refuses the server-only parameters" {
     var buf: [64]u8 = undefined;
     var writer: Writer = .init(&buf);
     try putIntParam(&writer, 0x01, 5);
-    var params: TransportParameters = TransportParameters.empty;
+    var params: TransportParameters = .empty;
     try decode(writer.written(), .client, &params);
     try expectEqual(@as(?u64, 5), params.max_idle_timeout);
 }
@@ -908,7 +908,7 @@ test "RFC 9000 §18.2, out-of-range values are refused" {
         var buf: [64]u8 = undefined;
         var writer: Writer = .init(&buf);
         try putIntParam(&writer, case.id, case.value);
-        var params: TransportParameters = TransportParameters.empty;
+        var params: TransportParameters = .empty;
         try testing.expectError(error.InvalidValue, decode(writer.written(), .client, &params));
     }
 
@@ -916,7 +916,7 @@ test "RFC 9000 §18.2, out-of-range values are refused" {
     var short_buf: [64]u8 = undefined;
     var short_writer: Writer = .init(&short_buf);
     try putParam(&short_writer, 0x02, &.{ 0, 0, 0 });
-    var params: TransportParameters = TransportParameters.empty;
+    var params: TransportParameters = .empty;
     try testing.expectError(error.InvalidValue, decode(short_writer.written(), .client, &params));
 
     // disable_active_migration is a zero-length value.
@@ -946,7 +946,7 @@ test "RFC 9000 §4.6, a stream count above 2^60 is refused in both directions" {
         var buf: [64]u8 = undefined;
         var writer: Writer = .init(&buf);
         try putIntParam(&writer, id, max_stream_count + 1);
-        var params: TransportParameters = TransportParameters.empty;
+        var params: TransportParameters = .empty;
         try testing.expectError(error.InvalidValue, decode(writer.written(), .client, &params));
 
         // The boundary itself is legal: 2^60 streams of one kind end at id
@@ -980,7 +980,7 @@ test "RFC 9000 §18.2, a parameter this version does not define is ignored" {
     try putParam(&writer, 0x4000, &.{ 1, 2, 3 }); // an unassigned identifier
     try putIntParam(&writer, 0x01, 7);
 
-    var params: TransportParameters = TransportParameters.empty;
+    var params: TransportParameters = .empty;
     try decode(writer.written(), .client, &params);
     try expectEqual(@as(?u64, 7), params.max_idle_timeout);
     try expectEqual(@as(?u64, null), params.max_datagram_frame_size);
@@ -994,7 +994,7 @@ test "RFC 9000 §18.2, a parameter this version does not define is ignored" {
 }
 
 test "RFC 9221 §3, max_datagram_frame_size round trips and defaults to zero" {
-    var params: TransportParameters = TransportParameters.empty;
+    var params: TransportParameters = .empty;
     try decode(&.{}, .client, &params);
     try expectEqual(@as(?u64, null), params.max_datagram_frame_size);
     try expectEqual(default_max_datagram_frame_size, params.maxDatagramFrameSize());
@@ -1009,7 +1009,7 @@ test "RFC 9221 §3, max_datagram_frame_size round trips and defaults to zero" {
     var buf: [32]u8 = undefined;
     var writer: Writer = .init(&buf);
     try encode(&writer, source, .client);
-    var decoded: TransportParameters = TransportParameters.empty;
+    var decoded: TransportParameters = .empty;
     try decode(writer.written(), .server, &decoded);
     try expectEqual(@as(?u64, 65535), decoded.max_datagram_frame_size);
     try expectEqual(@as(u64, 65535), decoded.maxDatagramFrameSize());
@@ -1024,7 +1024,7 @@ test "RFC 9221 §3, max_datagram_frame_size round trips and defaults to zero" {
     var zero_buf: [16]u8 = undefined;
     var zero_writer: Writer = .init(&zero_buf);
     try encode(&zero_writer, zero, .server);
-    var zero_decoded: TransportParameters = TransportParameters.empty;
+    var zero_decoded: TransportParameters = .empty;
     try decode(zero_writer.written(), .client, &zero_decoded);
     try expectEqual(@as(?u64, 0), zero_decoded.max_datagram_frame_size);
     try expectEqual(@as(u64, 0), zero_decoded.maxDatagramFrameSize());
@@ -1036,7 +1036,7 @@ test "RFC 9221 §3, max_datagram_frame_size round trips and defaults to zero" {
 // refused before the value is taken.
 test "RFC 9000 §18, a parameter that declares more bytes than are left is refused" {
     // Id 0x01 with a length of 4 and no bytes.
-    var params: TransportParameters = TransportParameters.empty;
+    var params: TransportParameters = .empty;
     try testing.expectError(error.Truncated, decode(&.{ 0x01, 0x04 }, .client, &params));
     try testing.expectError(error.Truncated, decode(&.{0x01}, .client, &params));
 
@@ -1072,7 +1072,7 @@ test "RFC 9000 §18.2, encode refuses a value the wire has no encoding for" {
         .grease_quic_bit = false,
     };
     try encode(&writer, largest, .client);
-    var params: TransportParameters = TransportParameters.empty;
+    var params: TransportParameters = .empty;
     try decode(writer.written(), .client, &params);
     try expectEqual(@as(?u64, varint.max), params.initial_max_data);
 }
@@ -1102,7 +1102,7 @@ test "RFC 9000 §17.2, encode refuses a connection ID longer than 20 bytes" {
         .disable_active_migration = false,
         .grease_quic_bit = false,
     }, .client);
-    var params: TransportParameters = TransportParameters.empty;
+    var params: TransportParameters = .empty;
     try decode(writer.written(), .client, &params);
     try testing.expectEqualSlices(u8, &limit, params.initial_source_connection_id.?);
 }
@@ -1113,7 +1113,7 @@ test "more distinct parameters than the decoder tracks is refused" {
     var i: u64 = 0;
     while (i < 65) : (i += 1) try putParam(&writer, 0x4000 + i, &.{});
 
-    var params: TransportParameters = TransportParameters.empty;
+    var params: TransportParameters = .empty;
     try testing.expectError(error.TooManyParameters, decode(writer.written(), .client, &params));
 }
 
@@ -1124,7 +1124,7 @@ test "fuzz the transport parameter decoder" {
             const input = buf[0..smith.slice(&buf)];
             const role: Role = if (smith.value(bool)) .client else .server;
 
-            var params: TransportParameters = TransportParameters.empty;
+            var params: TransportParameters = .empty;
             decode(input, role, &params) catch |err| {
                 try expect(switch (err) {
                     error.Truncated,
@@ -1144,7 +1144,7 @@ test "fuzz the transport parameter decoder" {
             var out: [512]u8 = undefined;
             var writer: Writer = .init(&out);
             try encode(&writer, params, .server);
-            var again: TransportParameters = TransportParameters.empty;
+            var again: TransportParameters = .empty;
             try decode(writer.written(), role, &again);
             try expectEqual(params.max_idle_timeout, again.max_idle_timeout);
             try expectEqual(params.max_datagram_frame_size, again.max_datagram_frame_size);

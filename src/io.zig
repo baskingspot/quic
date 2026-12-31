@@ -2006,7 +2006,7 @@ fn budgetParameters() []const u8 {
     return &bytes;
 }
 
-var budget_client_recovery: Recovery = Recovery.init;
+var budget_client_recovery: Recovery = .init;
 var budget_client_spaces: [3]Recovery.Space = undefined;
 var budget_client_sent_initial: [16]Recovery.SentPacket = undefined;
 var budget_client_sent_handshake: [16]Recovery.SentPacket = undefined;
@@ -2457,7 +2457,7 @@ test "RFC 9369 §4, quic-io sends version_information for both roles" {
     defer version_client_endpoint.deinit(io);
     const server_conn = try accepting.await(io);
 
-    var client_decoded: TransportParameters = TransportParameters.empty;
+    var client_decoded: TransportParameters = .empty;
     try TransportParameters.decode(
         version_client_endpoint.cores[0].conn.transport_parameters,
         .server,
@@ -2468,7 +2468,7 @@ test "RFC 9369 §4, quic-io sends version_information for both roles" {
     try testing.expectEqual(@as(u32, 1), client_info.count());
     try testing.expectEqual(quic.packet.Version.v2, client_info.at(0));
 
-    var server_decoded: TransportParameters = TransportParameters.empty;
+    var server_decoded: TransportParameters = .empty;
     try TransportParameters.decode(
         version_server_endpoint.cores[0].conn.transport_parameters,
         .client,

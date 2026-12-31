@@ -423,7 +423,7 @@ test "RFC 9368 §4, Storage.config encodes the version it is told to speak" {
     // The encoded parameter names it, and lists only it: §2.3 says a list of
     // one version is how a client that cannot switch disables compatible
     // negotiation.
-    var decoded: TransportParameters = TransportParameters.empty;
+    var decoded: TransportParameters = .empty;
     try TransportParameters.decode(config.transport_parameters, .server, &decoded);
     const info = decoded.version_information.?;
     try testing.expectEqual(packet.Version.v2, info.chosen);
@@ -449,7 +449,7 @@ test "RFC 9368 §4, Storage.config encodes the version it is told to speak" {
         .connection_id = &.{0x5e},
     });
     try testing.expectEqual(packet.Version.v2, server_config.version);
-    var server_decoded: TransportParameters = TransportParameters.empty;
+    var server_decoded: TransportParameters = .empty;
     try TransportParameters.decode(server_config.transport_parameters, .client, &server_decoded);
     try testing.expectEqual(packet.Version.v2, server_decoded.version_information.?.chosen);
 }

@@ -15,7 +15,7 @@ const math = std.math;
 const testing = std.testing;
 
 const Congestion = @import("Congestion.zig");
-const Defaults = @import("Defaults.zig");
+const Defaults = @import("defaults.zig");
 const Recovery = @import("Recovery.zig");
 
 /// RFC 9002 §7.7: maximum packets allowed in a single unpaced burst.

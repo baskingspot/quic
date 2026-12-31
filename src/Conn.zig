@@ -2566,7 +2566,7 @@ fn adoptPeer(self: *Conn, tls: seam.Driver) Error!void {
         .client => .client,
         .server => .server,
     };
-    var decoded: TransportParameters = TransportParameters.empty;
+    var decoded: TransportParameters = .empty;
     TransportParameters.decode(bytes, reader, &decoded) catch return error.TransportParameter;
     try self.checkIdentity(&decoded);
     try self.checkVersionInformation(&decoded);
@@ -2652,7 +2652,7 @@ fn ownVersionInformation(self: *const Conn) ?TransportParameters.VersionInformat
         .client => .server,
         .server => .client,
     };
-    var decoded: TransportParameters = TransportParameters.empty;
+    var decoded: TransportParameters = .empty;
     TransportParameters.decode(self.transport_parameters, reader, &decoded) catch return null;
     return decoded.version_information;
 }
@@ -2682,7 +2682,7 @@ fn ownParametersAgree(self: *const Conn) bool {
         .client => .server,
         .server => .client,
     };
-    var decoded: TransportParameters = TransportParameters.empty;
+    var decoded: TransportParameters = .empty;
     TransportParameters.decode(self.transport_parameters, reader, &decoded) catch return false;
 
     // RFC 9287 §3: advertising `grease_quic_bit` and accepting a clear QUIC bit
@@ -2716,7 +2716,7 @@ fn maxDatagramFrameSize(self: *const Conn) u64 {
         .client => .server,
         .server => .client,
     };
-    var decoded: TransportParameters = TransportParameters.empty;
+    var decoded: TransportParameters = .empty;
     TransportParameters.decode(self.transport_parameters, reader, &decoded) catch return 0;
     return decoded.maxDatagramFrameSize();
 }
@@ -7202,7 +7202,7 @@ test "RFC 9368 §4, a peer's version_information has to describe this connection
 
     // Missing is a MAY for a client that did not react to a Version
     // Negotiation packet.
-    var missing: TransportParameters = TransportParameters.empty;
+    var missing: TransportParameters = .empty;
     try client.checkVersionInformation(&missing);
 
     // A server checks the client's Chosen Version against the version it parsed
@@ -7247,7 +7247,7 @@ test "RFC 9368 §4, Config.version_negotiated turns the two MAYs into MUSTs" {
         .source_connection_id = &.{0xc1},
         .transport_parameters = own_writer.written(),
     };
-    var missing: TransportParameters = TransportParameters.empty;
+    var missing: TransportParameters = .empty;
 
     // §4: a server MAY finish a handshake with no version_information at all,
     // and a client that did not react to a Version Negotiation packet takes

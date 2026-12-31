@@ -69,7 +69,7 @@ pub fn init(shared: *Recovery, spaces: []const *Recovery.Space) RecoveryDriver {
 ///    ack-eliciting send time across spaces so an unused space never fires at
 ///    timestamp zero.
 pub fn deadline(self: *const RecoveryDriver, options: Options) Deadline {
-    var best: Deadline = Deadline.unarmed;
+    var best: Deadline = .unarmed;
 
     for (self.spaces, 0..) |space, index| {
         if (space.loss_time == 0) continue;
