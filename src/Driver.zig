@@ -3189,7 +3189,8 @@ fn pollRecovery(self: *Driver, now: Duration, scratch: *Scratch) Failure!void {
         },
         .probe => {
             if (id == .app and self.pmtud.enabled and
-                self.effective_max_datagram > Defaults.standard_datagram)
+                self.effective_max_datagram > Defaults.standard_datagram and
+                self.hasOversizedInFlight())
             {
                 self.pmtud.blackhole_ptos +|= 1;
                 if (self.pmtud.blackhole_ptos >= pmtud_blackhole_ptos) {
@@ -3541,6 +3542,14 @@ fn spaceInFlightBytes(self: *const Driver, id: Conn.SpaceId) u64 {
         if (pkt.in_flight) sum += pkt.sent_bytes;
     }
     return sum;
+}
+
+fn hasOversizedInFlight(self: *const Driver) bool {
+    const app = self.conn.app orelse return false;
+    for (app.recovery.inFlight()) |pkt| {
+        if (pkt.in_flight and pkt.sent_bytes > Defaults.standard_datagram) return true;
+    }
+    return false;
 }
 
 fn eventsInFlightBytes(events: *const Recovery.Events) u64 {
@@ -7164,18 +7173,36 @@ test "Driver: RFC 8899 DPLPMTUD promotes 1452 -> 4096 -> 8952, ignores probe los
     try testing.expectEqual(jumbo_dg, pair.client_driver.effective_max_datagram);
     try testing.expect(pair.client_driver.pmtud.done);
 
-    // Step 3: Blackhole detection — send an in-flight stream packet and drop it
-    // across 3 consecutive 1-RTT PTOs -> must revert to 1452 B.
+    // Step 3a: PTOs with only <=1452 B packets in flight are not PMTUD
+    // blackholes and must not revert jumbo MTU.
     const ch = try pair.client_driver.tryOpenStream(.bidi);
-    _ = try pair.client_driver.writeStream(ch, "blackhole-check");
-    const dropped = (try pair.client_driver.pollTransmit(tick, &pkt_buf, &sc)) orelse
+    _ = try pair.client_driver.writeStream(ch, "small-pto-check");
+    const small_dropped = (try pair.client_driver.pollTransmit(tick, &pkt_buf, &sc)) orelse
         return error.TestUnexpectedResult;
-    try testing.expect(dropped.len > 0);
+    try testing.expect(small_dropped.len > 0 and small_dropped.len <= Defaults.standard_datagram);
     for (0..pmtud_blackhole_ptos) |_| {
         const due = pair.client_driver.recovery.deadline(pair.client_driver.conn.recoveryOptions());
         try testing.expectEqual(@as(@TypeOf(due.kind), .probe), due.kind);
         pair.client_driver.advance(due.at, &sc);
         while (try pair.client_driver.pollTransmit(due.at, &pkt_buf, &sc)) |_| {}
+        tick = due.at;
+    }
+    try testing.expectEqual(jumbo_dg, pair.client_driver.effective_max_datagram);
+    try testing.expectEqual(@as(u8, 0), pair.client_driver.pmtud.blackhole_ptos);
+
+    // Step 3b: Blackhole detection — send an oversized (>1452 B) stream packet
+    // and drop it across 3 consecutive 1-RTT PTOs -> must revert to 1452 B.
+    const oversized_payload: [Defaults.standard_datagram + 512]u8 = @splat('b');
+    _ = try pair.client_driver.writeStream(ch, &oversized_payload);
+    const dropped = (try pair.client_driver.pollTransmit(tick, &pkt_buf, &sc)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(dropped.len > Defaults.standard_datagram);
+    for (0..pmtud_blackhole_ptos) |_| {
+        const due = pair.client_driver.recovery.deadline(pair.client_driver.conn.recoveryOptions());
+        try testing.expectEqual(@as(@TypeOf(due.kind), .probe), due.kind);
+        pair.client_driver.advance(due.at, &sc);
+        while (try pair.client_driver.pollTransmit(due.at, &pkt_buf, &sc)) |_| {}
+        tick = due.at;
     }
     try testing.expectEqual(@as(u32, Defaults.standard_datagram), pair.client_driver.effective_max_datagram);
 }
