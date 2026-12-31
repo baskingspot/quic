@@ -18,16 +18,16 @@
         // `stdx.bounded_array_hash_map`. stdx is the org's extended std, not an
         // optional package.
         .stdx = .{
-            .url = "https://baskingspot.dev/stdx/v0.11.0.tar.gz",
-            .hash = "stdx-0.11.0-CcWegjHbGAAN1ghNnJlXKWPI3Hv_2E1Tk9AUE9uJIuUR",
+            .url = "https://baskingspot.dev/stdx/v0.12.0.tar.gz",
+            .hash = "stdx-0.12.0-CcWegndgGQDZk_VjaOmxKS6jw5rpVBkYNQLCpg3EDOV7",
         },
         .tls = .{
-            .url = "git+https://github.com/baskingspot/tls#c634fe80945126fa01300bc4b396a5cef6e671f5",
-            .hash = "tls-0.13.0-nf2MKJWwowAbRvWMxpgDmHlXFo9NGHKcQEHylPsM2Cmp",
+            .url = "git+https://github.com/baskingspot/tls#9a64ef50db34fc0246fc954b8cc1cb337113a4f7",
+            .hash = "tls-0.13.0-nf2MKJm7owA1r8QaXXaGK_TrDdWKb6TyyiwfZhYrixRY",
         },
         .crypto = .{
-            .url = "https://baskingspot.dev/crypto/v0.1.1.tar.gz",
-            .hash = "crypto-0.1.1-9YYe0vFUdgHx7Cvv-NDjpJjs8o0rJOFJKApnQEyH1DDw",
+            .url = "git+https://github.com/baskingspot/crypto#1cd8c4a432855310b568f5e9fc6f6dcf90116455",
+            .hash = "crypto-0.2.0-9YYe0uzddgFQmtDnFpSHUmZ6Ri9MmxPgQY_oiLkORuh3",
         },
     },
     .paths = .{

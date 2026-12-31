@@ -23,8 +23,11 @@
 //! applies header protection; a receiver removes header protection first,
 //! because the packet number length is inside the masked bits, then decrypts.
 //!
-//! The ciphers are std's. Nothing here implements a primitive, and the constant
-//! time comparison inside the AEAD tag check is std's, not ours.
+//! Header protection uses `baskingspot/crypto`'s runtime-selected AES-128 block
+//! primitive on baseline native targets. Provider builds and CPUs without
+//! hardware AES retain std's cached context. ChaCha20 header protection and all
+//! AEAD calls are unchanged. Nothing here implements a primitive, and the
+//! constant-time comparison inside the AEAD tag check is the backend's.
 
 const std = @import("std");
 const crypto = std.crypto;
@@ -40,6 +43,26 @@ const backend = @import("crypto");
 const hkdf = @import("hkdf.zig");
 const packet_number = @import("packet_number.zig");
 const version = @import("version.zig");
+
+const StdHpContext = crypto.core.aes.AesEncryptCtx(Aes128);
+const runtime_aes = backend.active == .native and !crypto.core.aes.has_hardware_support;
+const HpContext = if (runtime_aes)
+    union(enum) {
+        software: StdHpContext,
+        hardware: backend.aes.Aes128EncryptContext,
+    }
+else
+    StdHpContext;
+
+comptime {
+    // Runtime selection adds only its tag and alignment to the cached std
+    // context. Provider and compile-time accelerated targets keep the old size.
+    if (runtime_aes) {
+        assert(@sizeOf(HpContext) <= @sizeOf(StdHpContext) + 16);
+    } else {
+        assert(@sizeOf(HpContext) == @sizeOf(StdHpContext));
+    }
+}
 
 pub const secret_length = hkdf.secret_length;
 
@@ -111,8 +134,8 @@ fn KeysOf(comptime AeadCtx: type) type {
         /// the AES-GCM schedule and GHASH tables here instead of rebuilding them
         /// for every packet.
         aead_ctx: AeadCtx,
-        /// Cached AES schedule for header-protection sampling.
-        hp_ctx: crypto.core.aes.AesEncryptCtx(Aes128),
+        /// Cached AES header-protection state. ChaCha20 reads `hp` instead.
+        hp_ctx: HpContext,
 
         pub fn keyBytes(self: *const Self) []const u8 {
             return self.key[0..self.suite.keyLength()];
@@ -128,6 +151,7 @@ fn KeysOf(comptime AeadCtx: type) type {
             } else {
                 self.aead_ctx.deinit();
             }
+            deinitHpContext(&self.hp_ctx);
             crypto.secureZero(u8, mem.asBytes(self));
             self.* = undefined;
         }
@@ -147,6 +171,25 @@ const RawMaterial = struct {
     hp: [32]u8,
 };
 
+fn initHpContext(key: [16]u8) HpContext {
+    if (comptime runtime_aes) {
+        if (backend.aes.Aes128EncryptContext.init(&key)) |hardware| {
+            return .{ .hardware = hardware };
+        }
+        return .{ .software = Aes128.initEnc(key) };
+    }
+    return Aes128.initEnc(key);
+}
+
+fn deinitHpContext(ctx: *HpContext) void {
+    if (comptime runtime_aes) {
+        switch (ctx.*) {
+            .software => {},
+            .hardware => |*hardware| hardware.deinit(),
+        }
+    }
+}
+
 fn initKeysOf(comptime K: type, suite: Suite, raw: RawMaterial) K {
     var out: K = .{
         .suite = suite,
@@ -154,7 +197,7 @@ fn initKeysOf(comptime K: type, suite: Suite, raw: RawMaterial) K {
         .iv = raw.iv,
         .hp = raw.hp,
         .aead_ctx = undefined,
-        .hp_ctx = Aes128.initEnc(raw.hp[0..16].*),
+        .hp_ctx = initHpContext(raw.hp[0..16].*),
     };
     if (K == Keys) {
         backend.aead.initInto(&out.aead_ctx, backendSuite(suite), out.keyBytes()) catch unreachable;
@@ -335,7 +378,14 @@ fn maskImpl(keys: anytype, sample: [sample_length]u8) [mask_length]u8 {
                 @memcpy(&out, block[0..mask_length]);
             } else {
                 var block: [16]u8 = undefined;
-                keys.hp_ctx.encrypt(&block, &sample);
+                if (comptime runtime_aes) {
+                    switch (keys.hp_ctx) {
+                        .software => |*software| software.encrypt(&block, &sample),
+                        .hardware => |*hardware| hardware.encrypt(&block, &sample),
+                    }
+                } else {
+                    keys.hp_ctx.encrypt(&block, &sample);
+                }
                 @memcpy(&out, block[0..mask_length]);
             }
         },
@@ -1117,13 +1167,58 @@ test "RFC 9001 §5.3, a flipped tag fails to verify" {
 
 test "RFC 9001 §6.1 and RFC 9369 §3.3.2, key update rotates key and iv while keeping hp" {
     const secret: [secret_length]u8 = @splat(0x5a);
-    const v1_init = try deriveKeys(&secret, .aes_128_gcm, .v1);
+    var v1_init = try deriveKeys(&secret, .aes_128_gcm, .v1);
+    defer v1_init.deinit();
     const v1_next_secret = updateSecret(secret, .v1);
-    const v1_next = updateKeys(v1_next_secret, v1_init.hp, .aes_128_gcm, .v1);
+    var v1_next = updateKeys(v1_next_secret, v1_init.hp, .aes_128_gcm, .v1);
+    defer v1_next.deinit();
 
     try testing.expect(!mem.eql(u8, &v1_init.key, &v1_next.key));
     try testing.expect(!mem.eql(u8, &v1_init.iv, &v1_next.iv));
     try testing.expectEqualSlices(u8, &v1_init.hp, &v1_next.hp);
+
+    var send_init = try deriveSendKeys(&secret, .aes_128_gcm, .v1);
+    defer send_init.deinit();
+    var receive_init = try deriveReceiveKeys(&secret, .aes_128_gcm, .v1);
+    defer receive_init.deinit();
+    var send_next = updateSendKeys(v1_next_secret, send_init.hp, .aes_128_gcm, .v1);
+    defer send_next.deinit();
+    var receive_next = updateReceiveKeys(v1_next_secret, receive_init.hp, .aes_128_gcm, .v1);
+    defer receive_next.deinit();
+
+    try testing.expectEqualSlices(u8, &send_init.hp, &send_next.hp);
+    try testing.expectEqualSlices(u8, &receive_init.hp, &receive_next.hp);
+
+    // §5.4.3: every cached key type and updated generation matches std.
+    const sample = [_]u8{
+        0xd1, 0xb1, 0xc9, 0x8d, 0xd7, 0x68, 0x9f, 0xb8,
+        0xec, 0x11, 0xd2, 0x42, 0xb1, 0x23, 0xdc, 0x9b,
+    };
+    const reference = Aes128.initEnc(v1_init.hp[0..16].*);
+    var block: [16]u8 = undefined;
+    reference.encrypt(&block, &sample);
+    const expected: [mask_length]u8 = block[0..mask_length].*;
+    const masks = .{
+        maskImpl(&v1_init, sample),
+        maskImpl(&v1_next, sample),
+        maskImpl(&send_init, sample),
+        maskImpl(&send_next, sample),
+        maskImpl(&receive_init, sample),
+        maskImpl(&receive_next, sample),
+    };
+    inline for (masks) |actual| {
+        try testing.expectEqualSlices(u8, &expected, &actual);
+    }
+
+    if (comptime runtime_aes) {
+        // Force the union's software arm on hardware that selected native AES.
+        var fallback = try deriveKeys(&secret, .aes_128_gcm, .v1);
+        defer fallback.deinit();
+        deinitHpContext(&fallback.hp_ctx);
+        fallback.hp_ctx = .{ .software = Aes128.initEnc(fallback.hp[0..16].*) };
+        const actual = maskImpl(&fallback, sample);
+        try testing.expectEqualSlices(u8, &expected, &actual);
+    }
 
     // QUIC v2 uses "quicv2 ku", producing a distinct next secret from v1.
     const v2_next_secret = updateSecret(secret, .v2);
