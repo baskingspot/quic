@@ -3990,6 +3990,41 @@ test "Driver: pull-mode close queues CONNECTION_CLOSE for pollTransmit and enfor
     try testing.expectEqual(error.ConnectionClosed, pair.server_driver.failure);
 }
 
+test "Driver: mid-handshake close sends a padded transport Initial close" {
+    const pair = &test_pair;
+    pair.* = .{};
+    pair.server_confirmed = false;
+    const t0: Duration = 1_100_000_000;
+    try pair.init(5_000, 2, t0);
+    pair.client_stub.outbox = &.{.{ .level = .initial, .bytes = "ClientHello" }};
+    pair.client_stub.outbox_at = 0;
+    pair.client_stub.app_secrets = null;
+    pair.server_stub.app_secrets = null;
+
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    const first = (try pair.client_driver.pollTransmit(t0, &out, &sc)) orelse return error.TestUnexpectedResult;
+    try testing.expect(packet.isInitial(out[0..first.len]));
+    pair.server_driver.feed(t0, TestPair.client_addr, out[0..first.len], &sc);
+    try testing.expectEqual(Phase.handshaking, pair.server_driver.phase);
+
+    // The client closes before it receives the server's first response, so
+    // Initial is still its highest packet number space with keys.
+    pair.client_driver.close(0x100);
+    const tx = (try pair.client_driver.pollTransmit(t0, &out, &sc)) orelse return error.TestUnexpectedResult;
+    try testing.expect(tx.len >= Conn.min_initial_datagram);
+    try testing.expect(packet.isInitial(out[0..tx.len]));
+
+    pair.server_driver.feed(t0, TestPair.client_addr, out[0..tx.len], &sc);
+    try testing.expectEqual(Phase.closed, pair.server_driver.phase);
+    try testing.expectEqual(error.ConnectionClosed, pair.server_driver.failure);
+    const received = sc.frames[0].connection_close;
+    try testing.expect(!received.application);
+    try testing.expectEqual(error_code.Transport.application_error.toInt(), received.error_code);
+    try testing.expectEqual(@as(?u64, 0), received.frame_type);
+    try testing.expectEqualStrings("", received.reason);
+}
+
 // RFC 9000 §4.6 — opening a stream before establishment or without peer credit
 // returns a retryable error rather than blocking, and succeeds once credit lands.
 test "Driver: non-blocking tryOpenStream before established and without peer credit" {

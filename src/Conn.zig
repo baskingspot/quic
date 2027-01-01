@@ -5111,7 +5111,8 @@ pub const Close = struct {
 /// `max_payload` is the most payload bytes the packet may carry. A cap that
 /// cannot hold the frame sends nothing and leaves the connection open, which is
 /// what §8.1 asks of an unvalidated server: no packet may exceed the budget, not
-/// even this one.
+/// even this one. A client Initial close is padded to §14.1's datagram floor,
+/// so its cap and buffers must hold that padded payload too.
 ///
 /// Build a stateless Initial `CONNECTION_CLOSE` packet (RFC 9000 §10.2.2)
 /// rejecting an unaccepted client Initial datagram (for example when a server
@@ -5207,12 +5208,20 @@ pub fn close(
     // Refused by name before anything is sealed when no space has keys yet.
     if (self.spaceMaybe(id) == null) return error.NoKeys;
 
+    // §10.2.3: before the application space exists, an application error is a
+    // transport APPLICATION_ERROR with no triggering frame type or reason. The
+    // application's code and diagnostic text must not escape in a 0x1d frame.
+    const application = args.application and id == .app;
+    const convert_application = args.application and id != .app;
     var writer: Writer = .init(frames);
     try frame.write(&writer, .{ .connection_close = .{
-        .application = args.application,
-        .error_code = args.error_code,
-        .frame_type = if (args.application) null else args.frame_type,
-        .reason = args.reason,
+        .application = application,
+        .error_code = if (convert_application)
+            error_code.Transport.application_error.toInt()
+        else
+            args.error_code,
+        .frame_type = if (application) null else if (convert_application) 0 else args.frame_type,
+        .reason = if (convert_application) "" else args.reason,
     } });
 
     // §13.2.1 and §7.1 of RFC 9002: acknowledgments, PADDING, and
@@ -5223,9 +5232,23 @@ pub fn close(
     // for the caller to end either way. A peer that cannot be reached is not
     // made reachable by one more packet, and its idle timeout is what ends the
     // connection.
-    if (writer.written().len > max_payload) return null;
+    var payload = writer.written();
+    if (payload.len > max_payload) return null;
 
-    const total = try self.sealFrames(id, writer.written(), out, .{
+    // §14.1: a datagram carrying a client Initial reaches 1200 bytes, including
+    // one whose only meaningful frame is CONNECTION_CLOSE. Servers have no such
+    // padding obligation, and Handshake packets are not Initials.
+    if (id == .initial and self.role == .client) {
+        const padded = try self.paddedInitialPayload(@intCast(payload.len));
+        if (padded > max_payload or padded > self.payloadRoom(id, out)) return null;
+        if (padded > payload.len) {
+            if (padded > frames.len) return error.NoSpace;
+            @memset(frames[payload.len..padded], 0);
+            payload = frames[0..padded];
+        }
+    }
+
+    const total = try self.sealFrames(id, payload, out, .{
         .now = now,
         .ack_eliciting = false,
         .in_flight = false,
@@ -12354,10 +12377,10 @@ test "RFC 9000 §10.2.1, a close is written once and nothing is processed after 
     var lost: [8]Recovery.SentPacket = undefined;
     var report: Recovery.Events = .init(&acked, &lost);
     var stream_events: [16]StreamEvent = undefined;
-    var datagram: [512]u8 = undefined;
+    var datagram: [1400]u8 = undefined;
     var plaintext: [1400]u8 = undefined;
     var frames: [8]frame.Frame = undefined;
-    var scratch: [64]u8 = undefined;
+    var scratch: [1400]u8 = undefined;
 
     // A packet built before the close, for the "nothing is processed" check
     // below: unprotecting mutates a datagram in place, so each feed needs its own
@@ -12448,6 +12471,145 @@ test "RFC 9000 §10.2.1, a close is written once and nothing is processed after 
     try testing.expectError(error.Closed, client.writeHandshake(&scratch, &datagram, @intCast(datagram.len), 0));
 }
 
+test "RFC 9000 §10.2.3 and §14.1, a client Initial close is a padded transport close" {
+    const dcid = [_]u8{ 0x90, 0x91 };
+    var client_loss: LossTables = .{};
+    var client: Conn = .init(.{
+        .role = .client,
+        .loss = client_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &.{0x92},
+    });
+    var server_loss: LossTables = .{};
+    var server: Conn = .init(.{
+        .role = .server,
+        .loss = server_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &.{0x92},
+        .source_connection_id = &dcid,
+    });
+
+    var acked: [8]Recovery.SentPacket = undefined;
+    var lost: [8]Recovery.SentPacket = undefined;
+    var report: Recovery.Events = .init(&acked, &lost);
+    var stream_events: [16]StreamEvent = undefined;
+    var datagram: [1400]u8 = undefined;
+    var plaintext: [1400]u8 = undefined;
+    var frames: [8]frame.Frame = undefined;
+    var scratch: [1400]u8 = undefined;
+
+    const length = (try client.close(.{
+        .application = true,
+        .error_code = 0x100,
+        .frame_type = 0,
+        .reason = "app secret",
+    }, &scratch, &datagram, @intCast(datagram.len), 0)).?;
+    try testing.expect(length >= min_initial_datagram);
+    try testing.expect(packet.isInitial(datagram[0..length]));
+
+    const opened = try server.feed(datagram[0..length], &plaintext, &frames, &stream_events, &report, 0);
+    try testing.expectEqual(.initial, opened.space);
+    try testing.expectEqual(@as(usize, 1), opened.frames.len);
+    const received = opened.frames[0].connection_close;
+    try testing.expect(!received.application);
+    try testing.expectEqual(error_code.Transport.application_error.toInt(), received.error_code);
+    try testing.expectEqual(@as(?u64, 0), received.frame_type);
+    try testing.expectEqualStrings("", received.reason);
+}
+
+test "RFC 9000 §10.2.3, Handshake and server Initial closes convert application errors" {
+    const dcid = [_]u8{ 0x93, 0x94 };
+    const client_secret: [protection.secret_length]u8 = @splat(0x43);
+    const server_secret: [protection.secret_length]u8 = @splat(0x44);
+    var acked: [8]Recovery.SentPacket = undefined;
+    var lost: [8]Recovery.SentPacket = undefined;
+    var report: Recovery.Events = .init(&acked, &lost);
+    var stream_events: [16]StreamEvent = undefined;
+    var datagram: [1400]u8 = undefined;
+    var plaintext: [1400]u8 = undefined;
+    var frames: [8]frame.Frame = undefined;
+    var scratch: [1400]u8 = undefined;
+
+    var client_loss: LossTables = .{};
+    var client: Conn = .init(.{
+        .role = .client,
+        .loss = client_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &.{0x95},
+    });
+    var server_loss: LossTables = .{};
+    var server: Conn = .init(.{
+        .role = .server,
+        .loss = server_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &.{0x95},
+        .source_connection_id = &dcid,
+    });
+    installHandshake(&client, &server, client_secret, server_secret);
+
+    const handshake_length = (try client.close(.{
+        .application = true,
+        .error_code = 0x100,
+        .frame_type = 0,
+        .reason = "app secret",
+    }, &scratch, &datagram, @intCast(datagram.len), 0)).?;
+    try testing.expect(handshake_length < min_initial_datagram);
+    const handshake_opened = try server.feed(
+        datagram[0..handshake_length],
+        &plaintext,
+        &frames,
+        &stream_events,
+        &report,
+        0,
+    );
+    try testing.expectEqual(.handshake, handshake_opened.space);
+    const handshake_close = handshake_opened.frames[0].connection_close;
+    try testing.expect(!handshake_close.application);
+    try testing.expectEqual(error_code.Transport.application_error.toInt(), handshake_close.error_code);
+    try testing.expectEqual(@as(?u64, 0), handshake_close.frame_type);
+    try testing.expectEqualStrings("", handshake_close.reason);
+
+    var initial_server_loss: LossTables = .{};
+    var initial_server: Conn = .init(.{
+        .role = .server,
+        .loss = initial_server_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &.{0x95},
+        .source_connection_id = &dcid,
+    });
+    var initial_client_loss: LossTables = .{};
+    var initial_client: Conn = .init(.{
+        .role = .client,
+        .loss = initial_client_loss.value(),
+        .original_destination_connection_id = &dcid,
+        .destination_connection_id = &dcid,
+        .source_connection_id = &.{0x95},
+    });
+    const initial_length = (try initial_server.close(.{
+        .application = true,
+        .error_code = 0x100,
+        .frame_type = 0,
+        .reason = "app secret",
+    }, &scratch, &datagram, @intCast(datagram.len), 0)).?;
+    try testing.expect(initial_length < min_initial_datagram);
+    const initial_opened = try initial_client.feed(
+        datagram[0..initial_length],
+        &plaintext,
+        &frames,
+        &stream_events,
+        &report,
+        0,
+    );
+    try testing.expectEqual(.initial, initial_opened.space);
+    const initial_close = initial_opened.frames[0].connection_close;
+    try testing.expect(!initial_close.application);
+    try testing.expectEqual(error_code.Transport.application_error.toInt(), initial_close.error_code);
+    try testing.expectEqual(@as(?u64, 0), initial_close.frame_type);
+    try testing.expectEqualStrings("", initial_close.reason);
+}
+
 test "RFC 9000 §19.19, an application close carries the application's code" {
     const dcid = [_]u8{0x8e};
     var client_loss: LossTables = .{};
@@ -12482,7 +12644,7 @@ test "RFC 9000 §19.19, an application close carries the application's code" {
     // 1-RTT keys exist, so the close goes there and the peer reads it in the
     // application space (§10.2.1).
     const length = (try client.close(
-        .{ .application = true, .error_code = 0x42, .frame_type = 0, .reason = "" },
+        .{ .application = true, .error_code = 0x100, .frame_type = 0, .reason = "app secret" },
         &scratch,
         &datagram,
         @intCast(datagram.len),
@@ -12492,9 +12654,10 @@ test "RFC 9000 §19.19, an application close carries the application's code" {
     try testing.expectEqual(.app, opened.space);
     const received = opened.frames[0].connection_close;
     try testing.expect(received.application);
-    try testing.expectEqual(@as(u64, 0x42), received.error_code);
+    try testing.expectEqual(@as(u64, 0x100), received.error_code);
     // §19.19: an application close has no frame type field at all.
     try testing.expectEqual(@as(?u64, null), received.frame_type);
+    try testing.expectEqualStrings("app secret", received.reason);
     try testing.expectEqual(State.draining, server.state);
 }
 
