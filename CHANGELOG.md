@@ -1187,6 +1187,12 @@ All notable changes to quic are recorded here. The format follows
 
 ### Fixed
 
+- `Conn.close` now converts application closes (`0x1d`) sent in Initial or
+  Handshake packets to transport `CONNECTION_CLOSE` (`0x1c`) with
+  `APPLICATION_ERROR` (`0x0c`), frame type `0`, and an empty reason phrase
+  (RFC 9000 §10.2.3), and pads client Initial close datagrams to the 1,200-byte
+  minimum (RFC 9000 §14.1) so servers accept mid-handshake closes instead of
+  dropping them.
 - A server no longer decrypts, processes, or acknowledges incoming 1-RTT
   packets before its TLS handshake completes (RFC 9001 §5.7). Early application
   packets drop without changing receive state. A packet coalesced behind the
