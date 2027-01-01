@@ -1008,6 +1008,10 @@ All notable changes to quic are recorded here. The format follows
 - `Conn.close` seals a CONNECTION_CLOSE (§19.19) in the highest-numbered space
   that has keys, a transport code (§20.1) or the application's own, with the
   optional diagnostic reason, and puts the connection in the closing state.
+  Application closes (`0x1d`) sealed before 1-RTT keys exist are converted to
+  transport `CONNECTION_CLOSE` (`0x1c`) with `APPLICATION_ERROR` (`0x0c`),
+  frame type `0`, and an empty reason phrase (RFC 9000 §10.2.3), and client
+  Initial closes are padded to the 1,200-byte floor (RFC 9000 §14.1).
   `Conn.State` is `open`, `closing`, or `draining` (§10.2.1 and §10.2.2): a
   closed connection answers `error.Closed` to `feed` and to every writer except
   `close` itself, `ackOwed` is false, and a peer's CONNECTION_CLOSE comes back in
