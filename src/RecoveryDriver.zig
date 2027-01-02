@@ -45,7 +45,7 @@ pub const Fired = struct {
 };
 
 shared: *Recovery,
-/// The spaces this connection has, in whatever order the caller keeps them.
+/// A full set follows RFC 9002 Appendix A.2: Initial, Handshake, Application Data.
 /// A discarded space stays in the slice and reports no timer.
 spaces: []const *Recovery.Space,
 
@@ -144,7 +144,9 @@ pub fn poll(
 /// §6.4: a space's keys were discarded. The caller says which space; the driver
 /// forgets it and the next deadline is computed without it.
 pub fn onKeysDiscarded(self: *RecoveryDriver, space: *Recovery.Space) void {
-    _ = self;
+    // `Recovery.space` defaults to Initial outside `Conn`. In a full set,
+    // index 2 is Application Data, just as it is in `deadline`.
+    if (self.spaces.len >= 3 and self.spaces[2] == space) space.space_tag = 2;
     space.discard();
 }
 
@@ -283,6 +285,7 @@ test "RFC 9002 Appendix A.8, a due loss timer beats a probe that would fire soon
     try testing.expectEqual(@as(usize, 0), chosen.space);
 }
 
+// RFC 9002 §§6.2.2 and 6.4. Initial key discard also resets the shared PTO.
 test "RFC 9002 §6.4, discarding a space removes its timer and keeps the RTT" {
     var h: Harness = .{};
     h.init();
@@ -290,8 +293,14 @@ test "RFC 9002 §6.4, discarding a space removes its timer and keeps the RTT" {
     h.shared.rtt.onSample(0, ms(80), 0, .{});
     try h.space_a.onPacketSent(0, ms(10), true, true, 1200);
     try testing.expectEqual(@as(usize, 0), h.driver.deadline(.{}).space);
+    var events_acked: [64]Recovery.SentPacket = undefined;
+    var events_lost: [64]Recovery.SentPacket = undefined;
+    var events: Recovery.Events = .init(&events_acked, &events_lost);
+    _ = (try h.driver.poll(ms(250), .{}, .client, &events)).?;
+    try testing.expectEqual(@as(u5, 1), h.shared.pto_count);
 
     h.driver.onKeysDiscarded(&h.space_a);
+    try testing.expectEqual(@as(u5, 0), h.shared.pto_count);
     try testing.expectEqual(Recovery.TimerKind.none, h.driver.deadline(.{}).kind);
     try testing.expectEqual(@as(usize, 0), h.space_a.sent_len);
 
@@ -303,14 +312,59 @@ test "RFC 9002 §6.4, discarding a space removes its timer and keeps the RTT" {
     try testing.expectEqual(Recovery.TimerKind.probe, armed.kind);
     try testing.expectEqual(@as(usize, 1), armed.space);
 
-    // §6.4 removes the packets and the timers, not the path's estimate (A.2).
+    // §6.4 removes the packets and the timers, not the path's estimate (A.3).
     try testing.expectEqual(ms(80), h.shared.rtt.smoothed);
 
     // A poll after the discard still does nothing.
-    var events_acked: [64]Recovery.SentPacket = undefined;
-    var events_lost: [64]Recovery.SentPacket = undefined;
-    var events: Recovery.Events = .init(&events_acked, &events_lost);
     try testing.expect((try h.driver.poll(ms(1000), .{}, .client, &events)) == null);
+}
+
+// RFC 9002 §§6.2.1, 6.2.2 and A.11. HANDSHAKE_DONE can arrive without
+// an ACK for the client's Handshake flight. The first 1-RTT probe cannot
+// inherit the six timeouts from that flight.
+test "RFC 9002 §6.2.2, Handshake key discard resets PTO backoff exactly once" {
+    const ms = Recovery.ms;
+    var shared: Recovery = .init;
+    var sent: [3][8]Recovery.SentPacket = undefined;
+    var initial = shared.space(&sent[0]);
+    var handshake = shared.space(&sent[1]);
+    handshake.space_tag = 1;
+    var app = shared.space(&sent[2]);
+    const spaces = [_]*Recovery.Space{ &initial, &handshake, &app };
+    var driver: RecoveryDriver = .init(&shared, &spaces);
+    var acked: [8]Recovery.SentPacket = undefined;
+    var lost: [8]Recovery.SentPacket = undefined;
+    var events: Recovery.Events = .init(&acked, &lost);
+    const pending: Options = .{ .peer_address_validated = false };
+    const confirmed: Options = .{ .handshake_confirmed = true, .max_ack_delay = ms(25) };
+
+    shared.rtt.onSample(ms(1), ms(1), 0, pending);
+    const path_rtt = shared.rtt;
+    initial.discard();
+    var now = ms(1);
+    try handshake.onPacketSent(0, now, true, true, 60);
+    for (1..7) |number| {
+        now = driver.deadline(pending).at;
+        const fired = (try driver.poll(now, pending, .client, &events)).?;
+        try testing.expectEqual(@as(usize, 1), fired.space);
+        try handshake.onPacketSent(number, now, true, true, 60);
+    }
+    try testing.expectEqual(@as(u5, 6), shared.pto_count);
+    try app.onPacketSent(0, now, true, true, 46);
+    driver.onKeysDiscarded(&handshake);
+    try testing.expectEqual(path_rtt, shared.rtt);
+
+    // 1 ms RTT + 4 × 0.5 ms variance + 25 ms ACK delay, not 64 × 28 ms.
+    const first = driver.deadline(confirmed);
+    try testing.expectEqual(Deadline{ .kind = .probe, .space = 2, .at = now + ms(28) }, first);
+    _ = (try driver.poll(first.at, confirmed, .client, &events)).?;
+    try app.onPacketSent(1, first.at, true, true, 46);
+    handshake.discard();
+    try testing.expectEqual(first.at + ms(56), driver.deadline(confirmed).at);
+
+    // Application Data is not one of the two spaces in Appendix A.11.
+    driver.onKeysDiscarded(&app);
+    try testing.expectEqual(@as(u5, 1), shared.pto_count);
 }
 
 // RFC 9002 Appendix A.8 — empty/uninstalled spaces never steal PTO from spaces

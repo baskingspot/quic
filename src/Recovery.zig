@@ -1,14 +1,12 @@
 //! Loss detection and round-trip estimation, RFC 9002 §5 and §6.
 //!
 //! Two levels of state, because the RFC has two: `Recovery` holds what belongs
-//! to the connection, and `Space` holds what belongs to one packet number sp.
+//! to the connection, and `Space` holds what belongs to one packet number space.
 //!
-//! - The RTT estimator is a property of the path, not of a space: Appendix A.2
-//!   lists `latest_rtt`, `smoothed_rtt` and `rttvar` as connection variables.
-//!   It lives in `Recovery`.
-//! - `pto_count` is also connection-wide. A.8 doubles the timeout on every
-//!   expiry and says the exponential increase "occurs across all spaces", so two
-//!   spaces sharing a connection share one backoff, not two.
+//! - The RTT estimator belongs to the path (§5, Appendix A.3).
+//! - All spaces share one `pto_count`. Each probe timeout doubles the PTO
+//!   period (§6.2.1). Initial and Handshake key discard resets the backoff
+//!   (§6.2.2, Appendix A.11).
 //! - Sent packets, `largest_acked`, the time threshold and the time of the last
 //!   ack-eliciting packet are per space (A.1, A.8).
 //!
@@ -16,8 +14,8 @@
 //! supplies at `Recovery.space`, so the capacity is the connection's decision
 //! and a full table is an error the caller sees, not a packet silently forgotten.
 //!
-//! The order of operations follows the pseudocode in Appendix A, which is the
-//! normative form: A.7 for an acknowledgment, A.8 for the timer, A.9 for a
+//! The order of operations follows the example in Appendix A:
+//! A.7 for an acknowledgment, A.8 for the timer, A.9 for a
 //! timeout, A.10 for the loss set. Where §5.3 lists the smoothed-RTT update
 //! before the variance update and A.7 lists it after, this follows A.7, so the
 //! variance is computed from the previous smoothed RTT. That is also what
@@ -378,10 +376,11 @@ pub fn persistentPeriod(rtt: *const Rtt, max_ack_delay: Duration) Duration {
 }
 
 /// The connection-wide half of loss recovery: everything the RFC measures per
-/// path rather than per packet number space (A.2, A.8).
+/// path rather than per packet number space (A.3, A.8).
 rtt: Rtt,
-/// §6.2.1: doubles the PTO period on each timeout, across every space, and
-/// resets on an acknowledgment that validates the peer's address.
+/// A probe timeout increments this count across all spaces (§6.2.1).
+/// An ACK after address validation or the discard of Initial or Handshake
+/// keys resets it (§§6.2.1, 6.2.2).
 pto_count: u5,
 /// Recently declared-lost Handshake/1-RTT packet ranges for spurious-loss detection.
 lost_history: [lost_history_capacity]LostRange,
@@ -507,6 +506,7 @@ pub fn resolveSpuriousHandshake(self: *Recovery, events: *Events) void {
 }
 
 /// A per-space loss detector over caller-owned sent-packet storage.
+/// `space_tag` defaults to Initial. `Conn` sets it for each space.
 ///
 /// `sent` must outlive the space. Size it for the connection: a packet that
 /// cannot be recorded is a packet whose frames are never retransmitted, so
@@ -564,7 +564,8 @@ pub const Space = struct {
     /// Enabled on Handshake and 1-RTT spaces to detect spurious losses and
     /// adapt reordering thresholds (RFC 9002 §6.1.1).
     adapt_reordering: bool,
-    /// Identifies which packet-number space owns recorded lost entries.
+    /// Packet number space for loss records and key discard (Appendix A.2):
+    /// 0 for Initial, 1 for Handshake, 2 for Application Data.
     space_tag: u8,
 
     pub fn rtt(self: *const Space) *const Rtt {
@@ -1061,10 +1062,13 @@ pub const Space = struct {
         if (packet.time_sent - self.run_start > period) events.persistent_congestion = true;
     }
 
-    /// §6.4: when the keys for this space are discarded, its sent packets, its
-    /// loss timer, and its claim on the next PTO go with them. The connection's
-    /// RTT estimate does not: it belongs to the path (A.2).
+    /// §6.4: discard the sent packets and loss timer, but keep the path RTT.
     pub fn discard(self: *Space) void {
+        // §6.2.2 and Appendix A.11: only the first discard of Initial or
+        // Handshake keys marks progress. A repeat must not erase a later PTO.
+        if (self.discarded) return;
+        if (self.space_tag < 2) self.shared.pto_count = 0;
+
         self.sent_head = 0;
         self.sent_len = 0;
         self.ack_eliciting_in_flight = 0;
