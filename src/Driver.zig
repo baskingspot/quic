@@ -1510,9 +1510,10 @@ fn hasCongestionControlledWork(self: *const Driver, cc_cap: u32) bool {
     const stream_cap = self.streamPayloadCap();
     if (stream_cap > 0) {
         const credit = self.conn.send_window.available();
-        for (self.conn.stream_table.iterator()) |slot| {
-            const send = slot.send orelse continue;
-            const seg = send.peekSegment(1) orelse continue;
+        var pending = self.conn.stream_table.pending(.send, 0);
+        while (pending.next()) |slot| {
+            const send = slot.send.?;
+            const seg = send.peekSegment(1) orelse unreachable;
             const overhead = streamFrameOverhead(slot.id, seg.offset);
             if (stream_cap <= overhead) continue;
             if (seg.retransmit or seg.data.len == 0 or credit > 0) {
@@ -2027,16 +2028,10 @@ fn checkPacerReady(
 /// cursor so a busy connection answers at the first stream it asks.
 fn hasStreamOffer(self: *const Driver, out_len: usize) bool {
     if (!self.sentHasRoom(.app)) return false;
-    const active = self.conn.stream_table.iterator();
-    if (active.len == 0) return false;
     const credit = self.conn.send_window.available();
-    const start = self.send_rr_cursor % active.len;
-    for (0..active.len) |step| {
-        const slot = &active[(start + step) % active.len];
-        const send = slot.send orelse continue;
-        if (send.sent == send.written and send.lost_len == 0 and
-            !send.fin_lost and send.final_size == null) continue;
-        const seg = send.peekSegment(@intCast(out_len)) orelse continue;
+    var pending = self.conn.stream_table.pending(.send, self.send_rr_cursor);
+    while (pending.next()) |slot| {
+        const seg = slot.send.?.peekSegment(@intCast(out_len)) orelse unreachable;
         if (seg.retransmit or seg.data.len == 0 or credit > 0) return true;
     }
     return false;
@@ -2153,9 +2148,9 @@ fn pollAppStreamProbe(
     //    skipping new-data offers that are blocked on zero connection credit.
     const credit = self.conn.send_window.available();
     var count: usize = 0;
-    for (self.conn.stream_table.iterator()) |slot| {
-        const send = slot.send orelse continue;
-        const seg = send.peekSegment(@intCast(out.len)) orelse continue;
+    var pending = self.conn.stream_table.pending(.send, 0);
+    while (pending.next()) |slot| {
+        const seg = slot.send.?.peekSegment(@intCast(out.len)) orelse unreachable;
         if (!seg.retransmit and seg.data.len > 0 and credit == 0) continue;
         if (count >= scratch.offers.len) break;
         scratch.offers[count] = .{ .stream_id = slot.id, .length = @intCast(out.len) };
@@ -2279,17 +2274,15 @@ fn pollStreamPacket(
     //   `written - acked <= effective_max_datagram` ahead of bulk streams),
     //   with lightweight aging (`interactive_aging_limit`) so saturated
     //   interactive traffic cannot 100% starve waiting bulk streams.
-    const active = self.conn.stream_table.iterator();
-    if (active.len == 0) return null;
     const credit = self.conn.send_window.available();
     const wanted = @min(scratch.offers.len, Conn.stream_frames_per_packet * 2);
-    const start = self.send_rr_cursor % active.len;
     const aged_out = self.interactive_streak >= interactive_aging_limit;
     var best_rank: u16 = math.maxInt(u16);
     var bulk_waiting_at_best_prio = false;
     var best_is_interactive = false;
     var count: usize = 0;
 
+    const active = self.conn.stream_table.iterator();
     if (active.len == 1) {
         const slot = &active[0];
         const send = slot.send orelse return null;
@@ -2298,12 +2291,10 @@ fn pollStreamPacket(
         scratch.offers[0] = .{ .stream_id = slot.id, .length = @intCast(out.len) };
         count = 1;
     } else {
-        for (0..active.len) |step| {
-            const slot = &active[(start + step) % active.len];
-            const send = slot.send orelse continue;
-            if (send.sent == send.written and send.lost_len == 0 and
-                !send.fin_lost and send.final_size == null) continue;
-            const seg = send.peekSegment(@intCast(out.len)) orelse continue;
+        var pending = self.conn.stream_table.pending(.send, self.send_rr_cursor);
+        while (pending.next()) |slot| {
+            const send = slot.send.?;
+            const seg = send.peekSegment(@intCast(out.len)) orelse unreachable;
             if (!seg.retransmit and seg.data.len > 0 and credit == 0) continue;
 
             const entry: *const Conn.Stream = @fieldParentPtr("send", send);
@@ -2353,8 +2344,7 @@ fn pollStreamPacket(
     // in offer order, so that is the last frame's stream.
     assert(pkt.frames.len > 0);
     const last = self.conn.stream_table.get(pkt.frames[pkt.frames.len - 1].stream_id).?;
-    const last_index = (@intFromPtr(last) - @intFromPtr(active.ptr)) / @sizeOf(StreamTable.Slot);
-    self.send_rr_cursor = last_index + 1;
+    self.send_rr_cursor = self.conn.stream_table.indexOf(last) + 1;
     return pkt.length;
 }
 

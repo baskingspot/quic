@@ -85,6 +85,10 @@ pending_len: usize,
 /// Optional connection-wide shared overflow pool attached by `Conn`.
 range_pool: ?*RangePool,
 overflow_head: u16,
+/// The connection's receive credit candidates and cumulative read count.
+credit: ?*std.bit_set.Integer(64),
+credit_bit: u6,
+consumed: ?*u64,
 /// The flow-control charge: the highest data end, or the final size once
 /// FIN or RESET_STREAM declares it, even if some bytes never arrive.
 highest: u64,
@@ -120,6 +124,9 @@ pub fn init(id: u64, buffer: []u8, limit: u64) ReceiveStream {
         .pending_len = 0,
         .range_pool = null,
         .overflow_head = RangePool.none,
+        .credit = null,
+        .credit_bit = 0,
+        .consumed = null,
         .highest = 0,
         .limit = limit,
         .window_size = limit,
@@ -149,6 +156,30 @@ pub fn attachPool(self: *ReceiveStream, pool: *RangePool) void {
 /// Return any overflow nodes held by this stream back to the shared pool.
 pub fn releasePool(self: *ReceiveStream) void {
     RangePool.release(self.range_pool, &self.overflow_head, &self.pending_len);
+}
+
+/// Track the quarter-window threshold. The target still depends on the RTT
+/// at send time. Loss of an earlier limit is a separate reason to send.
+pub fn track(self: *ReceiveStream, word: *std.bit_set.Integer(64), bit: u6, consumed: *u64) void {
+    self.credit = word;
+    self.credit_bit = bit;
+    self.consumed = consumed;
+    self.refreshCredit();
+}
+
+fn refreshCredit(self: *const ReceiveStream) void {
+    const word = self.credit orelse return;
+    // At windows below four bytes, the quarter rounds to zero. Keep a
+    // candidate only if a larger target is possible, even with autotuning.
+    const can_grow = self.window_size > 0 and self.read_offset + self.max_window > self.limit;
+    word.setValue(self.credit_bit, self.state == .recv and can_grow and
+        updateDue(self.limit, self.read_offset, self.window_size));
+}
+
+fn consume(self: *ReceiveStream, n: usize) void {
+    self.read_offset += n;
+    if (self.consumed) |total| total.* += n;
+    self.refreshCredit();
 }
 
 /// Bytes the application may read now.
@@ -221,6 +252,7 @@ pub fn commitMaxStreamData(self: *ReceiveStream, limit: u64, now: u64) void {
     self.limit = limit;
     self.window_size = @min(limit - self.read_offset, self.max_window);
     self.last_update = now;
+    self.refreshCredit();
 }
 
 /// Whether receive flow-control autotuning wants a larger ring buffer than
@@ -281,6 +313,7 @@ pub fn resize(self: *ReceiveStream, new_buf: []u8) error{NoSpace}![]u8 {
     self.max_window = new_buf.len;
     self.window_size = @min(self.window_size, self.max_window);
     self.window_capped = false;
+    self.refreshCredit();
     return old;
 }
 
@@ -353,7 +386,10 @@ pub fn onData(self: *ReceiveStream, offset: u64, data: []const u8, fin: bool) Er
     if (data.len > 0 or fin) self.highest = @max(self.highest, end);
 
     if (fin and self.final_size == null) self.final_size = end;
-    if (fin and self.state == .recv) self.state = .size_known;
+    if (fin and self.state == .recv) {
+        self.state = .size_known;
+        self.refreshCredit();
+    }
     if (self.final_size) |size| {
         if (self.contiguous_end >= size) {
             switch (self.state) {
@@ -391,6 +427,7 @@ pub fn onReset(self: *ReceiveStream, error_code: u64, final_size: u64) Error!voi
     self.final_size = final_size;
     self.reset_code = error_code;
     self.state = .reset_recvd;
+    self.refreshCredit();
 }
 
 /// §3.5: the application is no longer interested. Returns the error code to put
@@ -436,9 +473,9 @@ pub fn advanceInOrderDirect(self: *ReceiveStream, n: usize) void {
     const count: u64 = @intCast(n);
     const end = self.read_offset + count;
     assert(end <= self.limit);
-    self.read_offset = end;
     self.contiguous_end = end;
     self.highest = @max(self.highest, end);
+    self.consume(n);
 }
 
 /// Advance the read offset after consuming `n` bytes borrowed from
@@ -446,7 +483,7 @@ pub fn advanceInOrderDirect(self: *ReceiveStream, n: usize) void {
 pub fn advanceRead(self: *ReceiveStream, n: usize) Error!void {
     if (self.state == .reset_recvd or self.state == .reset_read) return error.StreamState;
     assert(n <= self.readable());
-    self.read_offset += n;
+    self.consume(n);
     self.settleRead();
 }
 
@@ -465,7 +502,7 @@ pub fn readInto(self: *ReceiveStream, dest: []u8) Error!usize {
     if (first < count) {
         @memcpy(dest[first..count], self.buffer[0 .. count - first]);
     }
-    self.read_offset += count;
+    self.consume(count);
     self.settleRead();
     return count;
 }

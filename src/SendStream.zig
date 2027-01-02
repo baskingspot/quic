@@ -100,6 +100,9 @@ pending_len: usize,
 /// Optional connection-wide shared overflow pool attached by `Conn`.
 range_pool: ?*RangePool,
 overflow_head: u16,
+/// The connection's send candidates. Standalone streams have no index.
+sendable: ?*std.bit_set.Integer(64),
+sendable_bit: u6,
 /// §4.1: the peer's limit for this stream, in absolute bytes.
 limit: u64,
 /// Set by `finish`, which is what makes the last byte carry FIN.
@@ -132,6 +135,8 @@ pub fn init(id: u64, buffer: []u8, limit: u64) SendStream {
         .pending_len = 0,
         .range_pool = null,
         .overflow_head = RangePool.none,
+        .sendable = null,
+        .sendable_bit = 0,
         .limit = limit,
         .final_size = null,
         .reset_code = null,
@@ -153,6 +158,18 @@ pub fn attachPool(self: *SendStream, pool: *RangePool) void {
 /// Return any overflow nodes held by this stream back to the shared pool.
 pub fn releasePool(self: *SendStream) void {
     RangePool.release(self.range_pool, &self.overflow_head, &self.pending_len);
+}
+
+/// Track changes at the stream itself: callers can write without a Driver.
+pub fn track(self: *SendStream, word: *std.bit_set.Integer(64), bit: u6) void {
+    self.sendable = word;
+    self.sendable_bit = bit;
+    self.refreshSendable();
+}
+
+fn refreshSendable(self: *const SendStream) void {
+    const word = self.sendable orelse return;
+    word.setValue(self.sendable_bit, self.peekSegment(1) != null);
 }
 
 pub fn isTerminal(self: *const SendStream) bool {
@@ -182,6 +199,7 @@ pub fn write(self: *SendStream, bytes: []const u8) Error!void {
     @memcpy(self.buffer[start..][0..first], bytes[0..first]);
     @memcpy(self.buffer[0 .. bytes.len - first], bytes[first..]);
     self.written += bytes.len;
+    self.refreshSendable();
 }
 
 /// Borrow the longest contiguous writable byte slice directly inside the send
@@ -218,6 +236,7 @@ pub fn commitWrite(self: *SendStream, n: usize) Error!void {
     const max_contiguous = @min(space, self.buffer.len - start);
     assert(n <= max_contiguous);
     self.written += n;
+    self.refreshSendable();
 }
 
 /// Replace the backing send ring with `new_buf`, re-indexing all unacknowledged
@@ -274,6 +293,7 @@ pub fn finish(self: *SendStream) Error!void {
     if (self.reset_code != null) return error.Closed;
     if (self.isTerminal()) return error.Closed;
     self.final_size = self.written;
+    self.refreshSendable();
 }
 
 /// §3.1: abandon sending. Legal from Ready, Send, and Data Sent.
@@ -288,6 +308,7 @@ pub fn reset(self: *SendStream, error_code: u64) Error!void {
     // STREAM frames are needed."
     self.lost_len = 0;
     self.fin_lost = false;
+    self.refreshSendable();
 }
 
 /// The next run to packetize, bounded by `max_len` and by the peer's limit.
@@ -296,6 +317,7 @@ pub fn reset(self: *SendStream, error_code: u64) Error!void {
 /// prioritize retransmission over new data; then bytes that were never sent.
 pub fn nextSegment(self: *SendStream, max_len: u32) ?Segment {
     const segment = self.peekSegment(max_len) orelse return null;
+    defer self.refreshSendable();
     if (segment.retransmit) {
         self.takeLost(segment);
         return segment;
@@ -464,6 +486,7 @@ pub fn onLost(self: *SendStream, offset: u64, length: u32, fin: bool) void {
     }
     const start = @max(offset, self.acked);
     if (start < end) self.insertLost(start, end);
+    self.refreshSendable();
 }
 
 /// Merge `[start, stop)` into `ranges[0..len.*]` in ascending order, coalescing
@@ -587,7 +610,9 @@ pub fn data(self: *const SendStream, offset: u64, length: u32) Error![]const u8 
 
 /// §4.1: a MAX_STREAM_DATA frame. A limit that does not increase is ignored.
 pub fn onMaxStreamData(self: *SendStream, limit: u64) void {
-    if (limit > self.limit) self.limit = limit;
+    if (limit <= self.limit) return;
+    self.limit = limit;
+    self.refreshSendable();
 }
 
 /// §3.1: a frame the peer acknowledged, possibly out of order: its bytes, and
@@ -631,6 +656,7 @@ pub fn onAck(self: *SendStream, offset: u64, length: u32, fin: bool) Error!void 
         self.lost_len = 0;
         self.fin_lost = false;
     }
+    self.refreshSendable();
 }
 
 /// §3.1: the RESET_STREAM was acknowledged.

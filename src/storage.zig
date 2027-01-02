@@ -9,11 +9,10 @@
 //! holds no `Conn`. `config` hands back a `Conn.Config` that points into it, so
 //! from that call on it must not move, like the `Conn` built from it.
 //!
-//! Measured (Zig 0.17.1, aarch64): `Storage(.{})` is 78,912 bytes. The
-//! smallest limits the tests run a stub handshake, one stream each way, and a
-//! resend under, `.{ .streams = 1, .stream_ring = 64, .sent_packets = 4,
-//! .crypto = 64, .datagram = 1232 }`, make 12,520, of which 5,632 is the 64
-//! frames `feed` may hand back and 3,696 the three datagram buffers.
+//! On aarch64 with Zig 0.17.1, `Storage(.{})` takes 84,520 bytes.
+//! The test fixture with `.{ .streams = 1, .stream_ring = 64, .sent_packets = 4,
+//! .crypto = 64, .datagram = 1232 }` takes 16,664 bytes. The 64 frames for
+//! `feed` take 5,632 bytes and the three datagram buffers take 3,696 bytes.
 
 const std = @import("std");
 const assert = std.debug.assert;

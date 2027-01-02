@@ -62,7 +62,9 @@ All notable changes to quic are recorded here. The format follows
 - RFC 9000 §2.3 round-robin stream scheduling: `Driver` resumes each packet's
   stream scan after the last stream the previous packet served, so a backlogged
   low-ID stream no longer starves the others, and a busy connection stops
-  scanning after the first few ready streams.
+  scanning after the first few ready streams. `Conn` and `Driver` skip idle
+  streams for flow control and packet scheduling. On aarch64, the index adds
+  48 bytes to `Sizing.table_entry_bytes` (1,180 to 1,228).
 - RFC 9000 §18.2 `max_udp_payload_size` is honored: once the peer's transport
   parameters arrive, `Driver` never emits a datagram longer than the peer
   advertised (never below 1,200 bytes, never above `Storage.max_datagram`), and

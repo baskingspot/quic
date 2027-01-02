@@ -648,19 +648,21 @@ pub fn Endpoint(comptime S: type) type {
         /// `preheat = 2` to reserve both, because `pooled` is
         /// `max(preheat, connections * peer_initial)`.
         ///
-        /// With the default `preheat = 0`, one peer backlog slot, and tls's
-        /// fixture certificate (411 DER bytes), `listen` takes 411 + 20,159 of
-        /// handshake (out 5,759, peer Initial 3,201, peer Handshake 9,444,
-        /// ServerHello 1,755), then 4 * 736 = 2,944 of table, then the
-        /// 12,360-byte first arena block for the pool, plus 6 bytes of
-        /// alignment: `S.listenBytes(411)` = 35,880.
-        /// The client's `connect` takes 15,846 of handshake (out 3,201, peer
-        /// Initial 3,201, peer Handshake 9,444), 2 of alignment, and the same
-        /// table and pool: `S.connect_bytes` = 31,152. With the chain at its
-        /// 4,096-byte limit, `S.allocation_bytes` = 43,248. The largest
-        /// CertificateVerify a TLS 1.3 flight can carry is 4,627 bytes
-        /// (ML-DSA), and it is most of both those numbers. The allocator is
-        /// the endpoint's alone: give each endpoint its own.
+        /// With the default limits and the TLS fixture certificate (411 DER
+        /// bytes), `S.listenBytes(411)` is 37,848 bytes on aarch64:
+        ///
+        /// - 411 bytes for the chain
+        /// - 20,159 bytes for the handshake
+        /// - 6 bytes for alignment
+        /// - 4 × 1,228 = 4,912 bytes for the stream table
+        /// - 12,360 bytes for the first arena block
+        ///
+        /// The client needs 15,846 bytes for the handshake and 2 bytes for
+        /// alignment. The same table and pool bring `S.connect_bytes` to
+        /// 33,120 bytes. At the chain limit of 4,096 bytes, `S.allocation_bytes`
+        /// is 45,216 bytes.
+        ///
+        /// Give each endpoint its own allocator.
         pub fn listen(self: *Self, allocator: Allocator, config: Listen) ListenError!void {
             const nowhere: IpAddress = .{ .ip4 = .{ .bytes = .{ 0, 0, 0, 0 }, .port = 0 } };
             self.prepare(
@@ -1690,13 +1692,14 @@ test "SizingLimits.connections reserves four connections" {
     // crypto features, so assert only that the connection arrays scale.
     try testing.expect(@sizeOf(Endpoint(one)) > 0);
     try testing.expect(@sizeOf(Endpoint(four)) > @sizeOf(Endpoint(one)));
-    try testing.expectEqual(37656, one.listenBytes(411));
-    try testing.expectEqual(32928, one.connect_bytes);
-    try testing.expectEqual(45024, one.allocation_bytes);
+    try testing.expectEqual(1228, one.table_entry_bytes);
+    try testing.expectEqual(37848, one.listenBytes(411));
+    try testing.expectEqual(33120, one.connect_bytes);
+    try testing.expectEqual(45216, one.allocation_bytes);
 
-    try testing.expectEqual(157296, four.listenBytes(411));
-    try testing.expectEqual(139632, four.connect_bytes);
-    try testing.expectEqual(175720, four.allocation_bytes);
+    try testing.expectEqual(158064, four.listenBytes(411));
+    try testing.expectEqual(140400, four.connect_bytes);
+    try testing.expectEqual(176488, four.allocation_bytes);
 }
 
 test "SizingLimits.connections above Socket.max_connections is refused at listen" {

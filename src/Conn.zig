@@ -1279,6 +1279,9 @@ receive_window: FlowControl,
 /// `stream_table`, kept so connection-level `consumedBytes` never moves
 /// backward as streams close (§4.1, §4.2).
 closed_consumed: u64,
+/// Sum of the read offsets in the live table. Each receive half adds to this
+/// counter for buffered reads, borrowed slices and direct delivery alike.
+live_consumed: u64,
 send_window: FlowControl.Sender,
 /// §4.6: credit granted locally, and the cumulative limit sent to the peer.
 /// Receive-side creation uses `streams_advertised`: a local grant has no wire
@@ -1415,6 +1418,7 @@ pub fn init(config: Config) Conn {
                 config.receive_window_max,
         ),
         .closed_consumed = 0,
+        .live_consumed = 0,
         .send_window = .init(0),
         .streams_allowed = .{
             .bidi = config.max_streams_bidi,
@@ -1543,7 +1547,11 @@ fn forgetSent(self: *Conn) void {
     self.max_data_latest = .idle;
     self.max_streams_latest = .{ .bidi = .idle, .uni = .idle };
     self.inflight_max_stream_data = 0;
-    for (self.streams) |*entry| entry.max_stream_data = .idle;
+    var tracked = self.stream_table.pending(.tracked, 0);
+    while (tracked.next()) |slot| {
+        streamOf(slot).max_stream_data = .idle;
+        self.stream_table.trackMaxStreamData(slot, false);
+    }
 }
 
 /// Take the first packet of a datagram and return its frames.
@@ -2169,10 +2177,12 @@ fn onPacketAcked(self: *Conn, number: u64) Error!void {
     self.max_streams_latest.bidi.onAcked(number);
     self.max_streams_latest.uni.onAcked(number);
     if (self.inflight_max_stream_data > 0) {
-        for (self.stream_table.iterator()) |*slot| {
+        var tracked = self.stream_table.pending(.tracked, 0);
+        while (tracked.next()) |slot| {
             const entry = streamOf(slot);
             if (entry.max_stream_data.isIn(number)) {
                 entry.max_stream_data.onAcked(number);
+                self.stream_table.trackMaxStreamData(slot, false);
                 self.inflight_max_stream_data -= 1;
                 if (self.inflight_max_stream_data == 0) break;
             }
@@ -2217,7 +2227,8 @@ fn onPacketLost(self: *Conn, number: u64) void {
     self.max_streams_latest.bidi.onLost(number);
     self.max_streams_latest.uni.onLost(number);
     if (self.inflight_max_stream_data > 0) {
-        for (self.stream_table.iterator()) |*slot| {
+        var tracked = self.stream_table.pending(.tracked, 0);
+        while (tracked.next()) |slot| {
             const entry = streamOf(slot);
             if (entry.max_stream_data.isIn(number)) {
                 entry.max_stream_data.onLost(number);
@@ -3209,10 +3220,9 @@ pub fn openStream(self: *Conn, id: u64) Error!*Stream {
         entry.recv.attachPool(&self.range_pool);
         entry.max_stream_data = .idle;
         entry.halves = .both;
-        _ = try self.stream_table.open(id, &entry.send, &entry.recv);
-    } else {
-        _ = try self.stream_table.open(id, &entry.send, null);
     }
+    const slot = try self.stream_table.open(id, &entry.send, if (entry.canRecv()) &entry.recv else null);
+    self.stream_table.track(slot, &self.live_consumed, false);
     self.noteOpened(id);
     return entry;
 }
@@ -3262,6 +3272,7 @@ pub fn joinStream(self: *Conn, id: u64) Error!*Stream {
     existing.send.attachPool(&self.range_pool);
     existing.halves = .both;
     slot.send = &existing.send;
+    self.stream_table.track(slot, &self.live_consumed, existing.max_stream_data != .idle);
     return existing;
 }
 
@@ -3315,7 +3326,8 @@ fn openPeerStream(self: *Conn, id: u64) *Stream {
     entry.recv.attachPool(&self.range_pool);
     entry.max_stream_data = .idle;
     entry.halves = .recv_only;
-    _ = self.stream_table.open(id, null, &entry.recv) catch unreachable;
+    const slot = self.stream_table.open(id, null, &entry.recv) catch unreachable;
+    self.stream_table.track(slot, &self.live_consumed, false);
     return entry;
 }
 
@@ -3346,25 +3358,38 @@ fn streamForReceive(self: *Conn, id: u64) Error!?*Stream {
 /// open it again over the same buffers.
 pub fn closeStream(self: *Conn, id: u64) Error!void {
     self.pin();
-    const entry = self.stream(id) orelse return error.NotOpen;
+    const slot = self.stream_table.get(id) orelse return error.NotOpen;
+    const index = self.stream_table.indexOf(slot);
+    const entry = streamOf(slot);
     if (!streamFinished(entry)) return error.StreamState;
 
     // Preserve bytes this stream contributed to `receive_window.used` so
     // connection-level `consumedBytes` stays monotonic after the slot is freed.
     if (entry.canRecv()) {
+        // A reset can retire unread bytes. Replace the live read offset with
+        // the full contribution, not a second copy of the bytes already read.
+        assert(entry.recv.read_offset <= entry.recv.highest);
+        assert(entry.recv.read_offset <= self.live_consumed);
+        self.live_consumed -= entry.recv.read_offset;
         self.closed_consumed += entry.recv.highest;
         entry.recv.releasePool();
     }
     if (entry.max_stream_data == .sent) {
         assert(self.inflight_max_stream_data > 0);
         self.inflight_max_stream_data -= 1;
-        entry.max_stream_data = .idle;
     }
+    entry.max_stream_data = .idle;
     if (entry.canSend()) {
         entry.send.releasePool();
     }
 
     try self.stream_table.close(id);
+    // A non-tail close moved the last slot here. The stream halves stayed
+    // put, so their next write or read must now touch the replacement bit.
+    if (index < self.stream_table.count()) {
+        const moved = &self.stream_table.iterator()[index];
+        self.stream_table.track(moved, &self.live_consumed, streamOf(moved).max_stream_data != .idle);
+    }
     // The buffers are the caller's and stay; pull the lower bound down so the
     // next `freeStream` still returns the exact lowest unused index.
     const freed = (@intFromPtr(entry) - @intFromPtr(self.streams.ptr)) / @sizeOf(Stream);
@@ -4258,13 +4283,11 @@ pub fn onMaxData(self: *Conn, limit: u64) void {
 pub fn hasFlowControlOwed(self: *Conn) bool {
     if (self.state != .open) return false;
     if (self.max_data_latest == .lost) return true;
-    var consumed: u64 = self.closed_consumed;
-    for (self.stream_table.iterator()) |*slot| {
-        const recv = slot.recv orelse continue;
-        consumed += recv.read_offset;
+    var pending = self.stream_table.pending(.flow, 0);
+    while (pending.next()) |slot| {
         if (maxStreamDataOwed(streamOf(slot)) != null) return true;
     }
-    if (self.receive_window.nextLimit(consumed) != null) return true;
+    if (self.receive_window.nextLimit(self.consumedBytes()) != null) return true;
     if (self.maxStreamsOwed(.bidi) != null) return true;
     if (self.maxStreamsOwed(.uni) != null) return true;
     return false;
@@ -4290,16 +4313,15 @@ pub fn flowControlOwed(self: *Conn, out: []frame.Frame, now: Duration) []frame.F
     if (out.len == 0) return out[0..0];
     const rtt = self.loss.shared.rtt.smoothed;
 
-    // Walk open streams once to both total `consumed` for MAX_DATA and collect
-    // per-stream MAX_STREAM_DATA frames, keeping MAX_DATA at index 0 if owed.
-    var consumed: u64 = self.closed_consumed;
+    // Reserve index 0 for MAX_DATA. Even a stream beyond the output limit
+    // can raise the floor for the connection window.
+    const consumed = self.consumedBytes();
     var stream_count: usize = 0;
     var min_conn_window: u64 = 0;
     const reserve_data = out.len > 1;
     const stream_start: usize = if (reserve_data) 1 else 0;
-    for (self.stream_table.iterator()) |*slot| {
-        const recv = slot.recv orelse continue;
-        consumed += recv.read_offset;
+    var pending = self.stream_table.pending(.flow, 0);
+    while (pending.next()) |slot| {
         const entry = streamOf(slot);
         const limit = maxStreamDataOwedTuned(entry, now, rtt) orelse continue;
         const next_win = @min(limit - entry.recv.read_offset, entry.recv.max_window);
@@ -4441,7 +4463,8 @@ fn onFlowControlSent(self: *Conn, number: u64, frames: []const frame.Frame, now:
                 self.max_data_latest.onSent(number);
             },
             .max_stream_data => |data| {
-                const entry = self.stream(data.stream_id) orelse continue;
+                const slot = self.stream_table.get(data.stream_id) orelse continue;
+                const entry = streamOf(slot);
                 const before = entry.recv.window_size;
                 const prev_update = entry.recv.last_update;
                 entry.recv.commitMaxStreamData(data.maximum, now);
@@ -4465,6 +4488,7 @@ fn onFlowControlSent(self: *Conn, number: u64, frames: []const frame.Frame, now:
                     self.inflight_max_stream_data += 1;
                 }
                 entry.max_stream_data.onSent(number);
+                self.stream_table.trackMaxStreamData(slot, true);
             },
             // The same rule as MAX_DATA: a limit only ever rises, so a repeated
             // or reordered frame cannot walk the credit back.
@@ -4674,16 +4698,10 @@ pub fn onDatagramReceived(self: *Conn, bytes: u64) void {
     self.bytes_received +|= bytes;
 }
 
-/// The bytes the application has taken out of every receive ring. §4.2 ties the
-/// connection window to what was consumed, not to what arrived, because credit
-/// the rings cannot back is credit this endpoint would have to refuse.
-fn consumedBytes(self: *Conn) u64 {
-    var consumed: u64 = self.closed_consumed;
-    for (self.stream_table.iterator()) |slot| {
-        const recv = slot.recv orelse continue;
-        consumed += recv.read_offset;
-    }
-    return consumed;
+/// Count live reads and the final sizes of retired streams (§§4.2 and 4.5).
+/// A reset can retire bytes the application never read.
+fn consumedBytes(self: *const Conn) u64 {
+    return self.closed_consumed + self.live_consumed;
 }
 
 /// The length of this endpoint's own connection ID: what the peer echoes as the
@@ -9598,6 +9616,196 @@ fn streamTestFrame(id: u64, offset: u64, data: []const u8, fin: bool) frame.Fram
         .fin = fin,
         .length_present = true,
     } };
+}
+
+// Keep the old full-table decision independent of the work index. These
+// fixtures use fixed windows. The caller totals retired streams separately.
+fn expectFlowScan(conn: *Conn, retired: u64) !void {
+    var consumed = retired;
+    var charged = retired;
+    const slots = conn.stream_table.iterator();
+    for (slots) |slot| {
+        const recv = slot.recv orelse continue;
+        consumed += recv.read_offset;
+        charged += recv.final_size orelse recv.highest;
+    }
+    try testing.expectEqual(retired, conn.closed_consumed);
+    try testing.expectEqual(consumed, conn.consumedBytes());
+    try testing.expectEqual(charged, conn.receive_window.used);
+
+    var buf: [PeerStreamFixture.capacity + 3]frame.Frame = undefined;
+    const due = conn.flowControlOwed(&buf, 0);
+    var count: usize = 0;
+    const data = conn.receive_window.nextLimit(consumed) orelse
+        if (conn.max_data_latest == .lost) conn.receive_window.limit else null;
+    if (data) |limit| {
+        try testing.expect(due.len > count and due[count] == .max_data);
+        try testing.expectEqual(limit, due[count].max_data);
+        count += 1;
+    }
+    var tracked = conn.stream_table.pending(.tracked, 0);
+    for (slots) |*slot| {
+        if (slot.recv == null) continue;
+        const entry = streamOf(slot);
+        if (entry.max_stream_data != .idle) try testing.expect(tracked.next() == slot);
+        const limit = maxStreamDataOwed(entry) orelse continue;
+        try testing.expect(due.len > count and due[count] == .max_stream_data);
+        try testing.expectEqual(slot.id, due[count].max_stream_data.stream_id);
+        try testing.expectEqual(limit, due[count].max_stream_data.maximum);
+        count += 1;
+    }
+    try testing.expect(tracked.next() == null);
+    for ([_]frame.Direction{ .bidi, .uni }) |direction| {
+        const maximum = conn.maxStreamsOwed(direction) orelse continue;
+        try testing.expect(due.len > count and due[count] == .max_streams);
+        try testing.expectEqual(frame.MaxStreams{ .direction = direction, .maximum = maximum }, due[count].max_streams);
+        count += 1;
+    }
+    try testing.expectEqual(count, due.len);
+    try testing.expectEqual(count != 0, conn.hasFlowControlOwed());
+}
+
+// RFC 9000 §§4.2, 4.5, 4.6 and 13.3. A reset retires the unread suffix.
+// The last live stream moves into the hole, then another ID reuses the buffers.
+test "RFC 9000 §4.2, pending credit matches a full scan across retirement and reuse" {
+    var sink: TestDirectSink = .{ .take = 3 };
+    var f: PeerStreamFixture = .{ .direct_recv = sink.hook(), .receive_limit = 128 };
+    f.init();
+    const conn = &f.server;
+    try expectFlowScan(conn, 0);
+    const body = "0123456789abcdefghijklmn";
+    _ = try f.feed(streamTestFrame(2, 0, body, false));
+    const first = conn.stream(2).?;
+    try testing.expectEqual(@as(u64, 3), first.recv.read_offset);
+    try expectFlowScan(conn, 0);
+    var copy: [5]u8 = undefined;
+    _ = try first.recv.readInto(&copy);
+    try first.recv.advanceRead(8);
+    try expectFlowScan(conn, 0);
+
+    // Opening 8 also creates idle streams 0 and 4. Join after a credit update
+    // so the new send half cannot erase the outstanding receive work.
+    sink.take = body.len;
+    _ = try f.feed(streamTestFrame(8, 0, body, false));
+    try expectFlowScan(conn, 0);
+    var frames: [8]frame.Frame = undefined;
+    const number = conn.app.?.next_packet_number;
+    try testing.expect((try conn.writeFlowControl(&frames, &f.payload, &f.datagram, 1, 0)) == null);
+    try expectFlowScan(conn, 0);
+    _ = (try conn.writeFlowControl(&frames, &f.payload, &f.datagram, 128, 0)).?;
+    const last = try conn.joinStream(8);
+    try last.send.write("reply");
+    try expectFlowScan(conn, 0);
+
+    // 16 bytes read, 24 received, 37 charged. Only retirement returns the
+    // difference. Neither a rejected nor a repeated reset alters the totals.
+    const final = 37;
+    const reset: frame.Frame = .{ .reset_stream = .{ .stream_id = 2, .error_code = 1, .final_size = final } };
+    var short = reset;
+    short.reset_stream.final_size = body.len - 1;
+    try testing.expectError(error.FinalSize, f.feed(short));
+    try expectFlowScan(conn, 0);
+    _ = try f.feedTwo(reset, reset);
+    _ = try first.recv.readReset();
+    try expectFlowScan(conn, 0);
+    try conn.closeStream(2);
+    try expectFlowScan(conn, final);
+    try expectSendScan(conn);
+    conn.onPacketLost(number);
+    try expectFlowScan(conn, final);
+
+    _ = try f.feedTwo(streamTestFrame(6, 0, "reused", true), reset);
+    const reused = conn.stream(6).?;
+    try testing.expect(first == reused);
+    try expectFlowScan(conn, final);
+    try reused.recv.advanceRead(6);
+    try expectFlowScan(conn, final);
+    try conn.closeStream(6);
+    try expectFlowScan(conn, final + 6);
+    const resend = conn.app.?.next_packet_number;
+    _ = (try conn.writeFlowControl(&frames, &f.payload, &f.datagram, 128, 0)).?;
+    _ = try f.feed(streamTestFrame(8, body.len, body, false));
+    try conn.onPacketAcked(resend);
+    try expectFlowScan(conn, final + 6);
+
+    // FIN charges the gap now. The application consumes it later.
+    const end = 2 * body.len + 8;
+    _ = try f.feed(streamTestFrame(8, end, "", true));
+    try expectFlowScan(conn, final + 6);
+    _ = try f.feed(streamTestFrame(8, 2 * body.len, "12345678", false));
+    try last.recv.advanceRead(8);
+    try expectFlowScan(conn, final + 6);
+    try last.send.finish();
+    _ = last.send.nextSegment(5).?;
+    try last.send.onAck(0, 5, true);
+    try conn.closeStream(8);
+    try expectFlowScan(conn, final + 6 + end);
+}
+
+fn expectSendScan(conn: *Conn) !void {
+    const slots = conn.stream_table.iterator();
+    for ([_]usize{ 0, 1, 63, 64, 65, 127, 128, slots.len + 1 }) |cursor| {
+        var pending = conn.stream_table.pending(.send, cursor);
+        for (0..slots.len) |step| {
+            const slot = &slots[(cursor + step) % slots.len];
+            const send = slot.send orelse continue;
+            if (send.peekSegment(1) == null) continue;
+            try testing.expect(pending.next() == slot);
+        }
+        try testing.expect(pending.next() == null);
+    }
+}
+
+// RFC 9000 §§2.3, 3.1, 4.1 and 13.3. The only send candidates can straddle
+// a word boundary. A credit raise, a lost FIN or a lost range can wake one.
+test "RFC 9000 §2.3, pending offers match the round-robin full scan across words" {
+    const n = 130;
+    var loss: LossTables = .{};
+    var slots: [n]StreamTable.Slot = undefined;
+    var streams: [n]Stream = undefined;
+    var sends: [n][8]u8 = undefined;
+    var rings: [n][8]u8 = undefined;
+    for (&streams, &sends, &rings) |*entry, *send, *recv| entry.* = .init(send, recv, 8);
+    var config = clientConfig(&.{0x12}, &.{0x34}, loss.value());
+    config.stream_slots = &slots;
+    config.streams = &streams;
+    config.peer = .{ .max_streams = .{ .bidi = n + 1, .uni = 0 } };
+    var conn: Conn = .init(config);
+    defer conn.deinit();
+    try expectSendScan(&conn);
+    for (0..n) |i| _ = try conn.openStream(i * 4);
+    for ([_]usize{ 0, 63, 64, 129 }) |i| {
+        const send = &streams[i].send;
+        try send.write("data");
+        try expectSendScan(&conn);
+        send.onMaxStreamData(4);
+        try expectSendScan(&conn);
+    }
+    const send = &streams[63].send;
+    _ = send.nextSegment(4).?;
+    try expectSendScan(&conn);
+    send.onLost(0, 4, false);
+    try expectSendScan(&conn);
+    try send.onAck(0, 4, false);
+    try expectSendScan(&conn);
+    try send.finish();
+    try expectSendScan(&conn);
+    _ = send.nextSegment(1).?;
+    try expectSendScan(&conn);
+    send.onLost(4, 0, true);
+    try expectSendScan(&conn);
+    try send.onAck(4, 0, true);
+    _ = try streams[63].recv.onData(0, "", true);
+    try streams[63].recv.advanceRead(0);
+    try conn.closeStream(63 * 4);
+    try expectSendScan(&conn);
+    const reused = try conn.openStream(n * 4);
+    try expectSendScan(&conn);
+    try streams[129].send.reset(1);
+    reused.send.onMaxStreamData(8);
+    (try reused.send.writableContiguous())[0] = 'x';
+    try reused.send.commitWrite(1);
+    try expectSendScan(&conn);
 }
 
 test "RFC 9000 §4.2, direct consumption replenishes connection and stream credit" {

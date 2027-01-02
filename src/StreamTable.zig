@@ -45,9 +45,23 @@ pub const Slot = struct {
     recv: ?*ReceiveStream,
     head: u32,
     next: u32,
+    /// Like `head`, these words belong to the index, not the stream here.
+    /// Word i describes dense slots [64*i, 64*i + 64).
+    sendable: Word,
+    credit: Word,
+    tracked: Word,
 
     /// A slot that names no stream: what a caller resets its storage to.
-    pub const empty: Slot = .{ .id = 0, .send = null, .recv = null, .head = none, .next = none };
+    pub const empty: Slot = .{
+        .id = 0,
+        .send = null,
+        .recv = null,
+        .head = none,
+        .next = none,
+        .sendable = .empty,
+        .credit = .empty,
+        .tracked = .empty,
+    };
 };
 
 slots: []Slot,
@@ -58,10 +72,7 @@ len: usize,
 pub fn init(storage: []Slot) StreamTable {
     // Indexes are `u32` and `none` is reserved for the end of a chain.
     assert(storage.len < none);
-    for (storage) |*slot| {
-        slot.head = none;
-        slot.next = none;
-    }
+    @memset(storage, Slot.empty);
     return .{ .slots = storage, .len = 0 };
 }
 
@@ -136,6 +147,77 @@ pub fn open(
     return slot;
 }
 
+const Word = std.bit_set.Integer(64);
+
+pub fn indexOf(self: *const StreamTable, slot: *const Slot) usize {
+    const index = (@intFromPtr(slot) - @intFromPtr(self.slots.ptr)) / @sizeOf(Slot);
+    assert(index < self.len);
+    return index;
+}
+
+/// A `Conn` binds both halves here after open, join or swap removal. Standalone
+/// tables do not bind: two of their slots can refer to the same stream.
+pub fn track(self: *StreamTable, slot: *Slot, consumed: *u64, tracked: bool) void {
+    const index = self.indexOf(slot);
+    const word = &self.slots[index / 64];
+    const bit: u6 = @truncate(index);
+    word.sendable.unset(bit);
+    word.credit.unset(bit);
+    word.tracked.setValue(bit, tracked);
+    if (slot.send) |send| send.track(&word.sendable, bit);
+    if (slot.recv) |recv| recv.track(&word.credit, bit, consumed);
+}
+
+/// Keep the newest MAX_STREAM_DATA visible until ACK, even between reads.
+pub fn trackMaxStreamData(self: *StreamTable, slot: *Slot, value: bool) void {
+    const index = self.indexOf(slot);
+    self.slots[index / 64].tracked.setValue(index % 64, value);
+}
+
+pub const Work = enum { send, flow, tracked };
+
+/// The full scan's order, in two spans for round robin. Skip a word at a
+/// time, without chasing a pointer into any idle stream.
+pub fn pending(self: *StreamTable, work: Work, cursor: usize) Pending {
+    const start = if (self.len == 0) 0 else cursor % self.len;
+    return .{ .slots = self.iterator(), .work = work, .index = start, .end = self.len, .wrap = start };
+}
+
+pub const Pending = struct {
+    slots: []Slot,
+    work: Work,
+    index: usize,
+    end: usize,
+    wrap: usize,
+
+    pub fn next(self: *Pending) ?*Slot {
+        for (0..2) |_| {
+            while (self.index < self.end) {
+                const word = &self.slots[self.index / 64];
+                const mask = switch (self.work) {
+                    .send => word.sendable.mask,
+                    .flow => word.credit.mask | word.tracked.mask,
+                    .tracked => word.tracked.mask,
+                };
+                const bit: u6 = @truncate(self.index);
+                const bits = mask >> bit;
+                if (bits == 0) {
+                    self.index += 64 - @as(usize, bit);
+                    continue;
+                }
+                const index = self.index + @ctz(bits);
+                if (index >= self.end) break;
+                self.index = index + 1;
+                return &self.slots[index];
+            }
+            self.index = 0;
+            self.end = self.wrap;
+            self.wrap = 0;
+        }
+        return null;
+    }
+};
+
 /// Free the slot for `id`. The caller does this when it is finished; the table
 /// never decides that on its own.
 ///
@@ -143,8 +225,7 @@ pub fn open(
 /// is why a `*Slot` from `get` or `open` is good only until the next `close`.
 pub fn close(self: *StreamTable, id: u64) Error!void {
     const slot = self.get(id) orelse return error.NotOpen;
-    const index: usize = @intCast((@intFromPtr(slot) - @intFromPtr(self.slots.ptr)) / @sizeOf(Slot));
-    assert(index < self.len);
+    const index = self.indexOf(slot);
 
     self.linkTo(self.bucket(id), index).* = slot.next;
 
