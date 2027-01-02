@@ -19,7 +19,9 @@ All notable changes to quic are recorded here. The format follows
   A mapped code above `varint.max` fails with `error.Overflow` before the
   send half changes.
 - `quic-io` servers send stateless Version Negotiation replies for unsupported versions in long headers on datagrams of at least 1200 bytes (RFC 9000 §6.1).
-- `quic-io` sends `version_information` (RFC 9368 §3). Servers report v1 and v2 as fully deployed by default. Clients advertise only `Endpoint.Connect.version` (default v1).
+- `quic-io` sends `version_information` (RFC 9368 §3). Servers report v1 and v2 as fully deployed by default. Clients advertise only the current attempt's version by default.
+- `Endpoint.Connect.fallback_version` permits one new attempt on the same socket after Version Negotiation. Omit it to pin `version` (default v1).
+- `Conn.Config.version_preference` retains the original and fallback versions for downgrade checks. `Driver.next_version` reports the selected version for a new attempt.
 - Bound the sender task's work per turn in `quic-io`: `Core.turn` and
   `flushDirect` stop after 64 datagrams and yield the reactor, so a large sent
   table or congestion window cannot let one fiber encrypt and send a
@@ -409,18 +411,15 @@ All notable changes to quic are recorded here. The format follows
   `error_code.Transport.version_negotiation_error` names the 0x11 close code
   instead of leaving it an unnamed value. A Version Negotiation packet is
   answered with `.negotiate`, the version the client would use for a new
-  attempt, searched in the order its own `version_information` lists;
+  attempt, in `Conn.Config.version_preference` order or, by default, in the
+  order of its own `version_information` list.
   `connection_setup.VersionNegotiation.choose` gives the server's half of that
   choice from the client's list. This is RFC 9368's incompatible negotiation
   (§2.1): compatible negotiation, which changes versions inside one connection
   (§2.3), is not implemented. `Storage.config` advertises the one version the
   connection speaks unless the caller supplies its own list; listing one
   version is how §2.3 disables a switch this machine does not make.
-- `Conn.Config.version_negotiated` says a client attempt follows a Version
-  Negotiation packet, which is when §4 turns a missing `version_information`
-  and an empty Available Versions list into connection errors. A caller that
-  drives `Conn` reads `.negotiate` and starts a new connection with that
-  `Config.version`.
+- `Conn.Config.version_negotiated` marks a fresh attempt after Version Negotiation. The client rejects empty server lists and absent `version_information` except for the v1 omission in RFC 9368 §8.
 - QUIC version 2 (RFC 9369): `packet.Version.v2` is `0x6b3343cf`, with its own
   Initial salt, its own HKDF labels, its own Retry integrity key and nonce, and
   its own long-header type bits, all selected by version in the new `version`
@@ -437,10 +436,11 @@ All notable changes to quic are recorded here. The format follows
 
 - `quic-io` handles the two datagrams that answer a connection attempt rather
   than join it. A Retry (§17.2.5) rekeys the Initial space and sends the
-  ClientHello again under the token and the new name; a Version Negotiation
-  packet (§6.2) is ignored once any packet has been processed or when it lists
-  the version this client offered, and otherwise ends the attempt with
-  `error.VersionNegotiation` and nothing on the wire.
+  ClientHello again under the token and the new name. Clients ignore Version
+  Negotiation after a valid response or if either echoed connection ID differs.
+  They also ignore a list that includes the original version. No match ends
+  the attempt silently with `error.VersionNegotiation`. An authenticated
+  mismatch sends `VERSION_NEGOTIATION_ERROR` (0x11).
 - `frame.Frame.datagram` carries RFC 9221 DATAGRAM frames (types 0x30 and
   0x31), and `TransportParameters.max_datagram_frame_size` (0x20) advertises the
   largest one this endpoint will receive. A DATAGRAM arriving in any space but

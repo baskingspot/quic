@@ -567,8 +567,14 @@ pub fn Endpoint(comptime S: type) type {
             server_name: ?[]const u8 = null,
             /// The protocols offered, in order; the server picks. Borrowed.
             alpn: []const []const u8 = &.{},
-            /// The QUIC version this client attempt speaks (RFC 9369).
+            /// The first QUIC version to use. The default pins the connection to v1.
             version: quic.packet.Version = .v1,
+            /// RFC 9368 §2.1: allow one fresh attempt at this version only if
+            /// a Version Negotiation packet offers it. Null pins `version`.
+            /// Both versions must be supported and distinct. The endpoint
+            /// supplies `version_information` on both attempts. An explicit
+            /// parameter with this option returns `error.InvalidValue`.
+            fallback_version: ?quic.packet.Version = null,
             /// There is no default: a client states whether it verifies.
             trust: Trust,
             /// RFC 10024 hybrid key-exchange policy. Defaults to `.empty` so
@@ -742,9 +748,65 @@ pub fn Endpoint(comptime S: type) type {
                 false,
             );
             if (S.limits.connections > Socket.max_connections) return error.TooManyConnections;
+            const preference: ?Conn.VersionPreference = if (config.fallback_version) |fallback|
+                .{ .original = config.version, .fallback = fallback }
+            else
+                null;
+            if (preference) |policy| {
+                if (!policy.valid()) return error.InvalidValue;
+                if (config.parameters.version_information != null) return error.InvalidValue;
+            }
             try self.allocateFlight(.client);
             try self.allocateStreams();
             const index = self.claim() orelse return error.ConnectionClosed;
+            const core = &self.cores[index];
+            try self.beginClient(index, config, config.version, preference);
+            errdefer core.close(io, 0, core.generation);
+            try self.socket.start();
+            core.awaitEstablished(io) catch |err| {
+                if (err != error.VersionNegotiation) return err;
+                const policy = preference orelse return err;
+                try self.restartClient(index, config, policy);
+                try core.awaitEstablished(io);
+            };
+            return .{
+                .core = core,
+                .generation = core.generation,
+                .negotiated_group = self.sizing.tls[index].engine.negotiatedGroup(),
+            };
+        }
+
+        /// RFC 9368 §2.4: keep the socket and allocations, not the connection.
+        /// `Core.end` removed the old route before it woke the caller.
+        fn restartClient(
+            self: *Self,
+            index: usize,
+            config: Connect,
+            policy: Conn.VersionPreference,
+        ) ConnectError!void {
+            try self.socket.mutex.lock(config.io);
+            defer self.socket.mutex.unlock(config.io);
+            if (self.socket.failure) |err| return err;
+            const core = &self.cores[index];
+            const next = core.driver.next_version orelse return error.VersionNegotiation;
+            assert(next == policy.fallback);
+            self.sizing.resetLoss(index);
+            core.reset(self.sizing.loss(index));
+            // `reset` returned the peer's stream reserve to the pool.
+            const reserve = core.driver.peer_backlog;
+            try core.arm(@intCast(reserve.bidi + reserve.uni));
+            try self.beginClient(index, config, next, policy);
+            self.socket.wakeSender();
+        }
+
+        fn beginClient(
+            self: *Self,
+            index: usize,
+            config: Connect,
+            wire: quic.packet.Version,
+            preference: ?Conn.VersionPreference,
+        ) ConnectError!void {
+            const io = config.io;
             const core = &self.cores[index];
             self.drivers[index] = try self.startTls(io, index, .{ .client = .{
                 .policy = config.trust.policy(),
@@ -763,14 +825,16 @@ pub fn Endpoint(comptime S: type) type {
             var parameters = self.parameters;
             var version_bytes: [4]u8 = undefined;
             if (parameters.version_information == null) {
-                parameters.version_information = clientVersionInformation(config.version, &version_bytes);
+                parameters.version_information = clientVersionInformation(wire, &version_bytes);
             }
             parameters.initial_source_connection_id = storage.own_id;
             var config_conn = self.machine(
                 index,
                 Conn.clientConfig(storage.original_id, storage.own_id, sizing.loss(index)),
             );
-            config_conn.version = config.version;
+            config_conn.version = wire;
+            config_conn.version_preference = preference;
+            config_conn.version_negotiated = wire != config.version;
             config_conn.connection_id_storage = storage.adopted_id;
             config_conn.retry_storage = storage.retry_storage;
             config_conn.transport_parameters = try self.encode(index, parameters, .client);
@@ -780,15 +844,6 @@ pub fn Endpoint(comptime S: type) type {
             config_conn.grease_outbound = greaseCoin(io);
 
             core.begin(config_conn, null);
-            const generation = core.generation;
-            errdefer core.close(io, 0, generation);
-            try self.socket.start();
-            try core.awaitEstablished(io);
-            return .{
-                .core = core,
-                .generation = generation,
-                .negotiated_group = self.sizing.tls[index].engine.negotiatedGroup(),
-            };
         }
 
         /// Stop the socket's tasks, close it, and give back everything the
@@ -2542,6 +2597,143 @@ fn expectVersionInformation(io: Io, wire: quic.packet.Version, rollout: ?Transpo
 
     client_conn.close(io);
     server_conn.close(io);
+}
+
+// RFC 9368 §§2.1, 2.4 and 4: a simulated peer answers only the first v2
+// flight by hand. The real TLS server authenticates its versions on v1.
+test "Version Negotiation fallback is explicit, fresh and downgrade checked" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    try expectFallback(io, .pinned);
+    try expectFallback(io, .no_match);
+    try expectFallback(io, .v1_only);
+    try expectFallback(io, .downgrade);
+}
+
+const FallbackCase = enum { pinned, no_match, v1_only, downgrade };
+
+fn expectFallback(io: Io, scenario: FallbackCase) !void {
+    const E = Endpoint(Sizing(.{}));
+    const server = &version_server_endpoint;
+    const client = &version_client_endpoint;
+    const local: IpAddress = .{ .ip4 = .loopback(0) };
+    const socket = try local.bind(io, .{ .mode = .dgram });
+    var parameters: TransportParameters = .empty;
+    parameters.max_idle_timeout = 3000;
+    var deployed = parameters;
+    if (scenario == .v1_only) {
+        deployed.version_information = .{ .chosen = .v1, .available = &.{ 0, 0, 0, 1 } };
+    }
+    defer server.deinit(io);
+    try server.listen(testing.allocator, .{
+        .io = io,
+        .socket = socket,
+        .certificate = test_certificate,
+        .key = test_key,
+        .alpn = &.{"t"},
+        .parameters = deployed,
+    });
+    server.socket.stop(io);
+
+    const options: E.Connect = .{
+        .io = io,
+        .socket = try local.bind(io, .{ .mode = .dgram }),
+        .peer = socket.address,
+        .server_name = "localhost",
+        .alpn = &.{"t"},
+        .trust = .insecure,
+        .version = .v2,
+        .fallback_version = if (scenario == .pinned) null else .v1,
+        .parameters = parameters,
+    };
+    defer client.deinit(io);
+    var connecting = try io.concurrent(E.connect, .{ client, testing.allocator, options });
+    defer _ = connecting.cancel(io) catch {};
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } };
+    var first: [1500]u8 = undefined;
+    const original = try socket.receiveTimeout(io, &first, timeout);
+    const header = try quic.packet.parseInvariant(original.data);
+    try testing.expectEqual(quic.packet.Version.v2, header.version);
+    const reserved: quic.packet.Version = @fromBackingInt(@intCast(0x0a0a0a0a));
+    try offerVersion(io, socket, &original.from, &header, if (scenario == .no_match) reserved else .v1);
+    if (scenario == .pinned or scenario == .no_match) {
+        try testing.expectError(error.VersionNegotiation, connecting.await(io));
+        try testing.expectEqual(@as(u64, 0), client.cores[0].generation);
+        try testing.expect(client.cores[0].driver.next_version == null);
+        return;
+    }
+
+    var second: [1500]u8 = undefined;
+    const next = try socket.receiveTimeout(io, &second, timeout);
+    const fresh = try quic.packet.parseInvariant(next.data);
+    try testing.expectEqual(quic.packet.Version.v1, fresh.version);
+    try testing.expect(original.from.eql(&next.from));
+    try testing.expect(!mem.eql(u8, header.destination_connection_id, fresh.destination_connection_id));
+    try testing.expect(!mem.eql(u8, header.source_connection_id, fresh.source_connection_id));
+    const before = try initialRandom(original.data);
+    const after = try initialRandom(next.data);
+    try testing.expect(!mem.eql(u8, &before, &after));
+
+    // A second, correctly addressed offer must not cause a third attempt.
+    try offerVersion(io, socket, &next.from, &fresh, .v2);
+    {
+        try server.socket.mutex.lock(io);
+        defer server.socket.mutex.unlock(io);
+        E.acceptDatagram(server, &next.from, next.data);
+    }
+    try server.socket.start();
+    if (scenario == .downgrade) {
+        try testing.expectError(error.VersionNegotiation, connecting.await(io));
+    } else {
+        const connection = try connecting.await(io);
+        defer connection.close(io);
+        try testing.expectEqual(quic.packet.Version.v1, connection.core.conn.version);
+        try testing.expect(connection.core.conn.version_negotiated);
+        var sent: TransportParameters = .empty;
+        try TransportParameters.decode(connection.core.conn.transport_parameters, .server, &sent);
+        try testing.expectEqualSlices(u8, fresh.source_connection_id, sent.initial_source_connection_id.?);
+        try testing.expectEqual(quic.packet.Version.v1, sent.version_information.?.chosen);
+        try testing.expectEqual(@as(u32, 1), sent.version_information.?.count());
+    }
+    try testing.expectEqual(@as(u64, 1), client.cores[0].generation);
+    try testing.expect(client.cores[0].driver.next_version == null);
+}
+
+fn offerVersion(
+    io: Io,
+    socket: Io.net.Socket,
+    peer: *const IpAddress,
+    header: *const quic.packet.Invariant,
+    offered: quic.packet.Version,
+) !void {
+    var bytes: [64]u8 = undefined;
+    var writer: quic.Writer = .init(&bytes);
+    try quic.connection_setup.VersionNegotiation.write(&writer, header, &.{offered});
+    try socket.send(io, peer, writer.written());
+}
+
+// RFC 9001 §5.2 and RFC 8446 §4.1.2: each new connection starts at packet
+// number zero with its own Initial keys and a fresh ClientHello random.
+fn initialRandom(datagram: []const u8) ![32]u8 {
+    const initial = try quic.packet.parseLong(datagram);
+    try testing.expectEqual(quic.packet.Kind.initial, initial.kind);
+    try testing.expectEqual(0, initial.token.len);
+    const secrets = quic.protection.initialSecrets(initial.version, initial.destination_connection_id);
+    var keys = try quic.protection.deriveReceiveKeys(&secrets.client, .aes_128_gcm, initial.version);
+    defer keys.deinit();
+    var copy: [1500]u8 = undefined;
+    var plaintext: [1500]u8 = undefined;
+    const packet = copy[0 .. initial.body_offset + initial.length];
+    @memcpy(packet, datagram[0..packet.len]);
+    const opened = try quic.protection.openPacketWith(&keys, packet, initial.body_offset, null, &plaintext);
+    try testing.expectEqual(@as(u64, 0), opened.packet_number);
+    var cursor: quic.Cursor = .init(opened.payload);
+    const crypto = (try frame.read(&cursor)).crypto;
+    try testing.expectEqual(@as(u64, 0), crypto.offset);
+    try testing.expect(crypto.data.len >= 38);
+    try testing.expectEqual(@as(u8, 1), crypto.data[0]); // ClientHello
+    return crypto.data[6..38].*;
 }
 
 var gen_server_endpoint: Endpoint(Sizing(.{})) = undefined;

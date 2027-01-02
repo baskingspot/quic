@@ -486,6 +486,19 @@ pub const PeerParameters = struct {
     }
 };
 
+/// RFC 9368 §§2.1 and 4: versions for two distinct connection attempts.
+/// The client prefers `original` even after a packet suggests `fallback`.
+pub const VersionPreference = struct {
+    original: packet.Version,
+    fallback: packet.Version,
+
+    pub fn valid(self: VersionPreference) bool {
+        if (self.original == self.fallback) return false;
+        if (!packet.supportedVersion(self.original)) return false;
+        return packet.supportedVersion(self.fallback);
+    }
+};
+
 // ast-grep-ignore: public-struct-field-default -- options bag: a caller passes it to `Conn.init`
 pub const Config = struct {
     role: Role,
@@ -501,6 +514,9 @@ pub const Config = struct {
     /// checked only when it is set — and no packet on the wire can tell the
     /// machine, so the caller states it. A server never sets it.
     version_negotiated: bool = false,
+    /// The same policy on both client attempts. Null uses the client's
+    /// `version_information` list for selection as well as compatibility.
+    version_preference: ?VersionPreference = null,
     /// The client's Destination Connection ID: the Initial keys come from it,
     /// and both endpoints derive the same ones (§5.2 of RFC 9001).
     original_destination_connection_id: []const u8,
@@ -1123,6 +1139,7 @@ role: Role,
 version: packet.Version,
 /// RFC 9368 §4: this attempt exists because of a Version Negotiation packet.
 version_negotiated: bool,
+version_preference: ?VersionPreference,
 /// §10.2: where this connection is in its life. A packet that arrives after the
 /// close is `error.Closed`, processed no further.
 state: State,
@@ -1321,6 +1338,12 @@ fn pin(self: *Conn) void {
 pub fn init(config: Config) Conn {
     assert(config.packet_number_len >= 1);
     assert(config.packet_number_len <= 4);
+    if (config.version_preference) |policy| {
+        assert(config.role == .client);
+        assert(policy.valid());
+        const expected = if (config.version_negotiated) policy.fallback else policy.original;
+        assert(config.version == expected);
+    }
     // §18.2: an exponent above 20 describes a delay nobody can measure.
     assert(config.ack_delay_exponent <= 20);
     // §7.4: with a driver the peer's parameters come from the handshake, and a
@@ -1352,6 +1375,7 @@ pub fn init(config: Config) Conn {
         .role = config.role,
         .version = config.version,
         .version_negotiated = config.version_negotiated,
+        .version_preference = config.version_preference,
         .state = .open,
         // §6.2: the attempt is built around the Destination Connection ID the
         // first Initial carried, because that is what a Retry's tag covers
@@ -2645,12 +2669,21 @@ fn checkVersionInformation(self: *const Conn, decoded: *const TransportParameter
             // send one.
             try setup.VersionNegotiation.serverAccepts(info, self.version);
         },
-        .client => try setup.VersionNegotiation.clientAccepts(
-            decoded.version_information,
-            self.version,
-            self.ownVersionInformation(),
-            self.version_negotiated,
-        ),
+        .client => {
+            try setup.VersionNegotiation.clientAccepts(
+                decoded.version_information,
+                self.version,
+                self.ownVersionInformation(),
+                self.version_negotiated,
+            );
+            if (!self.version_negotiated) return;
+            const preference = self.version_preference orelse return;
+            // §4: the second ClientHello can list only the fallback. Repeat
+            // the original choice, not just the choice for this flight. The
+            // §8 exception above synthesizes v1 alone, never the original.
+            const server = decoded.version_information orelse return;
+            if (server.contains(preference.original)) return error.VersionNegotiation;
+        },
     }
 }
 
@@ -4518,8 +4551,8 @@ fn onFlowControlSent(self: *Conn, number: u64, frames: []const frame.Frame, now:
 /// one: this is §2.1's incompatible negotiation, which §2.4 treats as two
 /// connections, and `Conn` speaks one version. A compatible switch (§2.3) is
 /// not implemented. A caller that takes it builds a fresh `Conn` with that
-/// `Config.version` and `Config.version_negotiated` set, which is what makes its
-/// own `version_information` part of the new attempt (§4).
+/// `Config.version` and `Config.version_negotiated` set. Both connections
+/// use the same `Config.version_preference` for the downgrade check (§4).
 pub fn onVersionNegotiation(
     self: *Conn,
     response: *const packet.VersionNegotiation,
@@ -4527,10 +4560,16 @@ pub fn onVersionNegotiation(
     self.pin();
     const attempt = if (self.attempt) |*attempt| attempt else return error.WrongRole;
 
-    // RFC 9368 §2.1: the versions searched are the ones this client told the
-    // server its first flight is compatible with, in the order it gave them.
-    // A client that advertised nothing can only answer for the version it
-    // speaks, which is RFC 9000 §6.2's behaviour unchanged.
+    // RFC 9368 §§2.1 and 4: both echoed IDs must match. A second
+    // attempt ignores even a correctly addressed negotiation packet.
+    if (self.version_negotiated) return .ignore;
+    if (!mem.eql(u8, response.destination_connection_id, self.source_connection_id)) return .ignore;
+    if (!mem.eql(u8, response.source_connection_id, attempt.original_destination_connection_id)) return .ignore;
+    if (self.version_preference) |policy| {
+        return attempt.onVersionNegotiation(response, self.version, &.{ policy.original, policy.fallback });
+    }
+
+    // Without a separate policy, preserve the caller's advertised order.
     if (self.ownVersionInformation()) |offered| {
         var supported: [max_offered_versions]packet.Version = undefined;
         const count = @min(offered.count(), @as(u32, supported.len));
@@ -5308,14 +5347,14 @@ test "RFC 9000 §6.2, a version negotiation counts only before the server has sp
     // one it does.
     const other = [_]u8{ 0xfa, 0x0a, 0x0a, 0x0a };
     const offers: packet.VersionNegotiation = .{
-        .destination_connection_id = &.{},
-        .source_connection_id = &.{},
+        .destination_connection_id = &.{0x92},
+        .source_connection_id = &dcid,
         .versions = &other,
     };
     const ours = [_]u8{ 0x00, 0x00, 0x00, 0x01 };
     const lists_v1: packet.VersionNegotiation = .{
-        .destination_connection_id = &.{},
-        .source_connection_id = &.{},
+        .destination_connection_id = &.{0x92},
+        .source_connection_id = &dcid,
         .versions = &ours,
     };
 
@@ -7149,6 +7188,86 @@ test "RFC 9369 §3, a version 2 connection writes and opens version 2 Initials" 
     );
 }
 
+// RFC 9368 §§2.1 and 4, RFC 9000 §6.2: only a valid response counts.
+test "Version Negotiation checks both IDs and ignores a second negotiation" {
+    var loss: LossTables = .{};
+    var config = clientConfig("original", "client", loss.value());
+    var client: Conn = .init(config);
+    defer client.deinit();
+    const valid: packet.VersionNegotiation = .{
+        .destination_connection_id = "client",
+        .source_connection_id = "original",
+        .versions = &.{ 0x6b, 0x33, 0x43, 0xcf },
+    };
+    var wrong = valid;
+    wrong.destination_connection_id = "other";
+    try testing.expect(try client.onVersionNegotiation(&wrong) == .ignore);
+    wrong = valid;
+    wrong.source_connection_id = "other";
+    try testing.expect(try client.onVersionNegotiation(&wrong) == .ignore);
+    wrong = valid;
+    wrong.versions = &.{ 0x6b, 0x33, 0x43, 0xcf, 0, 0, 0, 1 };
+    try testing.expect(try client.onVersionNegotiation(&wrong) == .ignore);
+    try testing.expect(try client.onVersionNegotiation(&valid) == .abandon);
+
+    var second_loss: LossTables = .{};
+    config.loss = second_loss.value();
+    config.version_negotiated = true;
+    var second: Conn = .init(config);
+    defer second.deinit();
+    try testing.expect(try second.onVersionNegotiation(&valid) == .ignore);
+    try testing.expect(!second.attempt.?.responded);
+}
+
+// RFC 9368 §§2.1 and 4: the authenticated list must justify the original
+// preference even if each ClientHello advertises only its own version.
+test "Version Negotiation separates a fresh attempt from flight compatibility" {
+    const policy: VersionPreference = .{ .original = .v2, .fallback = .v1 };
+    try testing.expect(policy.valid());
+    try testing.expect(!(VersionPreference{ .original = .v2, .fallback = .v2 }).valid());
+    try testing.expect(!(VersionPreference{ .original = .v1, .fallback = .negotiation }).valid());
+    const versions = [_]u8{ 0, 0, 0, 1, 0x6b, 0x33, 0x43, 0xcf };
+    var params: TransportParameters = .empty;
+    params.version_information = .{ .chosen = .v2, .available = versions[4..] };
+    var bytes: [64]u8 = undefined;
+    var writer: Writer = .init(&bytes);
+    try TransportParameters.encode(&writer, params, .client);
+    var first_loss: LossTables = .{};
+    var first_config = clientConfig("original", "client", first_loss.value());
+    first_config.version = .v2;
+    first_config.version_preference = policy;
+    first_config.transport_parameters = writer.written();
+    var first: Conn = .init(first_config);
+    defer first.deinit();
+    const offer: packet.VersionNegotiation = .{
+        .destination_connection_id = "client",
+        .source_connection_id = "original",
+        .versions = versions[0..4],
+    };
+    const action = try first.onVersionNegotiation(&offer);
+    try testing.expectEqual(packet.Version.v1, action.negotiate);
+    try testing.expect(try first.onVersionNegotiation(&offer) == .ignore);
+
+    params.version_information = .{ .chosen = .v1, .available = versions[0..4] };
+    var next_bytes: [64]u8 = undefined;
+    var next_writer: Writer = .init(&next_bytes);
+    try TransportParameters.encode(&next_writer, params, .client);
+    var next_loss: LossTables = .{};
+    var next_config = clientConfig("fresh-id", "new", next_loss.value());
+    next_config.version = action.negotiate;
+    next_config.version_preference = policy;
+    next_config.version_negotiated = true;
+    next_config.transport_parameters = next_writer.written();
+    var second: Conn = .init(next_config);
+    defer second.deinit();
+    try second.checkVersionInformation(&TransportParameters.empty); // RFC 9368 §8: v1 only.
+    try second.checkVersionInformation(&params);
+    params.version_information.?.available = &versions;
+    try testing.expectError(error.VersionNegotiation, second.checkVersionInformation(&params));
+    params.version_information.?.available = &.{};
+    try testing.expectError(error.VersionNegotiation, second.checkVersionInformation(&params));
+}
+
 test "RFC 9368 §2.1, a Conn names the version a Version Negotiation packet offers" {
     const dcid = [_]u8{ 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78 };
     // This client's first flight is version 1, and its parameters say version 2
@@ -7177,14 +7296,11 @@ test "RFC 9368 §2.1, a Conn names the version a Version Negotiation packet offe
     });
 
     // A Version Negotiation packet listing version 2, and nothing else.
-    var bytes: [16]u8 = undefined;
-    bytes[0] = 0xc0;
-    bytes[1..5].* = .{ 0, 0, 0, 0 };
-    bytes[5] = 1;
-    bytes[6] = 0xaa;
-    bytes[7] = 0;
-    bytes[8..12].* = .{ 0x6b, 0x33, 0x43, 0xcf };
-    const response = (try packet.parse(bytes[0..12], 0)).version_negotiation;
+    const response: packet.VersionNegotiation = .{
+        .destination_connection_id = client.source_connection_id,
+        .source_connection_id = &dcid,
+        .versions = available[0..4],
+    };
 
     // The answer is the version of a new attempt, not a switch in this one.
     const action = try client.onVersionNegotiation(&response);

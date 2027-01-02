@@ -568,30 +568,14 @@ pub fn flushDirect(self: *Core) void {
 /// when `err` is a protocol/transport failure.
 pub fn fail(self: *Core, err: Failure) void {
     if (self.phase == .closed) return;
-    switch (err) {
-        error.ConnectionClosed,
-        error.IdleTimeout,
-        error.VersionNegotiation,
-        => {
-            self.driver.fail(switch (err) {
-                error.ConnectionClosed => error.ConnectionClosed,
-                error.IdleTimeout => error.IdleTimeout,
-                error.VersionNegotiation => error.VersionNegotiation,
-                else => unreachable,
-            });
-            self.end(err);
-        },
-        else => {
-            if (asDriverFailure(err)) |driver_err| {
-                self.syncDriverPhase();
-                self.driver.fail(driver_err);
-                self.flushPendingClose(self.clock());
-            } else {
-                self.driver.phase = .closed;
-            }
-            self.end(err);
-        },
+    if (asDriverFailure(err)) |driver_err| {
+        self.syncDriverPhase();
+        self.driver.fail(driver_err);
+        if (self.driver.phase == .closing) self.flushPendingClose(self.clock());
+    } else {
+        self.driver.phase = .closed;
     }
+    self.end(err);
 }
 
 pub const flush_batch_bytes = quic.Defaults.udp_payload_max;
@@ -1599,6 +1583,9 @@ test "RFC 9000 §6.2, a Version Negotiation packet with no common version ends t
 
     try testing.expectEqual(Core.Phase.closed, f.core.phase);
     try testing.expect(f.core.failure == error.VersionNegotiation);
+    try testing.expect(f.core.driver.next_version == null);
+    try testing.expect(f.core.driver.pending_close == null);
+    try testing.expectEqual(quic.Driver.Phase.closed, f.core.driver.phase);
 }
 
 test "RFC 9000 §17.2.5, a Retry reaches the client through the endpoint's peek" {

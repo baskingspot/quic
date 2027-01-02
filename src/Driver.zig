@@ -153,7 +153,8 @@ pub const Failure = error{
     ConnectionClosed,
     /// §10.1: idle timeout elapsed with no packet opening.
     IdleTimeout,
-    /// §6.2: Version Negotiation offered no version this connection speaks.
+    /// The attempt ended on a Version Negotiation packet, or the peer's
+    /// authenticated version information failed the RFC 9368 §4 checks.
     VersionNegotiation,
 } || Conn.Error;
 
@@ -526,6 +527,9 @@ peer: Address,
 storage: Storage,
 phase: Phase,
 failure: Failure,
+/// RFC 9368 §2.1: a Version Negotiation packet selected a fresh attempt.
+/// Null on no match or an authenticated version error. `reset` clears it.
+next_version: ?packet.Version,
 conn: *Conn,
 recovery_spaces: [3]*Recovery.Space,
 recovery: RecoveryDriver,
@@ -612,6 +616,7 @@ pub fn init(self: *Driver, options: Options) void {
         .storage = storage,
         .phase = .idle,
         .failure = error.ConnectionClosed,
+        .next_version = null,
         .conn = options.conn,
         .recovery_spaces = .{ &options.loss.spaces[0], &options.loss.spaces[1], &options.loss.spaces[2] },
         .recovery = undefined,
@@ -704,6 +709,7 @@ pub fn reset(self: *Driver, loss: Conn.Loss) void {
     for (self.storage.records) |*record| record.* = Record.empty;
     self.phase = .idle;
     self.failure = error.ConnectionClosed;
+    self.next_version = null;
     self.received_at = 0;
     self.keepalive_sent_at = 0;
     self.keepalive_owed = false;
@@ -859,8 +865,10 @@ pub fn feed(
     if (datagram.len == 0) return;
 
     if (self.phase == .handshaking and self.conn.role == .client) {
-        self.onSetupResponse(datagram) catch |err| return self.fail(err);
-        if (self.phase == .closing or self.phase == .closed) return;
+        if (setupResponse(datagram)) |response| {
+            self.onSetupResponse(response, datagram) catch |err| self.fail(err);
+            return;
+        }
         // RFC 9000 §12.2: buffer Handshake datagrams that arrive before
         // Handshake keys are derived from Initial (ServerHello) rather than
         // dropping them and forcing a handshake retransmit + cwnd cutback.
@@ -1540,27 +1548,26 @@ pub fn close(self: *Driver, code: u64) void {
 
 /// End the connection with transport/protocol error `err`.
 ///
-/// Errors that forbid sending `CONNECTION_CLOSE` (`ConnectionClosed`,
-/// `IdleTimeout`, `VersionNegotiation`) transition straight to `.closed`.
-/// All other errors transition to `.closing` and queue a transport
-/// `CONNECTION_CLOSE` for the next `pollTransmit`.
+/// A peer close or idle timeout ends the connection without a reply.
+/// Other errors, including authenticated version mismatches (RFC 9368 §4),
+/// queue a transport `CONNECTION_CLOSE` for the next `pollTransmit`.
 pub fn fail(self: *Driver, err: Failure) void {
     if (self.phase == .closed or self.phase == .closing) return;
+    if (err == error.ConnectionClosed or err == error.IdleTimeout) return self.abort(err);
     self.failure = err;
     self.events.push(.{ .failed = err });
-    switch (err) {
-        error.ConnectionClosed, error.IdleTimeout, error.VersionNegotiation => {
-            self.phase = .closed;
-            self.events.push(.closed);
-        },
-        else => {
-            self.pending_close = .{
-                .error_code = self.transportCode(err),
-                .application = false,
-            };
-            self.phase = .closing;
-        },
-    }
+    self.pending_close = .{
+        .error_code = self.transportCode(err),
+        .application = false,
+    };
+    self.phase = .closing;
+}
+
+fn abort(self: *Driver, err: Failure) void {
+    self.failure = err;
+    self.events.push(.{ .failed = err });
+    self.phase = .closed;
+    self.events.push(.closed);
 }
 
 // -- Non-blocking stream operations ----------------------------------------
@@ -2348,11 +2355,17 @@ fn pollStreamPacket(
     return pkt.length;
 }
 
-fn onSetupResponse(self: *Driver, data: []u8) Failure!void {
-    switch (setupResponse(data) orelse return) {
-        .version_negotiation => |*response| switch (try self.conn.onVersionNegotiation(response)) {
-            .ignore => return,
-            .abandon, .negotiate => return error.VersionNegotiation,
+fn onSetupResponse(self: *Driver, setup: SetupResponse, data: []u8) Failure!void {
+    switch (setup) {
+        .version_negotiation => |*response| {
+            // RFC 9368 §2.1: a stateless reply ends this attempt without
+            // CONNECTION_CLOSE. The owner supplies fresh TLS and IDs.
+            self.next_version = switch (try self.conn.onVersionNegotiation(response)) {
+                .ignore => return,
+                .abandon => null,
+                .negotiate => |wire| wire,
+            };
+            self.abort(error.VersionNegotiation);
         },
         .retry => |*retry| {
             const prev_init = self.spaceInFlightBytes(.initial);
@@ -4125,6 +4138,25 @@ test "Driver: foreign-source drop, idle timeout, and dropped/reordered/duplicate
     try testing.expectEqual(Phase.closed, pair.client_driver.phase);
     try testing.expectEqual(error.IdleTimeout, pair.client_driver.failure);
     try testing.expectEqual(@as(?Transmit, null), try pair.client_driver.pollTransmit(idle_at, &pkt1, &sc));
+}
+
+// RFC 9368 §§4 and 10.2: a handshake mismatch requires the 0x11 close,
+// unlike a Version Negotiation packet with no common version (§2.1).
+test "Driver: authenticated Version Negotiation error sends transport close 0x11" {
+    const pair = &test_pair;
+    pair.* = .{};
+    const now = Recovery.ms(1000);
+    try pair.init(5_000, 2, now);
+    var sc = pair.scratch();
+    var out: [TestPair.max_dg]u8 = undefined;
+    pair.client_driver.fail(error.VersionNegotiation);
+    try testing.expectEqual(Phase.closing, pair.client_driver.phase);
+    const tx = (try pair.client_driver.pollTransmit(now, &out, &sc)) orelse return error.TestUnexpectedResult;
+    pair.server_driver.feed(now, TestPair.client_addr, out[0..tx.len], &sc);
+    try testing.expectEqual(Phase.closed, pair.server_driver.phase);
+    const received = sc.frames[0].connection_close;
+    try testing.expect(!received.application);
+    try testing.expectEqual(@as(u64, 0x11), received.error_code);
 }
 
 // RFC 9000 §10.2 — a protocol error transitions to `.closing` without sending

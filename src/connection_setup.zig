@@ -63,9 +63,9 @@ pub const VersionNegotiation = struct {
     /// RFC 9368 §2.1 replaces RFC 9000 §6.2's "abandon the attempt" with a
     /// search: the client looks for a version it supports in the server's list
     /// and, finding one, starts a new connection with it. The choice here
-    /// follows `supported`, which is the client's own preference order, because
-    /// that is the order the version_information it sends will use and the two
-    /// must agree (§4's downgrade check re-runs this choice).
+    /// follows `supported`, the preference order for fresh attempts. The
+    /// client repeats this choice with the authenticated server list (§4).
+    /// A first flight can have a narrower compatibility list (§2.3).
     ///
     /// The attempt's version is still never switched in place. This is §2.1's
     /// incompatible negotiation, and §2.4 makes its second first flight a
@@ -344,15 +344,17 @@ pub const Client = struct {
         self.one_rtt_sent = true;
     }
 
-    /// §17.2.5.2 and §6.2 for a Version Negotiation packet.
+    /// RFC 9000 §6.2 and RFC 9368 §4: a Retry counts as a response, but a
+    /// discarded Version Negotiation packet cannot preclude a valid response.
     pub fn onVersionNegotiation(
         self: *Client,
         response: *const packet.VersionNegotiation,
         attempted: packet.Version,
         supported: []const packet.Version,
     ) VersionNegotiation.Action {
+        if (self.retried or self.one_rtt_sent) return .ignore;
         const action = VersionNegotiation.handle(response, attempted, supported, self.responded);
-        self.responded = true;
+        if (action != .ignore) self.responded = true;
         return action;
     }
 
@@ -497,6 +499,14 @@ test "RFC 9000 §17.2.5.2, a second Retry is ignored" {
     var client: Client = .init(&odcid);
     const parsed = (try packet.parse(out[0..length], 0)).retry;
     try testing.expectEqual(Client.Outcome.accepted, try client.onRetry(&parsed, out[0..length]));
+
+    // RFC 9000 §6.2: the accepted Retry also closes the negotiation window.
+    const late: packet.VersionNegotiation = .{
+        .destination_connection_id = &.{},
+        .source_connection_id = &odcid,
+        .versions = &.{ 0x6b, 0x33, 0x43, 0xcf },
+    };
+    try testing.expect(client.onVersionNegotiation(&late, .v1, &.{ .v1, .v2 }) == .ignore);
 
     // The same Retry again, byte for byte, is still a second Retry.
     try testing.expectEqual(Client.Outcome.ignored, try client.onRetry(&parsed, out[0..length]));
