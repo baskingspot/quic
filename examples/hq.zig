@@ -816,50 +816,38 @@ const streaming_body: [4 * LossSizing.limits.stream_ring + 257]u8 = bytes: {
     break :bytes bytes;
 };
 
-fn serveStreaming(io: Io, queued: *std.atomic.Value(bool), completed: *std.atomic.Value(bool)) !void {
-    const connection = try loss_server.accept(io);
-    const stream = try connection.acceptStream(io);
-    defer stream.close(io);
-    var request: [64]u8 = undefined;
-    try testing.expectEqualStrings("GET /index.html\r\n", try readAll(stream, io, &request));
-    queued.store(true, .release);
-    const accepted = try stream.tryWrite(io, &streaming_body);
-    try testing.expectEqual(LossSizing.limits.stream_ring, accepted);
-    try testing.expectError(error.NoSpace, stream.tryWrite(io, streaming_body[accepted..]));
-    try writeAll(stream, io, streaming_body[accepted..]);
-    try stream.shutdown(io, .send);
-    completed.store(true, .release);
-    try testing.expectError(error.ConnectionClosed, connection.acceptStream(io));
-}
-
+// RFC 9000 §§4.1, 4.2 and 13.3. ACKs free send storage, but only a read
+// on this client raises the stream limit beyond the first ring.
 test "RFC 9000 §13.3, one stream carries more than its send ring as acknowledgments free it" {
     var pair: LossPair = undefined;
     try pair.init();
     defer pair.deinit();
     const io = pair.io;
-    var queued: std.atomic.Value(bool) = .init(false);
-    var completed: std.atomic.Value(bool) = .init(false);
-    var serving = try io.concurrent(serveStreaming, .{ io, &queued, &completed });
-    defer serving.cancel(io) catch {};
-    const connection = try pair.connect();
-    const stream = try sendRequest(connection, io);
+    const client = try pair.connect();
+    const server = try loss_server.accept(io);
+    const stream = try sendRequest(client, io);
+    const reply = try server.acceptStream(io);
+    defer reply.close(io);
+    var request: [64]u8 = undefined;
+    try testing.expectEqualStrings("GET /index.html\r\n", try readAll(reply, io, &request));
 
-    // Let the server fill the ring while this reader stays silent. It cannot
-    // finish until reads open flow control and ACKs free retransmission storage.
-    for (0..1000) |_| {
-        if (queued.load(.acquire)) break;
-        try io.sleep(.fromMilliseconds(1), .awake);
-    }
-    try testing.expect(queued.load(.acquire));
-    try io.sleep(.fromMilliseconds(25), .awake);
-    try testing.expect(!completed.load(.acquire));
+    // The first ring can earn ACKs even before the next tryWrite. The
+    // second fills the same storage and cannot leave until the client reads.
+    const ring = LossSizing.limits.stream_ring;
+    try testing.expectEqual(ring, try reply.tryWrite(io, &streaming_body));
+    try writeAll(reply, io, streaming_body[ring .. 2 * ring]);
+    const rest = streaming_body[2 * ring ..];
+    try testing.expectError(error.NoSpace, reply.tryWrite(io, rest));
 
     var response: [streaming_body.len + 1]u8 = undefined;
-    try testing.expectEqualSlices(u8, &streaming_body, try readAll(stream, io, &response));
-    try testing.expect(completed.load(.acquire));
+    var reading = try io.concurrent(readAll, .{ stream, io, &response });
+    defer _ = reading.cancel(io) catch {};
+    try writeAll(reply, io, rest);
+    try reply.shutdown(io, .send);
+    try testing.expectEqualSlices(u8, &streaming_body, try reading.await(io));
     stream.close(io);
-    connection.close(io);
-    try serving.await(io);
+    client.close(io);
+    try testing.expectError(error.ConnectionClosed, server.acceptStream(io));
 }
 
 fn acceptSilentlyLoss(io: Io) !void {
