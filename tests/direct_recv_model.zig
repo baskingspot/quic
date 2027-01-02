@@ -447,8 +447,8 @@ const Model = struct {
 
     fn apply(self: *Model, packet: Packet) void {
         const end = packet.offset + packet.len;
-        // Base stream semantics charge only a non-empty frame's end offset.
-        if (packet.len > 0) self.highest = @max(self.highest, end);
+        // RFC 9000 §4.5: FIN also declares a size when it carries no data.
+        if (packet.len > 0 or packet.fin) self.highest = @max(self.highest, end);
         for (packet.offset..end) |index| self.received[index] = true;
         if (packet.fin) self.final_size = end;
     }
@@ -820,6 +820,7 @@ fn runResetCase(order: ResetOrder, mode: ConsumeMode, seed: u64) !void {
     try testing.expectEqual(ReceiveStream.State.reset_recvd, direct.recv().state);
     try testing.expectEqual(ordinary.recv().highest, direct.recv().highest);
     try testing.expectEqual(ordinary.conn.receive_window.used, direct.conn.receive_window.used);
+    try testing.expectEqual(@as(u64, source.len), direct.conn.receive_window.used);
     if (order == .before) {
         try testing.expectEqual(@as(u32, 0), callback.calls);
         try testing.expectEqual(@as(u32, 0), callback.len);
@@ -827,7 +828,6 @@ fn runResetCase(order: ResetOrder, mode: ConsumeMode, seed: u64) !void {
         const expected: u32 = @intCast(if (mode == .full) source.len else source.len / 2);
         try testing.expectEqual(@as(u32, 1), callback.calls);
         try testing.expectEqualSlices(u8, source[0..expected], callback.output[0..callback.len]);
-        try testing.expectEqual(@as(u64, source.len), direct.conn.receive_window.used);
         var discarded: [source.len]u8 = undefined;
         try testing.expectError(error.StreamState, ordinary.recv().readInto(&discarded));
     }

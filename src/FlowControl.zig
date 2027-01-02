@@ -16,8 +16,8 @@ const FlowControl = @This();
 
 /// The limit this endpoint has advertised to its peer.
 limit: u64,
-/// The sum of the highest offsets received across all streams, which is what
-/// §4.1 says the limit is compared against.
+/// Sum of the stream charges, including closed streams (§19.9). Each charge
+/// is the highest data end until FIN or RESET_STREAM declares the final size.
 used: u64,
 /// §4.2: the window this receiver keeps open ahead of what the application has
 /// consumed. A raise moves the advertised limit; this is the size of the
@@ -68,16 +68,15 @@ pub fn onStreamProgress(self: *FlowControl, delta: u64) Error!void {
 /// §4.2: the limit to put in a MAX_DATA frame, or null when the peer already
 /// has enough credit.
 ///
-/// `consumed` is how many bytes the application has taken out of its receive
-/// rings, which is the only thing that may open a window: advertising credit
-/// the ring cannot back is how a receiver talks itself into `error.NoSpace`.
+/// `consumed` counts bytes the application read and the remaining credit of
+/// retired streams. A reset can retire bytes that never reached the ring.
 /// The target keeps `window` bytes ahead of consumption, and a raise is worth a
 /// frame once a quarter of the window has been consumed. Sending that early
 /// keeps credit ahead of a slow-start sender; waiting for half can leave the
 /// peer flow-control blocked for an RTT. The quarter window is the hysteresis:
 /// without it, every read call that consumed a byte would owe a frame.
 pub fn nextLimit(self: *const FlowControl, consumed: u64) ?u64 {
-    // The application cannot have read what never arrived.
+    // The receiver cannot return more credit than the peer spent.
     assert(consumed <= self.used);
     assert(self.limit >= consumed);
 

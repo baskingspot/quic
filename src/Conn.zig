@@ -3444,11 +3444,18 @@ fn onStreamFrame(
 
     const entry = (try self.streamForReceive(frame_stream.id)) orelse return;
     const before = entry.recv.highest;
+    // Only Recv can increase the charge. Check both limits before a direct
+    // callback, a ring write or a FIN changes any stream state.
+    if (entry.recv.state == .recv and (frame_stream.fin or frame_stream.data.len > 0)) {
+        const end = math.add(u64, frame_stream.offset, frame_stream.data.len) catch return error.FlowControl;
+        if (end > entry.recv.limit) return error.FlowControl;
+        if (end -| before > self.receive_window.limit - self.receive_window.used) return error.FlowControl;
+    }
     // Direct consumption moves the read point, so event accounting compares
     // unread bytes rather than the contiguous end alone.
     const readable_before = entry.recv.readable();
     const done_before = entry.recv.state == .data_recvd;
-    const direct = try self.directReceive(entry, frame_stream);
+    const direct = self.directReceive(entry, frame_stream);
     const offset = frame_stream.offset + @as(u64, @intCast(direct));
     const data = frame_stream.data[direct..];
     switch (try entry.recv.onData(offset, data, frame_stream.fin)) {
@@ -3459,16 +3466,14 @@ fn onStreamFrame(
         // truncation here.
         .backpressure => return error.NoSpace,
     }
-    // §4.1: the connection window counts the highest offset reached on every
-    // stream, so what moves it is the delta of this stream's own highest. The
-    // counter inside the stream is the only thing that may raise it, and this
-    // subtraction is the one place the two meet: assert it here rather than
-    // trusting a reordering inside `ReceiveStream` never to lower it.
+    // The stream cannot lose credit or spend more than the check above permits.
     assert(entry.recv.highest >= before);
-    if (before == 0 and entry.recv.highest > 0) entry.recv.noteDataReceived(now);
-    const conn_before = self.receive_window.used;
-    try self.receive_window.onStreamProgress(entry.recv.highest - before);
-    if (conn_before == 0 and self.receive_window.used > 0) self.receive_window.noteDataReceived(now);
+    self.receive_window.onStreamProgress(entry.recv.highest - before) catch unreachable;
+    // A reset or an empty FIN can spend credit before the first data arrives.
+    if (frame_stream.data.len > 0 and !entry.recv.isTerminal() and entry.recv.state != .reset_recvd) {
+        entry.recv.noteDataReceived(now);
+        self.receive_window.noteDataReceived(now);
+    }
 
     const news: StreamEvent = .{
         .stream_id = frame_stream.id,
@@ -3485,7 +3490,7 @@ fn onStreamFrame(
 
 /// Deliver the eligible prefix synchronously. The whole frame's new highest
 /// offset is checked before the callback has an externally visible side effect.
-fn directReceive(self: *Conn, entry: *Stream, value: frame.Stream) Error!usize {
+fn directReceive(self: *Conn, entry: *Stream, value: frame.Stream) usize {
     const hook = self.direct_recv orelse return 0;
     const ready = switch (self.role) {
         .server => self.handshakeConfirmed(),
@@ -3497,14 +3502,6 @@ fn directReceive(self: *Conn, entry: *Stream, value: frame.Stream) Error!usize {
     if (recv.readable() != 0 or recv.pending_len != 0) return 0;
     if (value.offset != recv.read_offset) return 0;
 
-    const data_len: u64 = @intCast(value.data.len);
-    const end = math.add(u64, value.offset, data_len) catch return error.FlowControl;
-    if (end > recv.limit) return error.FlowControl;
-    const delta = end -| recv.highest;
-    if (delta > self.receive_window.limit -| self.receive_window.used) {
-        return error.FlowControl;
-    }
-
     const consumed = hook.on_data(hook.ctx, value.id, value.data);
     assert(consumed <= value.data.len);
     if (consumed > 0) recv.advanceInOrderDirect(consumed);
@@ -3513,10 +3510,9 @@ fn directReceive(self: *Conn, entry: *Stream, value: frame.Stream) Error!usize {
 
 /// §19.4: the peer gave up on the sending half of a stream it opened.
 ///
-/// The receive half ends in Reset Recvd and the application reads the code with
-/// `ReceiveStream.readReset`. §4.5 applies to the final size the frame names, so
-/// a size that disagrees with one already known is FINAL_SIZE_ERROR and one past
-/// the advertised limit is FLOW_CONTROL_ERROR, both from `onReset`.
+/// The receive half ends in Reset Recvd and the application reads the code
+/// with `ReceiveStream.readReset`. The final size counts against both limits
+/// even if no STREAM frame arrived (§4.5).
 fn onResetStream(
     self: *Conn,
     space: SpaceId,
@@ -3528,13 +3524,11 @@ fn onResetStream(
     if (space != .app) return error.WrongFrameSpace;
 
     const entry = (try self.streamForReceive(reset.stream_id)) orelse return;
-    const already_reset = entry.recv.state == .reset_recvd;
-    try entry.recv.onReset(reset.error_code, reset.final_size);
-    // §3.2: a duplicate that arrives after the application consumed the reset
-    // changes nothing, so it is reported to nobody.
-    if (already_reset) return;
-    if (entry.recv.state != .reset_recvd) return;
-
+    const delta = (try entry.recv.resetDelta(reset.final_size)) orelse return;
+    // Reserve the credit and event before the reset makes unread bytes
+    // inaccessible. Neither counter changes if either reservation fails.
+    var window = self.receive_window;
+    try window.onStreamProgress(delta);
     try noteStreamEvent(stream_events, stream_count, .{
         .stream_id = reset.stream_id,
         .readable = false,
@@ -3542,6 +3536,8 @@ fn onResetStream(
         .reset = true,
         .reset_owed = null,
     });
+    entry.recv.onReset(reset.error_code, reset.final_size) catch unreachable;
+    self.receive_window = window;
 }
 
 /// The stream a §3.2 flow-control frame names, opening or joining it if the
@@ -9710,6 +9706,102 @@ test "RFC 9000 §19.8, empty frames preserve accounting around direct delivery" 
     try testing.expectEqualStrings("abcdefghi", sink.written());
     try testing.expectEqual(@as(u64, 9), entry.recv.highest);
     try testing.expectEqual(@as(u64, 9), f.server.receive_window.used);
+}
+
+// RFC 9000 §§4.5 and 19.9: a reset can arrive before any stream data.
+// Its final size counts once, even after the application retires the stream.
+test "RFC 9000 §4.5, RESET_STREAM before data charges the final size once" {
+    var f: PeerStreamFixture = .{ .receive_limit = 16 };
+    f.init();
+    const reset: frame.Frame = .{ .reset_stream = .{ .stream_id = 2, .error_code = 7, .final_size = 12 } };
+    const opened = try f.feed(reset);
+    try testing.expectEqual(@as(usize, 1), opened.streams.len);
+    try testing.expect(opened.streams[0].reset);
+    const entry = f.server.stream(2).?;
+    try testing.expectEqual(@as(u64, 12), f.server.receive_window.used);
+    try testing.expectEqual(@as(u64, 12), entry.recv.highest);
+    try testing.expectEqual(@as(u64, 0), entry.recv.readable());
+    try testing.expectEqual(@as(u64, 0), f.server.consumedBytes());
+
+    const duplicate = try f.feedTwo(reset, streamTestFrame(2, 0, "late", false));
+    try testing.expectEqual(@as(usize, 0), duplicate.streams.len);
+    try testing.expectError(error.FinalSize, f.feed(.{ .reset_stream = .{
+        .stream_id = 2,
+        .error_code = 7,
+        .final_size = 13,
+    } }));
+    try testing.expectEqual(@as(u64, 12), f.server.receive_window.used);
+    try testing.expectEqual(@as(u64, 12), (try entry.recv.readReset()).final_size);
+    try testing.expectEqual(@as(usize, 0), (try f.feed(reset)).streams.len);
+    try f.server.closeStream(2);
+    try testing.expectEqual(@as(usize, 0), (try f.feed(reset)).streams.len);
+    try testing.expectEqual(@as(u64, 12), f.server.receive_window.used);
+    try testing.expectEqual(@as(u64, 12), f.server.consumedBytes());
+    var owed: [4]frame.Frame = undefined;
+    try testing.expectEqual(@as(u64, 28), f.server.flowControlOwed(&owed, 0)[0].max_data);
+
+    // A reset spends credit but cannot start the data rate measurement.
+    try testing.expectEqual(@as(?u64, null), f.server.receive_window.last_update);
+    _ = try f.feed(streamTestFrame(6, 0, "next", false));
+    try testing.expectEqual(@as(?u64, 0), f.server.receive_window.last_update);
+    try testing.expectEqual(@as(u64, 16), f.server.receive_window.used);
+}
+
+// RFC 9000 §§4.1 and 4.5: only the gap above the highest offset costs new
+// credit. A rejected reset must leave the bytes and both windows intact.
+test "RFC 9000 §4.5, RESET_STREAM checks connection credit before the reset takes effect" {
+    var f: PeerStreamFixture = .{ .receive_limit = 16 };
+    f.init();
+    _ = try f.feed(streamTestFrame(0, 0, "data", false));
+    const entry = f.server.stream(0).?;
+    try entry.recv.advanceRead(2);
+    _ = try f.feed(streamTestFrame(0, 6, "ij", false));
+    _ = try f.feed(streamTestFrame(4, 0, "other", false));
+    const reset: frame.ResetStream = .{ .stream_id = 0, .error_code = 9, .final_size = 11 };
+    var proposed = reset;
+    proposed.final_size = 12;
+    try testing.expectError(error.FlowControl, f.feed(.{ .reset_stream = proposed }));
+    proposed.final_size = 7;
+    try testing.expectError(error.FinalSize, f.feed(.{ .reset_stream = proposed }));
+    var count: usize = 0;
+    try testing.expectError(error.NoSpace, f.server.onResetStream(.app, reset, &.{}, &count));
+    try testing.expectEqual(@as(usize, 0), count);
+    try testing.expectEqual(@as(u64, 13), f.server.receive_window.used);
+    try testing.expectEqual(@as(u64, 2), f.server.consumedBytes());
+    try testing.expectEqual(ReceiveStream.State.recv, entry.recv.state);
+    try testing.expectEqual(@as(u64, 8), entry.recv.highest);
+    try testing.expectEqual(@as(?u64, null), entry.recv.final_size);
+    try testing.expectEqual(@as(?u64, null), entry.recv.reset_code);
+    try testing.expectEqualStrings("ta", try entry.recv.peekContiguous());
+
+    _ = try f.feed(.{ .reset_stream = reset });
+    try testing.expectEqual(@as(u64, 16), f.server.receive_window.used);
+    try testing.expectEqual(@as(u64, 11), entry.recv.highest);
+    _ = try entry.recv.readReset();
+    try f.server.closeStream(0);
+    try testing.expectEqual(@as(u64, 11), f.server.consumedBytes());
+    try testing.expectEqual(@as(u64, 16), f.server.receive_window.used);
+}
+
+// RFC 9000 §§4.5 and 19.8: FIN declares the final size even with no payload.
+test "RFC 9000 §4.5, FIN before a gap and a matching reset share one charge" {
+    var f: PeerStreamFixture = .{ .receive_limit = 8 };
+    f.init();
+    _ = try f.feed(streamTestFrame(0, 0, "abc", false));
+    const entry = f.server.stream(0).?;
+    try testing.expectError(error.FlowControl, f.feed(streamTestFrame(0, 9, "", true)));
+    try testing.expectEqual(@as(u64, 3), f.server.receive_window.used);
+    try testing.expectEqual(@as(u64, 3), entry.recv.highest);
+    try testing.expectEqual(@as(?u64, null), entry.recv.final_size);
+    _ = try f.feed(streamTestFrame(0, 8, "", true));
+    try testing.expectEqual(ReceiveStream.State.size_known, entry.recv.state);
+    try testing.expectEqual(@as(u64, 8), f.server.receive_window.used);
+    _ = try f.feed(streamTestFrame(0, 3, "def", false));
+    const reset = try f.feed(.{ .reset_stream = .{ .stream_id = 0, .error_code = 1, .final_size = 8 } });
+    try testing.expectEqual(@as(usize, 1), reset.streams.len);
+    try testing.expect(reset.streams[0].reset);
+    try testing.expectEqual(@as(u64, 8), f.server.receive_window.used);
+    try testing.expectEqual(@as(u64, 8), entry.recv.highest);
 }
 
 test "RFC 9000 §19.4, RESET_STREAM orders around direct delivery in one packet" {

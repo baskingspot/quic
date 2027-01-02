@@ -863,6 +863,9 @@ All notable changes to quic are recorded here. The format follows
 - `ReceiveStream` reassembles out-of-order data into a contiguous stream in a
   ring the caller owns, enforces the §4.1 stream limit as FLOW_CONTROL_ERROR,
   pins the §4.5 final size, and reports the MAX_STREAM_DATA it owes.
+  `Conn` counts the final size from `RESET_STREAM` or `FIN` against connection
+  credit once. A final size below received data returns `error.FinalSize`.
+  `ReceiveStream.resetDelta` checks a reset without a state change.
   `ReceiveStream.readReset` returns `ReceiveStream.Reset` with both
   `error_code` and the exact wire `final_size`; `Driver.Event.stream_reset`
   carries the same `final_size` alongside `stream_id` and `error_code`.

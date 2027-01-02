@@ -85,7 +85,8 @@ pending_len: usize,
 /// Optional connection-wide shared overflow pool attached by `Conn`.
 range_pool: ?*RangePool,
 overflow_head: u16,
-/// The highest byte offset received, contiguous or not.
+/// The flow-control charge: the highest data end, or the final size once
+/// FIN or RESET_STREAM declares it, even if some bytes never arrive.
 highest: u64,
 /// §4.1: the limit we last advertised, as an absolute offset.
 limit: u64,
@@ -322,14 +323,10 @@ pub fn onData(self: *ReceiveStream, offset: u64, data: []const u8, fin: bool) Er
     if (self.state == .data_read) return .accepted;
 
     const end = offset + data.len;
-    if (self.final_size) |size| {
-        // §4.5: a final size cannot change, and nothing may arrive past it.
-        // Split: the two halves are different violations of §4.5.
+    if (fin) {
+        try self.checkFinalSize(end);
+    } else if (self.final_size) |size| {
         if (end > size) return error.FinalSize;
-        if (data.len > 0) {
-            if (offset >= size) return error.FinalSize;
-        }
-        if (fin and end != size) return error.FinalSize;
     }
 
     // §4.1: the limit is an absolute offset, and the final size counts against
@@ -351,8 +348,9 @@ pub fn onData(self: *ReceiveStream, offset: u64, data: []const u8, fin: bool) Er
     if (data.len > 0) {
         try self.noteRange(offset, end);
         self.store(offset, data);
-        self.highest = @max(self.highest, end);
     }
+    // §4.5: a bare FIN declares a final size. An empty non-FIN does not.
+    if (data.len > 0 or fin) self.highest = @max(self.highest, end);
 
     if (fin and self.final_size == null) self.final_size = end;
     if (fin and self.state == .recv) self.state = .size_known;
@@ -367,15 +365,29 @@ pub fn onData(self: *ReceiveStream, offset: u64, data: []const u8, fin: bool) Er
     return .accepted;
 }
 
+/// RFC 9000 §20.1: both ways to declare the final size must cover all
+/// previously received data and agree with any earlier declaration.
+fn checkFinalSize(self: *const ReceiveStream, size: u64) Error!void {
+    if (size < self.highest) return error.FinalSize;
+    if (self.final_size) |known| {
+        if (size != known) return error.FinalSize;
+    }
+}
+
+/// Check a RESET_STREAM without a state change. Return the extra credit
+/// it needs, or null for a duplicate or a terminal stream. A first reset
+/// can cost zero and still need an event.
+pub fn resetDelta(self: *const ReceiveStream, final_size: u64) Error!?u64 {
+    try self.checkFinalSize(final_size);
+    if (final_size > self.limit) return error.FlowControl;
+    if (self.state == .reset_recvd or self.isTerminal()) return null;
+    return final_size - self.highest;
+}
+
 /// §3.2: a RESET_STREAM. Legal in Recv, Size Known, and after the data is in.
 pub fn onReset(self: *ReceiveStream, error_code: u64, final_size: u64) Error!void {
-    if (self.state == .data_read or self.state == .reset_read) return;
-    // §4.5: the final size from a reset must agree with one already known.
-    if (self.final_size) |size| {
-        if (size != final_size) return error.FinalSize;
-    }
-    if (final_size > self.limit) return error.FlowControl;
-
+    _ = (try self.resetDelta(final_size)) orelse return;
+    self.highest = final_size;
     self.final_size = final_size;
     self.reset_code = error_code;
     self.state = .reset_recvd;
@@ -591,6 +603,30 @@ test "RFC 9000 §4.5, the final size cannot change" {
     try testing.expectError(error.FinalSize, stream.onData(4, "e", false));
     // A reset with another final size.
     try testing.expectError(error.FinalSize, stream.onReset(0, 6));
+}
+
+// RFC 9000 §§4.5 and 20.1: even a first final size must cover all data,
+// including a range that the application cannot read across a gap.
+test "RFC 9000 §4.5, neither RESET_STREAM nor FIN can set a final size below received data" {
+    var ring: [16]u8 = undefined;
+    var stream: ReceiveStream = .init(0, &ring, 16);
+    _ = try stream.onData(8, "ij", false);
+    try testing.expectError(error.FinalSize, stream.onReset(7, 9));
+    try testing.expectError(error.FinalSize, stream.onData(0, "abc", true));
+    try testing.expectError(error.FinalSize, stream.onData(9, "", true));
+    try testing.expectError(error.FlowControl, stream.onReset(7, 17));
+    try testing.expectEqual(State.recv, stream.state);
+    try testing.expectEqual(@as(u64, 10), stream.highest);
+    try testing.expectEqual(@as(u64, 0), stream.readable());
+    try testing.expectEqual(@as(usize, 1), stream.pending_len);
+    try testing.expectEqual(@as(?u64, null), stream.final_size);
+    try testing.expectEqual(@as(?u64, null), stream.reset_code);
+
+    _ = try stream.onData(0, "abcdefgh", false);
+    try testing.expectEqualStrings("abcdefghij", try stream.peekContiguous());
+    try stream.onReset(7, 10);
+    try stream.onReset(8, 10);
+    try testing.expectEqual(@as(u64, 7), (try stream.readReset()).error_code);
 }
 
 test "RFC 9000 §3.2, a reset ends the stream and the application collects the code" {
