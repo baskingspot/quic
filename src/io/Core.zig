@@ -117,6 +117,9 @@ accept_state: AcceptState,
 conn: *Conn = undefined,
 /// The runtime-neutral protocol driver backing this core.
 driver: Driver = undefined,
+/// Handshake, stream acceptance and stream credit waits share this condition.
+/// It survives `reset` so a waiter from the old generation can still return.
+changed: Io.Condition,
 /// Total writers currently parked across `storage.slots`.
 write_waiters: u16,
 
@@ -163,6 +166,7 @@ pub fn init(self: *Core, options: Options) void {
         .accept_state = .none,
         .conn = options.conn,
         .driver = undefined,
+        .changed = .init,
         .write_waiters = 0,
     };
     self.driver.init(.{
@@ -241,7 +245,7 @@ pub fn begin(self: *Core, config: Conn.Config, first: ?[]u8) void {
 pub fn awaitEstablished(self: *Core, io: Io) (Failure || Io.Cancelable)!void {
     try self.socket.mutex.lock(io);
     defer self.socket.mutex.unlock(io);
-    while (self.phase == .handshaking) try self.socket.changed.wait(io, &self.socket.mutex);
+    while (self.phase == .handshaking) try self.changed.wait(io, &self.socket.mutex);
     if (self.phase == .closed) return self.failure;
     assert(self.phase == .established);
 }
@@ -297,7 +301,7 @@ pub fn acceptStream(self: *Core, io: Io, generation: u64) (Failure || Io.Cancela
             return h;
         }
         try self.alive();
-        try self.socket.changed.wait(io, &self.socket.mutex);
+        try self.changed.wait(io, &self.socket.mutex);
     }
 }
 
@@ -316,7 +320,7 @@ pub fn openStream(
         self.syncDriverPhase();
         return self.driver.tryOpenStream(direction) catch |err| switch (err) {
             error.NotEstablished, error.NoStreamCredit => {
-                try self.socket.changed.wait(io, &self.socket.mutex);
+                try self.changed.wait(io, &self.socket.mutex);
                 continue;
             },
             error.OutOfMemory => return error.OutOfMemory,
@@ -371,13 +375,14 @@ pub fn turn(self: *Core) Io.Cancelable!?Io.Timeout {
     return self.nextTimeout();
 }
 
-/// Condition wakes deferred until `socket.mutex` is released.
+/// Condition wakes for one driver turn. The receiver flushes after unlock.
 pub const PendingWakes = struct {
     connection: ?*Core,
     slots: [16]u16,
     slot_len: u8,
     all_slots: bool,
-    socket_changed: bool,
+    /// Only establishment can put a connection on the socket's accept queue.
+    change: enum { none, streams, established },
     wake_sender: bool,
 
     pub const empty: PendingWakes = .{
@@ -385,11 +390,12 @@ pub const PendingWakes = struct {
         .slots = undefined,
         .slot_len = 0,
         .all_slots = false,
-        .socket_changed = false,
+        .change = .none,
         .wake_sender = false,
     };
 
     pub fn addSlot(self: *PendingWakes, core: *Core, index: u16) void {
+        if (self.connection) |owner| assert(owner == core);
         self.connection = core;
         if (self.all_slots) return;
         for (self.slots[0..self.slot_len]) |existing| {
@@ -405,6 +411,8 @@ pub const PendingWakes = struct {
 
     pub fn flush(self: *const PendingWakes, socket: *Socket) void {
         if (self.connection) |core| {
+            if (self.change == .established) socket.changed.broadcast(socket.io);
+            if (self.change != .none) core.changed.broadcast(socket.io);
             if (self.all_slots) {
                 for (core.storage.slots) |*slot| slot.changed.broadcast(socket.io);
             } else {
@@ -413,7 +421,6 @@ pub const PendingWakes = struct {
                 }
             }
         }
-        if (self.socket_changed) socket.changed.broadcast(socket.io);
         if (self.wake_sender) socket.wake.signal(socket.io);
     }
 };
@@ -460,12 +467,11 @@ fn afterFeed(self: *Core, now: Conn.Duration, wakes: ?*PendingWakes) void {
         self.socket.takeDeadlineWake(self.nextTimeout())
     else
         false;
+    if (!wake_sender) return;
     if (wakes) |pending| {
-        pending.socket_changed = true;
-        if (wake_sender) pending.wake_sender = true;
+        pending.wake_sender = true;
     } else {
-        self.socket.changed.broadcast(self.socket.io);
-        if (wake_sender) self.socket.wake.signal(self.socket.io);
+        self.socket.wake.signal(self.socket.io);
     }
 }
 
@@ -783,65 +789,49 @@ fn syncAfterDriver(self: *Core, now: Conn.Duration, wakes: ?*PendingWakes) void 
 }
 
 fn drainDriverEvents(self: *Core, wakes: ?*PendingWakes) void {
+    // Sender turns and local operations use the same wake targets as the
+    // receiver, but flush them here with the mutex still held.
+    var immediate: PendingWakes = .empty;
+    const pending = wakes orelse &immediate;
+    defer if (wakes == null) immediate.flush(self.socket);
+
     const overflowed = self.driver.takeEventsOverflowed();
+    var streams_changed = false;
     var saw_writable = false;
     while (self.driver.pollEvent()) |ev| {
         switch (ev) {
-            .established => {
-                if (self.phase == .handshaking) {
-                    self.phase = .established;
-                    self.socket.established(self);
-                    self.wakeSocket(wakes);
-                }
-            },
-            .stream_opened, .stream_closed, .stream_credit => {
-                self.wakeSocket(wakes);
-            },
-            .stream_readable => |id| self.wakeStreamId(id, wakes),
-            .stream_reset => |info| self.wakeStreamId(info.stream_id, wakes),
-            .stream_stopped => |info| self.wakeStreamId(info.stream_id, wakes),
+            .stream_opened, .stream_closed, .stream_credit => streams_changed = true,
+            .stream_readable => |id| self.wakeStreamId(id, pending),
+            .stream_reset => |info| self.wakeStreamId(info.stream_id, pending),
+            .stream_stopped => |info| self.wakeStreamId(info.stream_id, pending),
             .stream_writable => saw_writable = true,
-            .failed, .closed => {},
+            .established, .failed, .closed => {},
         }
     }
+    // The queue can drop `.established` on overflow. A wake alone cannot
+    // complete `awaitEstablished` or put the connection on the accept queue.
+    const established = self.phase == .handshaking and self.driver.phase == .established;
+    if (established) {
+        self.phase = .established;
+        self.socket.established(self);
+    }
+    if (established or streams_changed or overflowed) {
+        pending.connection = self;
+        pending.change = if (established) .established else .streams;
+    }
+    if (overflowed) pending.all_slots = true;
+    if (pending.all_slots) return;
     if (saw_writable and self.write_waiters > 0) {
         for (self.storage.slots, 0..) |*slot, index| {
             if (slot.write_waiters == 0) continue;
-            if (wakes) |pending| {
-                pending.addSlot(self, @intCast(index));
-            } else {
-                slot.changed.broadcast(self.socket.io);
-            }
-        }
-    }
-    if (overflowed) {
-        if (wakes) |pending| {
-            pending.connection = self;
-            pending.all_slots = true;
-            pending.socket_changed = true;
-        } else {
-            for (self.storage.slots) |*slot| slot.changed.broadcast(self.socket.io);
-            self.socket.changed.broadcast(self.socket.io);
+            pending.addSlot(self, @intCast(index));
         }
     }
 }
 
-fn wakeSocket(self: *Core, wakes: ?*PendingWakes) void {
-    if (wakes) |pending| {
-        pending.socket_changed = true;
-    } else {
-        self.socket.changed.broadcast(self.socket.io);
-    }
-}
-
-fn wakeStreamId(self: *Core, id: u64, wakes: ?*PendingWakes) void {
+fn wakeStreamId(self: *Core, id: u64, pending: *PendingWakes) void {
     const entry = self.conn.stream(id) orelse return;
-    const index = self.driver.indexOf(entry);
-    if (wakes) |pending| {
-        pending.addSlot(self, index);
-    } else {
-        self.storage.slots[index].changed.broadcast(self.socket.io);
-    }
+    pending.addSlot(self, self.driver.indexOf(entry));
 }
 
 fn end(self: *Core, err: Failure) void {
@@ -856,7 +846,7 @@ fn end(self: *Core, err: Failure) void {
     }
     self.socket.unregister(self);
     self.socket.closed(self);
-    self.socket.changed.broadcast(self.socket.io);
+    self.changed.broadcast(self.socket.io);
     for (self.storage.slots) |*slot| slot.changed.broadcast(self.socket.io);
 }
 
@@ -1255,6 +1245,160 @@ test "the loss fixture owns the connection IDs its machines borrow" {
     try testing.expectEqual(@intFromPtr(&f.client_id[0]), @intFromPtr(f.core.conn.source_connection_id.ptr));
     try testing.expectEqual(@intFromPtr(&f.client_id[0]), @intFromPtr(f.server.destination_connection_id.ptr));
     try testing.expectEqual(@intFromPtr(&f.server_id[0]), @intFromPtr(f.server.source_connection_id.ptr));
+}
+
+// `Condition.wait` registers the waiter and drops the mutex before its futex
+// call. Run the receiver at exactly that point. A second wait or a missing
+// signal fails with Canceled instead of a timeout or a hung test.
+const WakeProbe = struct {
+    unrelated: ?Step = null,
+    target: Step,
+    waited: bool = false,
+
+    const Step = struct {
+        core: *Core,
+        event: union(enum) { packet: []u8, establish, fail, reuse: Conn.Loss },
+
+        fn run(self: Step) void {
+            const core = self.core;
+            const socket = core.socket;
+            var pending: PendingWakes = .empty;
+            if (!socket.mutex.tryLock()) unreachable;
+            switch (self.event) {
+                .packet => |data| core.onDatagramDeferred(data, &pending),
+                .establish => {
+                    core.driver.noteEstablished();
+                    core.drainDriverEvents(null);
+                },
+                .fail => core.fail(error.IdleTimeout),
+                .reuse => |loss| {
+                    core.fail(error.ConnectionClosed);
+                    core.reset(loss);
+                },
+            }
+            socket.mutex.unlock(socket.io);
+            pending.flush(socket);
+        }
+    };
+
+    const vtable: Io.VTable = blk: {
+        var table = Io.failing.vtable.*;
+        table.futexWait = wait;
+        break :blk table;
+    };
+
+    fn io(self: *WakeProbe) Io {
+        return .{ .userdata = self, .vtable = &vtable };
+    }
+
+    fn wait(ctx: ?*anyopaque, epoch: *const u32, expected: u32, _: Io.Timeout) Io.Cancelable!void {
+        const self: *WakeProbe = @ptrCast(@alignCast(ctx.?));
+        if (self.waited) return error.Canceled;
+        self.waited = true;
+        if (self.unrelated) |step| {
+            step.run();
+            if (@atomicLoad(u32, epoch, .acquire) != expected) return error.Canceled;
+        }
+        self.target.run();
+        if (@atomicLoad(u32, epoch, .acquire) == expected) return error.Canceled;
+    }
+};
+
+// RFC 9000 §§2.1, 19.8 and 19.11: a STREAM opens a stream on its own
+// connection. MAX_STREAMS on a different connection cannot satisfy the wait.
+test "connection wake: acceptStream ignores another core on the same socket" {
+    const f = &loss_fixture;
+    f.* = .{};
+    try f.init();
+    defer f.deinit();
+    const other = &reclaim_fixture;
+    other.* = .{};
+    try other.init();
+    defer other.deinit();
+    other.core.socket = &f.socket;
+    defer other.core.socket = &other.socket;
+
+    try f.core.conn.allowStreams(.uni, 1);
+    _ = (try f.core.conn.writeFlowControl(&f.control, &f.scratch, &f.datagram_out, 128, 0)).?;
+    var credit: [64]u8 = undefined;
+    const n = try other.server.writeFrames(.app, &.{ 0x12, 2 }, &credit, .data(0));
+    var stream: [64]u8 = undefined;
+    // FIN with length zero on server-initiated unidirectional stream 3.
+    const m = try f.server.writeFrames(.app, &.{ 0x0b, 3, 0 }, &stream, .data(0));
+    var probe: WakeProbe = .{
+        .unrelated = .{ .core = &other.core, .event = .{ .packet = credit[0..n] } },
+        .target = .{ .core = &f.core, .event = .{ .packet = stream[0..m] } },
+    };
+    const accepted = try f.core.acceptStream(probe.io(), f.core.generation);
+    try testing.expect(probe.waited);
+    try testing.expectEqual(@as(u64, 2), other.core.conn.peer_max_streams.bidi);
+    try testing.expectEqual(@as(u64, 3), accepted.id);
+}
+
+// RFC 9000 §4.6: only a higher MAX_STREAMS limit grants new credit.
+test "connection wake: openStream ignores a PING and resumes on MAX_STREAMS" {
+    const f = &loss_fixture;
+    f.* = .{};
+    try f.init();
+    defer f.deinit();
+    f.core.conn.peer_max_streams.bidi = 0;
+    var ping: [64]u8 = undefined;
+    const n = try f.server.writeFrames(.app, &.{0x01}, &ping, .data(0));
+    var credit: [64]u8 = undefined;
+    const m = try f.server.writeFrames(.app, &.{ 0x12, 1 }, &credit, .data(0));
+    var probe: WakeProbe = .{
+        .unrelated = .{ .core = &f.core, .event = .{ .packet = ping[0..n] } },
+        .target = .{ .core = &f.core, .event = .{ .packet = credit[0..m] } },
+    };
+    const opened = try f.core.openStream(probe.io(), .bidi, f.core.generation);
+    try testing.expect(probe.waited);
+    try testing.expectEqual(@as(u64, 0), opened.id);
+}
+
+// RFC 9001 §4.1.1: the driver can finish the handshake on a sender turn.
+// The connection and the accept queue both need a wake, even on overflow.
+test "connection wake: a full event queue cannot hide handshake completion" {
+    const f = &loss_fixture;
+    f.* = .{};
+    try f.init();
+    defer f.deinit();
+    var queue: [1]Driver.Event = .{.{ .stream_readable = 0 }};
+    for ([_]bool{ false, true }) |socket_wait| {
+        f.core.phase = .handshaking;
+        f.core.driver.phase = .handshaking;
+        f.core.driver.events.external = &queue;
+        f.core.driver.events.len = 1;
+        var probe: WakeProbe = .{ .target = .{ .core = &f.core, .event = .establish } };
+        if (socket_wait) {
+            try f.socket.mutex.lock(probe.io());
+            defer f.socket.mutex.unlock(probe.io());
+            try f.socket.changed.wait(probe.io(), &f.socket.mutex);
+        } else {
+            try f.core.awaitEstablished(probe.io());
+        }
+        try testing.expect(probe.waited);
+        try testing.expectEqual(Phase.established, f.core.phase);
+    }
+}
+
+// RFC 9000 §§10.1 and 10.2: termination wakes the caller even if the pool
+// reuses its core before the waiter can take the mutex again.
+test "connection wake: failure and immediate reuse release old waiters" {
+    const f = &loss_fixture;
+    f.* = .{};
+    try f.init();
+    defer f.deinit();
+    var probe: WakeProbe = .{ .target = .{
+        .core = &f.core,
+        .event = .{ .reuse = f.loss(0, &f.client_loss) },
+    } };
+    try testing.expectError(error.ConnectionClosed, f.core.acceptStream(probe.io(), f.core.generation));
+    try testing.expect(probe.waited);
+    f.core.phase = .handshaking;
+    f.core.driver.phase = .handshaking;
+    probe = .{ .target = .{ .core = &f.core, .event = .fail } };
+    try testing.expectError(error.IdleTimeout, f.core.awaitEstablished(probe.io()));
+    try testing.expect(probe.waited);
 }
 
 const GatedIo = struct {

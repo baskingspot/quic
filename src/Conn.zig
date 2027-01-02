@@ -23,9 +23,9 @@
 //! and the three `Recovery.Space` values are all in caller storage, and `Conn`
 //! keeps only pointers into them. `Conn.init` returns by value, so a `Recovery`
 //! field here would be left behind by the caller's first assignment and every
-//! space in the copy would point at the pre-move address. `Config.loss` is the
-//! caller's storage instead, which is also what lets a `RecoveryDriver` outlive
-//! a moved connection.
+//! space in the copy would point at the pre-move address. `Config.loss` lets a
+//! `RecoveryDriver` outlive the connection. A `Conn` can move only before first
+//! use. After `pin`, streams can hold pointers into the connection.
 //!
 //! What a lost packet carried is the machine's to send again (§13.3): STREAM
 //! ranges from the caller's own send buffers, CRYPTO from `replayCrypto`, and

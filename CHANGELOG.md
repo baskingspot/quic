@@ -478,6 +478,7 @@ All notable changes to quic are recorded here. The format follows
   endpoint so a client cannot be steered into a probe cluster by a peer that
   chooses its connection IDs. `quic-io` now depends on `baskingspot/stdx`.
 
+- `quic-io` wakes `acceptStream` and `openStream` only for their connection. Unrelated datagrams no longer wake `Endpoint.accept` or handshake waits.
 - `SizingLimits.connections` runs that many connections on one endpoint. Loss
   recovery, TLS drivers, handshake flights, crypto, connection IDs, parameters,
   records, and stream tables are per connection. `listen` starts the socket

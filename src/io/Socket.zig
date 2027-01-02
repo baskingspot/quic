@@ -14,12 +14,13 @@
 //! Both tasks share one `Io.Group`. `stop` cancels and awaits the group, so no
 //! task outlives the storage it references.
 //!
-//! The mutex and conditions belong to the socket. The connection record keeps
-//! the machine and all protocol state that a pool must multiply later.
+//! The socket owns the mutex, sender wake and accept queue condition.
+//! Each connection and stream has its own condition under the same mutex.
 
 const std = @import("std");
 const assert = std.debug.assert;
 const Io = std.Io;
+const builtin = @import("builtin");
 
 const quic = @import("quic");
 const Conn = quic.Conn;
@@ -100,9 +101,8 @@ pub const Storage = struct {
 io: Io,
 socket: Io.net.Socket,
 mutex: Io.Mutex,
-/// The handshake finished, a peer stream arrived, credit grew, or a connection
-/// ended. Every settle wakes every waiter on the socket. This must become per
-/// connection before a busy pool is efficient.
+/// `Endpoint.accept` waits for an established connection or a socket failure.
+/// Stream events wake only the affected `Core` or stream slot.
 changed: Io.Condition,
 /// The sender has something to send.
 wake: Io.Condition,
@@ -124,8 +124,8 @@ capacity: u16,
 allow_accept: bool,
 /// The endpoint's accept and slot-lifecycle callbacks.
 handler: ?Handler = null,
-/// Datagrams processed, including drops. `receiveFirst` waits on this.
-received: u64,
+/// Tests observe drops and half-open connections without a spurious `accept` wake.
+received: if (builtin.is_test) struct { count: u64, changed: Io.Condition } else void,
 /// Whether the task group is running.
 started: bool,
 /// The destination connection IDs this socket answers for, mutated only with
@@ -177,7 +177,7 @@ pub fn init(self: *Socket, options: Options) void {
         .capacity = options.capacity,
         .allow_accept = options.allow_accept,
         .handler = options.handler,
-        .received = 0,
+        .received = if (builtin.is_test) .{ .count = 0, .changed = .init } else {},
         .started = false,
         .routes = undefined,
         .id_len = options.id_len,
@@ -250,8 +250,10 @@ fn receiveTask(self: *Socket) Io.Cancelable!void {
                 .drop => {},
                 .stop => return,
             }
-            self.received += 1;
-            wakes.socket_changed = true;
+            if (builtin.is_test) {
+                self.received.count += 1;
+                self.received.changed.broadcast(self.io);
+            }
         }
         wakes.flush(self);
     }
@@ -271,6 +273,7 @@ fn failAll(self: *Socket, err: Core.Failure) void {
     self.next_wake = .none;
     self.wake.signal(self.io);
     self.changed.broadcast(self.io);
+    if (builtin.is_test) self.received.changed.broadcast(self.io);
 }
 
 /// Queue a newly established connection with the endpoint.

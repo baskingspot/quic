@@ -502,9 +502,6 @@ pub fn Endpoint(comptime S: type) type {
         accepted: [S.limits.connections]*Core,
         accept_head: u16,
         accept_len: u16,
-        /// First datagrams consumed by the direct `receiveFirst` compatibility
-        /// path. The socket's `received` count includes every processed drop.
-        first_received: u64,
         owned_prev: ?*Self,
         owned_next: ?*Self,
 
@@ -719,22 +716,6 @@ pub fn Endpoint(comptime S: type) type {
             return accepted.?;
         }
 
-        /// Wait for the socket loop to process one first datagram. This keeps
-        /// the direct `receiveFirst` tests on the same path while `accept`
-        /// uses the established-connection queue.
-        fn receiveFirst(self: *Self, io: Io) AcceptError!void {
-            // No phase assertion: the receive task may have processed the
-            // datagram before this is called, and the phase is handshaking by
-            // then. The loop below is what waits for it either way.
-            try self.socket.mutex.lock(io);
-            defer self.socket.mutex.unlock(io);
-            while (self.cores[0].phase == .listening and self.first_received == self.socket.received) {
-                if (self.socket.failure) |err| return err;
-                try self.socket.changed.wait(io, &self.socket.mutex);
-            }
-            if (self.first_received < self.socket.received) self.first_received += 1;
-        }
-
         /// Connect to `config.peer` and return once the handshake is done. The
         /// endpoint owns the socket from here, so `deinit` follows a failed
         /// `connect` too. `allocator` is as in `listen`.
@@ -890,7 +871,6 @@ pub fn Endpoint(comptime S: type) type {
             self.pool_capacity = 0;
             self.accept_head = 0;
             self.accept_len = 0;
-            self.first_received = 0;
             var seed: u64 = undefined;
             io.random(mem.asBytes(&seed));
             self.socket.init(.{
@@ -1828,6 +1808,17 @@ fn clientInitial(out: *[Conn.min_initial_datagram]u8, dcid: *const [8]u8) void {
     assert(sealed == out.len);
 }
 
+/// Wait under the socket mutex for the receiver to process `count` datagrams.
+/// A drop counts but cannot wake `Endpoint.accept`.
+fn waitReceived(socket: *Socket, count: u64) !void {
+    const io = socket.io;
+    const deadline = Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake });
+    while (socket.received.count < count) {
+        if (socket.failure) |err| return err;
+        try socket.received.changed.waitTimeout(io, &socket.mutex, .{ .deadline = deadline });
+    }
+}
+
 test "RFC 9000 §8.1, a first datagram that does not open leaves the endpoint as it was, and a genuine one then opens" {
     var threaded: Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
@@ -1869,16 +1860,19 @@ test "RFC 9000 §8.1, a first datagram that does not open leaves the endpoint as
     var noise = genuine;
     io.random(noise[26..]);
 
-    for ([_]*const [Conn.min_initial_datagram]u8{ &bad_tag, &too_long, &noise }) |datagram| {
+    try test_endpoint.socket.mutex.lock(io);
+    defer test_endpoint.socket.mutex.unlock(io);
+    const invalid = [_]*const [Conn.min_initial_datagram]u8{ &bad_tag, &too_long, &noise };
+    for (invalid, 1..) |datagram, count| {
         try sender.send(io, &address, datagram);
-        try test_endpoint.receiveFirst(io);
+        try waitReceived(&test_endpoint.socket, count);
         try testing.expectEqual(Core.Phase.listening, test_endpoint.cores[0].phase);
         try testing.expect(test_endpoint.cores[0].peer.eql(&nowhere));
     }
 
     // The next datagram, from anyone, is a first attempt: this one is.
     try sender.send(io, &address, &genuine);
-    try test_endpoint.receiveFirst(io);
+    try waitReceived(&test_endpoint.socket, invalid.len + 1);
     try testing.expectEqual(Core.Phase.handshaking, test_endpoint.cores[0].phase);
     try testing.expect(test_endpoint.cores[0].peer.eql(&sender.address));
 }
@@ -1929,11 +1923,8 @@ test "RFC 9000 §5.1, two first Initials open two cores on one endpoint" {
     // a broken pool fails here instead of hanging the suite.
     try pair_endpoint.socket.mutex.lock(io);
     defer pair_endpoint.socket.mutex.unlock(io);
-    while (pair_endpoint.socket.live < 2) {
-        pair_endpoint.socket.changed.waitTimeout(io, &pair_endpoint.socket.mutex, .{
-            .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake },
-        }) catch return error.TestTimedOut;
-    }
+    try waitReceived(&pair_endpoint.socket, 2);
+    try testing.expectEqual(@as(u16, 2), pair_endpoint.socket.live);
 
     var seen: [2]bool = .{ false, false };
     for (&pair_endpoint.cores) |*core| {
@@ -1951,13 +1942,8 @@ test "RFC 9000 §5.1, two first Initials open two cores on one endpoint" {
     third_id[7] = 3;
     var third: [Conn.min_initial_datagram]u8 = undefined;
     clientInitial(&third, &third_id);
-    const before = pair_endpoint.socket.received;
     try sender.send(io, &address, &third);
-    while (pair_endpoint.socket.received == before) {
-        pair_endpoint.socket.changed.waitTimeout(io, &pair_endpoint.socket.mutex, .{
-            .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake },
-        }) catch return error.TestTimedOut;
-    }
+    try waitReceived(&pair_endpoint.socket, 3);
     try testing.expectEqual(@as(u16, 2), pair_endpoint.socket.live);
     for (&pair_endpoint.cores) |*core| try testing.expect(!mem.eql(u8, core.initial_id, &third_id));
 }

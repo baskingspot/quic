@@ -1287,10 +1287,12 @@ fn connectPool(endpoint: *Endpoint, io: Io, peer: Io.net.IpAddress) !quic_io.Con
 }
 
 fn awaitPoolClosed(io: Io, index: usize) !void {
-    try test_pool_server.socket.mutex.lock(io);
-    defer test_pool_server.socket.mutex.unlock(io);
-    while (test_pool_server.cores[index].phase != .closed) {
-        try test_pool_server.socket.changed.wait(io, &test_pool_server.socket.mutex);
+    const core = &test_pool_server.cores[index];
+    const deadline = Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake });
+    try core.socket.mutex.lock(io);
+    defer core.socket.mutex.unlock(io);
+    while (core.phase != .closed) {
+        try core.changed.waitTimeout(io, &core.socket.mutex, .{ .deadline = deadline });
     }
 }
 
