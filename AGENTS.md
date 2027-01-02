@@ -40,10 +40,9 @@ the socket shell; the driver and TLS come with it.
   `protection.sealPacket` and `protection.openPacket`. The header codecs and
   the frame codec still read and write plaintext; a caller protects a packet
   after building it and unprotects one before parsing its frames.
-- No hand-rolled cipher, MAC, or constant-time comparison, ever. The AEADs,
-  AES-ECB, ChaCha20, and HKDF are `std.crypto`. A suite std does not provide is
-  a missing feature, not an invitation: TLS_AES_256_GCM_SHA384 is absent
-  because it needs SHA-384, and it says so in the doc comment.
+- Never write a cipher, MAC, or constant-time comparison. Use `baskingspot/crypto`
+  for AEAD and `std.crypto` for AES-ECB, ChaCha20, and HKDF. Use
+  `Suite.secretLength()` for TLS secrets. Initial secrets always use SHA-256.
 - Initial keys come from the connection ID, not from TLS (RFC 9001 §5.2), so
   Initial protection is testable against Appendix A with no handshake. The TLS
   handshake itself, and the traffic secrets it produces, are a separate gate.

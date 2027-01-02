@@ -1,10 +1,7 @@
-//! RFC 9001 Appendix A, pinned byte for byte.
+//! RFC 9001 Appendix A and independent AES-256-GCM test vectors.
 //!
-//! The vectors are the RFC's own worked example: the client Initial it prints
-//! in A.2 and the server Initial in A.3, both with AES-128-GCM, and the
-//! ChaCha20-Poly1305 short header packet from A.5. A protection implementation
-//! that produces one of these packets byte for byte is not close to correct, it
-//! is correct on the path those bytes take.
+//! RFC 9001 gives the client and server Initials in A.2 and A.3 and a
+//! ChaCha20-Poly1305 packet in A.5. The AES-256-GCM values come from OpenSSL.
 //!
 //! This file lives outside `src/` so the vectors stay out of the package a
 //! consumer fetches.
@@ -156,6 +153,73 @@ test "RFC 9001 A.5, the ChaCha20 short header packet" {
     );
     try testing.expectEqual(@as(u64, 654360564), opened.packet_number);
     try testing.expectEqualSlices(u8, &data.chacha_plaintext, opened.payload);
+}
+
+// RFC 9001 §5.1, §5.3, §5.4.3, §6.1 and RFC 9369 §3.3.2. OpenSSL 3.5.9
+// TLS13-KDF (EXPAND_ONLY, SHA384, prefix "tls13 ", empty context) produced
+// the keys. `openssl enc -aes-256-ecb -nopad` gave the first five mask bytes.
+// EVP_aes_256_gcm sealed a PING with packet number zero (nonce = IV).
+test "TLS_AES_256_GCM_SHA384 matches OpenSSL for QUIC v1 and v2 through a key update" {
+    const hex = data.hex;
+    const secret = comptime hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" ++
+        "202122232425262728292a2b2c2d2e2f");
+    const sample = comptime hex("000102030405060708090a0b0c0d0e0f");
+    const cases = comptime [_]struct {
+        version: quic.packet.Version,
+        key: [32]u8,
+        iv: [12]u8,
+        hp: [32]u8,
+        mask: [5]u8,
+        sealed: [17]u8,
+        next_secret: [48]u8,
+        next_key: [32]u8,
+        next_iv: [12]u8,
+    }{
+        .{
+            .version = .v1,
+            .key = hex("95c517eea81b6469ff8f27a065fd04c1a27b3023591b93e273a9df5f921d1f68"),
+            .iv = hex("a8d8316bf5bb0bbfa74cbf17"),
+            .hp = hex("307135de335efef95873468a03d3dfa1e38050df7cc6ab7f22fd7aced73b66e5"),
+            .mask = hex("2cff08d4b9"),
+            .sealed = hex("44b84d542c2829d0f1c8a0b4d9d2583112"),
+            .next_secret = hex("d21f524277390ba96b86484d9c687f850f1e4d1f997033bba06051129179a762" ++
+                "a94067d065f3f715e83d65a7bf8c79b9"),
+            .next_key = hex("1a8ec1b9043b8a548f7780a26fd9f9cfb8f3eccf5fe64cd5879769c455e84e8c"),
+            .next_iv = hex("d710ad4869fa86124824cbb1"),
+        },
+        .{
+            .version = .v2,
+            .key = hex("14e4a47ecdc8b1251dc9b79bc1a7e2d1ca02ed74bb2681f2ed84b86917dfa814"),
+            .iv = hex("ae59bef75ac7aeb9ab58ef0f"),
+            .hp = hex("d2b9adbe4cceb2b521e5f06c660c6619a99b5fad02c1e5af86b56e8e0190ec91"),
+            .mask = hex("dab86af4a2"),
+            .sealed = hex("9e2fe75fbc0403833d91b62dd972a14549"),
+            .next_secret = hex("5d745f2979be4db8e0cee23c76e261c7dd642f4181be807cef5b222c3d249eea" ++
+                "8aef3941a4bb072775e4cf0bf1eae44c"),
+            .next_key = hex("16b58be08573ad797179d693ae9c7d7f5bbad821cd12c50dd441d02796b2ef07"),
+            .next_iv = hex("321af7498ce594b7874ae725"),
+        },
+    };
+    for (cases) |case| {
+        var keys = try protection.deriveKeys(&secret, .aes_256_gcm, case.version);
+        defer keys.deinit();
+        try testing.expectEqualSlices(u8, &case.key, keys.keyBytes());
+        try testing.expectEqualSlices(u8, &case.iv, &keys.iv);
+        try testing.expectEqualSlices(u8, &case.hp, keys.headerKeyBytes());
+        try testing.expectEqualSlices(u8, &case.mask, &protection.mask(&keys, sample));
+        var sealed: [17]u8 = undefined;
+        try protection.seal(&keys, 0, "\x43\x00\x00\x00\x00", "\x01", &sealed);
+        try testing.expectEqualSlices(u8, &case.sealed, &sealed);
+
+        const next_secret = protection.updateSecret(secret, case.version);
+        try testing.expectEqualSlices(u8, &case.next_secret, &next_secret);
+        var next = protection.updateKeys(next_secret, keys.hp, keys.suite, case.version);
+        defer next.deinit();
+        try testing.expectEqualSlices(u8, &case.next_key, next.keyBytes());
+        try testing.expectEqualSlices(u8, &case.next_iv, &next.iv);
+        try testing.expectEqualSlices(u8, &case.hp, next.headerKeyBytes());
+        try testing.expectEqualSlices(u8, &case.mask, &protection.mask(&next, sample));
+    }
 }
 
 test "RFC 9001 A.2, one bit of the packet and the tag does not verify" {

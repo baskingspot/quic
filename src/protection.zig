@@ -1,34 +1,18 @@
-//! Initial packet protection, RFC 9001 §5.
+//! Packet protection and key updates, RFC 9001 §5 and §6.
 //!
-//! Initial keys come from the Destination Connection ID the client put in its
-//! first Initial packet, not from TLS (§5.2), so a server can open the first
-//! packet before any handshake exists. That is the whole reason this module can
-//! be written and tested before the handshake work lands.
+//! Initial packets use AES-128-GCM and SHA-256 with keys from the client's
+//! first Destination Connection ID (§5.2). TLS selects the suite and supplies
+//! the traffic secrets for Handshake and 1-RTT packets. `version.properties`
+//! supplies the salt and labels for each QUIC version (RFC 9369 §3.3).
 //!
-//! The salt and the labels are the version's, not the protocol's: RFC 9369 §3
-//! gives version 2 its own, and ~version.properties~ is the one place that
-//! picks them. Everything in this module above that selection is identical for
-//! both versions, which is the point of the exercise.
-//!
-//! The AEAD is AES-128-GCM for Initial packets (§5.3, and §5.5 says AES header
-//! protection applies until TLS picks a suite). TLS_AES_256_GCM_SHA384 is a
-//! later addition, not a missing primitive: std has the SHA-384 HMAC and
-//! AES-256-GCM, so it is a suite enum arm and a key schedule, not a cipher to
-//! write. The header protection key
-//! arrives with the label `quic hp` and masks the low four bits of the first
-//! byte of a long header and the packet number (§5.4.1), sampling the
-//! ciphertext four bytes past the packet number.
-//!
-//! Order matters and this module keeps it: a sender seals the payload and then
-//! applies header protection; a receiver removes header protection first,
-//! because the packet number length is inside the masked bits, then decrypts.
-//!
-//! The ciphers are std's. Nothing here implements a primitive, and the constant
-//! time comparison inside the AEAD tag check is std's, not ours.
+//! A sender seals the payload before it applies header protection. A receiver
+//! removes header protection first because the mask covers the packet number
+//! length (§5.4.1).
 
 const std = @import("std");
 const crypto = std.crypto;
 const Aes128 = crypto.core.aes.Aes128;
+const Aes256 = crypto.core.aes.Aes256;
 const ChaCha20Ietf = crypto.stream.chacha.ChaCha20IETF;
 const assert = std.debug.assert;
 const mem = std.mem;
@@ -41,29 +25,27 @@ const hkdf = @import("hkdf.zig");
 const packet_number = @import("packet_number.zig");
 const version = @import("version.zig");
 
+/// Storage for either hash. `Suite.secretLength` gives the number of active bytes.
+pub const max_secret_length = @max(secret_length, hkdf.HkdfSha384.prk_length);
+/// The length of an Initial or SHA-256 traffic secret. For TLS, use `Suite.secretLength`.
 pub const secret_length = hkdf.secret_length;
 
-/// The AEADs this package protects packets with today. TLS_AES_256_GCM_SHA384
-/// is not wired up; its parts are in std.
 pub const Suite = enum {
     aes_128_gcm,
     chacha20_poly1305,
+    aes_256_gcm,
 
-    /// The size of the traffic secret the suite's KDF produces. Both suites
-    /// here are SHA-256, so 32 bytes. A 48-byte secret is
-    /// TLS_AES_256_GCM_SHA384, which this package does not implement, and
-    /// `deriveKeys` says so by returning an error rather than reading the first
-    /// 32 bytes of a longer secret.
-    pub fn secretLength(_: Suite) usize {
-        return secret_length;
+    /// RFC 9001 §5.1: the hash of the negotiated TLS suite sets this length.
+    pub fn secretLength(self: Suite) usize {
+        return switch (self) {
+            .aes_128_gcm, .chacha20_poly1305 => secret_length,
+            .aes_256_gcm => hkdf.HkdfSha384.prk_length,
+        };
     }
 
     /// The AEAD key and header protection key length for the suite (§5.1).
     pub fn keyLength(self: Suite) usize {
-        return switch (self) {
-            .aes_128_gcm => 16,
-            .chacha20_poly1305 => 32,
-        };
+        return backendSuite(self).keyLen();
     }
 };
 
@@ -82,8 +64,7 @@ pub const Error = error{
     NoSpace,
     /// The packet ended inside its tag or its header.
     Truncated,
-    /// A traffic secret whose length does not match the suite: 48 bytes means a
-    /// SHA-384 suite, which this package does not implement.
+    /// The traffic secret length does not match the negotiated hash.
     SecretLengthMismatch,
 };
 
@@ -111,8 +92,11 @@ fn KeysOf(comptime AeadCtx: type) type {
         /// the AES-GCM schedule and GHASH tables here instead of rebuilding them
         /// for every packet.
         aead_ctx: AeadCtx,
-        /// Cached AES schedule for header-protection sampling.
-        hp_ctx: crypto.core.aes.AesEncryptCtx(Aes128),
+        /// `suite` selects the cached AES schedule. ChaCha20 uses `hp` directly.
+        hp_ctx: union {
+            aes128: crypto.core.aes.AesEncryptCtx(Aes128),
+            aes256: crypto.core.aes.AesEncryptCtx(Aes256),
+        },
 
         pub fn keyBytes(self: *const Self) []const u8 {
             return self.key[0..self.suite.keyLength()];
@@ -137,6 +121,7 @@ fn KeysOf(comptime AeadCtx: type) type {
 fn backendSuite(suite: Suite) backend.AeadAlgorithm {
     return switch (suite) {
         .aes_128_gcm => .aes_128_gcm,
+        .aes_256_gcm => .aes_256_gcm,
         .chacha20_poly1305 => .chacha20_poly1305,
     };
 }
@@ -154,7 +139,11 @@ fn initKeysOf(comptime K: type, suite: Suite, raw: RawMaterial) K {
         .iv = raw.iv,
         .hp = raw.hp,
         .aead_ctx = undefined,
-        .hp_ctx = Aes128.initEnc(raw.hp[0..16].*),
+        .hp_ctx = switch (suite) {
+            .aes_128_gcm => .{ .aes128 = Aes128.initEnc(raw.hp[0..16].*) },
+            .aes_256_gcm => .{ .aes256 = Aes256.initEnc(raw.hp) },
+            .chacha20_poly1305 => undefined,
+        },
     };
     if (K == Keys) {
         backend.aead.initInto(&out.aead_ctx, backendSuite(suite), out.keyBytes()) catch unreachable;
@@ -171,42 +160,31 @@ fn deriveMaterial(
 ) Error!RawMaterial {
     if (secret.len != suite.secretLength()) return error.SecretLengthMismatch;
 
-    var key: [32]u8 = @splat(0);
-    var hp: [32]u8 = @splat(0);
-    const labels = version.properties(wire_version);
-    const sha256_secret: [secret_length]u8 = secret[0..secret_length].*;
-    const iv = hkdf.expandLabel(nonce_length, sha256_secret, labels.iv_label, "");
     switch (suite) {
-        .aes_128_gcm => {
-            const raw_key = hkdf.expandLabel(16, sha256_secret, labels.key_label, "");
-            const raw_hp = hkdf.expandLabel(16, sha256_secret, labels.hp_label, "");
-            @memcpy(key[0..16], &raw_key);
-            @memcpy(hp[0..16], &raw_hp);
-        },
-        .chacha20_poly1305 => {
-            key = hkdf.expandLabel(32, sha256_secret, labels.key_label, "");
-            hp = hkdf.expandLabel(32, sha256_secret, labels.hp_label, "");
+        inline else => |selected| {
+            const len = comptime selected.secretLength();
+            return expandMaterial(secret[0..len].*, null, selected, wire_version);
         },
     }
-    return .{ .key = key, .iv = iv, .hp = hp };
 }
 
-fn updateMaterial(
-    secret: [secret_length]u8,
-    hp: [32]u8,
+// RFC 9001 §5.1 and §6.1: only the first epoch derives a header key.
+fn expandMaterial(
+    secret: anytype,
+    previous_hp: ?[32]u8,
     suite: Suite,
     wire_version: version.Version,
 ) RawMaterial {
-    var key: [32]u8 = @splat(0);
+    assert(secret.len == suite.secretLength());
     const labels = version.properties(wire_version);
+    var key: [32]u8 = @splat(0);
+    var hp: [32]u8 = previous_hp orelse @splat(0);
     const iv = hkdf.expandLabel(nonce_length, secret, labels.iv_label, "");
     switch (suite) {
-        .aes_128_gcm => {
-            const raw_key = hkdf.expandLabel(16, secret, labels.key_label, "");
-            @memcpy(key[0..16], &raw_key);
-        },
-        .chacha20_poly1305 => {
-            key = hkdf.expandLabel(32, secret, labels.key_label, "");
+        inline else => |selected| {
+            const len = comptime selected.keyLength();
+            key[0..len].* = hkdf.expandLabel(len, secret, labels.key_label, "");
+            if (previous_hp == null) hp[0..len].* = hkdf.expandLabel(len, secret, labels.hp_label, "");
         },
     }
     return .{ .key = key, .iv = iv, .hp = hp };
@@ -234,9 +212,8 @@ pub fn initialSecrets(wire_version: version.Version, destination_connection_id: 
 
 /// §5.1: the AEAD key, the IV, and the header protection key from a secret.
 ///
-/// The secret is a slice because its length is the suite's, not ours: TLS 1.3
-/// hands out 32-byte secrets for SHA-256 suites and 48-byte ones for SHA-384,
-/// and a 48-byte secret is refused here instead of being truncated to 32.
+/// TLS supplies 32 bytes for SHA-256 and 48 for SHA-384. A different
+/// length returns `error.SecretLengthMismatch` without truncation.
 ///
 /// The four labels are the version's (RFC 9369 §3.3.2): "quic key" for version
 /// 1, "quicv2 key" for version 2. A key derived for the wrong version is a
@@ -255,42 +232,27 @@ pub fn deriveReceiveKeys(secret: []const u8, suite: Suite, wire_version: version
     return initKeysOf(ReceiveKeys, suite, try deriveMaterial(secret, suite, wire_version));
 }
 
-/// RFC 9001 §6.1, RFC 9369 §3.3.2: derive the next 1-RTT traffic secret from
-/// the current one (`HKDF-Expand-Label(secret, "quic ku" / "quicv2 ku", "", 32)`).
-pub fn updateSecret(secret: [secret_length]u8, wire_version: version.Version) [secret_length]u8 {
+/// RFC 9001 §6.1 and RFC 9369 §3.3.2: the next 1-RTT secret has the same
+/// hash and length as the current one (`[32]u8` for SHA-256 or `[48]u8` for SHA-384).
+pub fn updateSecret(secret: anytype, wire_version: version.Version) @TypeOf(secret) {
     const label = version.properties(wire_version).ku_label;
-    return hkdf.expandLabel(secret_length, secret, label, "");
+    return hkdf.expandLabel(secret.len, secret, label, "");
 }
 
-/// RFC 9001 §6.1: derive updated 1-RTT AEAD key and IV from the next traffic
-/// secret while preserving the existing header protection key unchanged.
-pub fn updateKeys(
-    secret: [secret_length]u8,
-    hp: [32]u8,
-    suite: Suite,
-    wire_version: version.Version,
-) Keys {
-    return initKeysOf(Keys, suite, updateMaterial(secret, hp, suite, wire_version));
+/// RFC 9001 §6.1: derive the new key and IV but keep the header key.
+/// `secret` must be the array from `updateSecret` for this suite.
+pub fn updateKeys(secret: anytype, hp: [32]u8, suite: Suite, wire_version: version.Version) Keys {
+    return initKeysOf(Keys, suite, expandMaterial(secret, hp, suite, wire_version));
 }
 
 /// Derive updated directional 1-RTT sending keys (`SendKeys`).
-pub fn updateSendKeys(
-    secret: [secret_length]u8,
-    hp: [32]u8,
-    suite: Suite,
-    wire_version: version.Version,
-) SendKeys {
-    return initKeysOf(SendKeys, suite, updateMaterial(secret, hp, suite, wire_version));
+pub fn updateSendKeys(secret: anytype, hp: [32]u8, suite: Suite, wire_version: version.Version) SendKeys {
+    return initKeysOf(SendKeys, suite, expandMaterial(secret, hp, suite, wire_version));
 }
 
 /// Derive updated directional 1-RTT receiving keys (`ReceiveKeys`).
-pub fn updateReceiveKeys(
-    secret: [secret_length]u8,
-    hp: [32]u8,
-    suite: Suite,
-    wire_version: version.Version,
-) ReceiveKeys {
-    return initKeysOf(ReceiveKeys, suite, updateMaterial(secret, hp, suite, wire_version));
+pub fn updateReceiveKeys(secret: anytype, hp: [32]u8, suite: Suite, wire_version: version.Version) ReceiveKeys {
+    return initKeysOf(ReceiveKeys, suite, expandMaterial(secret, hp, suite, wire_version));
 }
 
 fn nonceFromIv(iv: [nonce_length]u8, pn: u64) [nonce_length]u8 {
@@ -316,7 +278,7 @@ fn maskImpl(keys: anytype, sample: [sample_length]u8) [mask_length]u8 {
             if (comptime builtin.cpu.arch == .aarch64 and builtin.cpu.has(.aarch64, .aes)) {
                 const Vec = @Vector(2, u64);
                 var state: Vec = @bitCast(sample);
-                const rks = keys.hp_ctx.key_schedule.round_keys;
+                const rks = keys.hp_ctx.aes128.key_schedule.round_keys;
                 inline for (0..9) |r| {
                     asm volatile (
                         \\ aese %[s].16b, %[rk].16b
@@ -335,9 +297,14 @@ fn maskImpl(keys: anytype, sample: [sample_length]u8) [mask_length]u8 {
                 @memcpy(&out, block[0..mask_length]);
             } else {
                 var block: [16]u8 = undefined;
-                keys.hp_ctx.encrypt(&block, &sample);
+                keys.hp_ctx.aes128.encrypt(&block, &sample);
                 @memcpy(&out, block[0..mask_length]);
             }
+        },
+        .aes_256_gcm => {
+            var block: [16]u8 = undefined;
+            keys.hp_ctx.aes256.encrypt(&block, &sample);
+            @memcpy(&out, block[0..mask_length]);
         },
         .chacha20_poly1305 => {
             // §5.4.4: raw ChaCha20, counter from the first four bytes of the
@@ -1059,9 +1026,6 @@ test "RFC 9369 A.5, a version 2 ChaCha20-Poly1305 short header packet" {
 }
 
 test "RFC 9001 §5.1, a secret of the wrong length is refused, not truncated" {
-    // A SHA-384 suite hands out a 48-byte secret. This package implements the
-    // two SHA-256 suites, so the answer is an error that says so, not the first
-    // 32 bytes of somebody else's secret.
     const sha384_secret: [48]u8 = @splat(0x5a);
     try testing.expectError(
         error.SecretLengthMismatch,
@@ -1072,7 +1036,10 @@ test "RFC 9001 §5.1, a secret of the wrong length is refused, not truncated" {
         deriveKeys(&sha384_secret, .chacha20_poly1305, .v1),
     );
 
-    // And one byte short is the same mistake.
+    const long: [49]u8 = @splat(0);
+    for ([_]usize{ 32, 47, 49 }) |len| {
+        try testing.expectError(error.SecretLengthMismatch, deriveKeys(long[0..len], .aes_256_gcm, .v1));
+    }
     const short: [31]u8 = @splat(0);
     try testing.expectError(error.SecretLengthMismatch, deriveKeys(&short, .aes_128_gcm, .v1));
 }
@@ -1130,10 +1097,12 @@ test "RFC 9001 §6.1 and RFC 9369 §3.3.2, key update rotates key and iv while k
     try testing.expect(!mem.eql(u8, &v1_next_secret, &v2_next_secret));
 }
 
+// RFC 9001 §5.3 and §5.4: the suite selects both payload and header protection.
 test "a sealed packet opens back to what it held" {
-    inline for (.{ .aes_128_gcm, .chacha20_poly1305 }) |suite| {
-        const secret: [secret_length]u8 = @splat(0x2a);
-        const keys = try deriveKeys(&secret, suite, .v1);
+    inline for ([_]Suite{ .aes_128_gcm, .aes_256_gcm, .chacha20_poly1305 }) |suite| {
+        const secret: [suite.secretLength()]u8 = @splat(0x2a);
+        var keys = try deriveKeys(&secret, suite, .v1);
+        defer keys.deinit();
         const payload = "a payload long enough for the sample";
         const pn: u64 = 42;
 

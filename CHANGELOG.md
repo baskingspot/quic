@@ -648,9 +648,8 @@ All notable changes to quic are recorded here. The format follows
   the other receives it and sends back the acknowledgment it owes.
 - The `quic-tls` module: a real TLS 1.3 driver for `Conn.tls`, over
   `baskingspot/tls`'s step core. It is built by default and `-Dno-tls` leaves
-  it out. The client offers AES-128-GCM and, if the TLS policy permits it,
-  ChaCha20-Poly1305. It omits `TLS_AES_256_GCM_SHA384` because `Conn` cannot
-  protect packets with that suite.
+  it out. Both roles support AES-128-GCM and `TLS_AES_256_GCM_SHA384`.
+  They also support ChaCha20-Poly1305 if the TLS policy permits it.
   The driver carries transport parameters both ways (RFC 9001 §8.2), reports
   handshake and application secrets per level, ALPN, and a server's
   confirmation, and maps a peer's TLS alert to its CRYPTO_ERROR code (§20.1 of
@@ -899,8 +898,9 @@ All notable changes to quic are recorded here. The format follows
   whose length does not match the suite, instead of assuming 32 bytes.
 - `protection` seals and opens RFC 9001 §5 packets: Initial keys from the
   connection ID (§5.2), the AEAD nonce (§5.3), and AES or ChaCha20 header
-  protection (§5.4). `protection.Suite` covers AES-128-GCM and
-  ChaCha20-Poly1305; TLS_AES_256_GCM_SHA384 is not wired up yet.
+  protection (§5.4). `protection.Suite.aes_256_gcm` uses 48-byte SHA-384
+  secrets and 32-byte keys. Use `Suite.secretLength()` for the negotiated
+  suite. `protection.secret_length` remains 32 for Initial and SHA-256 secrets.
 - `hkdf.expandLabel` is the TLS 1.3 derivation with the `quic key`, `quic iv`,
   `quic hp`, and `quic ku` labels.
 - `TransportParameters` reads and writes every RFC 9000 §18.2 parameter,

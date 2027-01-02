@@ -6,11 +6,8 @@
 //! (RFC 9001 §5.1 and §6), which is what keeps a packet protection key from
 //! being the same bytes as anything TLS derived from the same secret.
 //!
-//! The hash is SHA-256. That covers TLS_AES_128_GCM_SHA256 and
-//! TLS_CHACHA20_POLY1305_SHA256, which are the two suites this package
-//! implements. TLS_AES_256_GCM_SHA384 is a second instantiation:
-//! `std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384)` already
-//! exists, so adding that suite is plumbing, not a new primitive.
+//! Initial secrets always use SHA-256. TLS_AES_256_GCM_SHA384 uses SHA-384
+//! for Handshake and 1-RTT secrets (RFC 9001 §5.1 and §5.2).
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -19,8 +16,10 @@ const testing = std.testing;
 
 pub const HkdfSha256 = std.crypto.kdf.hkdf.HkdfSha256;
 
-/// A traffic secret for SHA-256 is 32 bytes.
-pub const secret_length = 32;
+pub const HkdfSha384 = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384);
+
+/// The length of an Initial or SHA-256 traffic secret.
+pub const secret_length = HkdfSha256.prk_length;
 
 /// The prefix TLS 1.3 puts in front of every label (RFC 8446 §7.1).
 pub const label_prefix = "tls13 ";
@@ -33,20 +32,26 @@ pub const max_encoded_length = 2 + 1 + label_prefix.len + max_label_length + 1 +
 
 /// HKDF-Expand-Label, with a zero-length context as every QUIC use requires.
 ///
+/// The secret type selects SHA-256 (`[32]u8`) or SHA-384 (`[48]u8`).
 /// `len` is the output length in bytes, which `HkdfLabel.length` carries.
 pub fn expandLabel(
     comptime len: usize,
-    secret: [secret_length]u8,
+    secret: anytype,
     label: []const u8,
     context: []const u8,
 ) [len]u8 {
+    const Hkdf = switch (@TypeOf(secret)) {
+        [secret_length]u8 => HkdfSha256,
+        [HkdfSha384.prk_length]u8 => HkdfSha384,
+        else => @compileError("expected a SHA-256 or SHA-384 traffic secret"),
+    };
     assert(len <= std.math.maxInt(u16));
 
     var info: [max_encoded_length]u8 = undefined;
     const encoded = encodeLabel(&info, @intCast(len), label, context);
 
     var out: [len]u8 = undefined;
-    HkdfSha256.expand(&out, encoded, secret);
+    Hkdf.expand(&out, encoded, secret);
     return out;
 }
 

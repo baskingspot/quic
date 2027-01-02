@@ -87,8 +87,9 @@ const AppKeyState = struct {
     /// True once a packet sent in the current key phase was acknowledged
     /// (RFC 9001 §6.2: required before initiating another key update).
     send_acked: bool,
-    send_secret: [protection.secret_length]u8,
-    receive_secret: [protection.secret_length]u8,
+    // The suite on each direction's keys sets the active length. The tail is zero.
+    send_secret: [protection.max_secret_length]u8,
+    receive_secret: [protection.max_secret_length]u8,
     /// Previous generation receive keys for reordered packets with
     /// `pn < receive_first_pn` (RFC 9001 §6.5) or in-flight packets during a
     /// locally initiated update.
@@ -113,9 +114,7 @@ const AppKeyState = struct {
     fn clear(self: *AppKeyState) void {
         std.crypto.secureZero(u8, &self.send_secret);
         std.crypto.secureZero(u8, &self.receive_secret);
-        if (self.prev_receive_keys) |*prev| {
-            std.crypto.secureZero(u8, mem.asBytes(prev));
-        }
+        if (self.prev_receive_keys) |*prev| prev.deinit();
         self.* = empty;
     }
 };
@@ -1775,6 +1774,28 @@ fn open(self: *Conn, at: Located, plaintext: []u8) Error!Raw {
     };
 }
 
+// RFC 9001 §6.1: advance a copy of the active secret. The receiver commits
+// the copy only after the packet authenticates with the new keys.
+fn nextKeys(
+    keys: anytype,
+    secret: *[protection.max_secret_length]u8,
+    wire_version: packet.Version,
+) @TypeOf(keys.*) {
+    const update = switch (@TypeOf(keys.*)) {
+        protection.SendKeys => protection.updateSendKeys,
+        protection.ReceiveKeys => protection.updateReceiveKeys,
+        else => unreachable,
+    };
+    switch (keys.suite) {
+        inline else => |suite| {
+            const len = comptime suite.secretLength();
+            const active = secret[0..len];
+            active.* = protection.updateSecret(active.*, wire_version);
+            return update(active.*, keys.hp, suite, wire_version);
+        },
+    }
+}
+
 /// Unprotect a 1-RTT short-header packet, handling RFC 9001 §6 key-phase
 /// rotation, reordered previous-phase packets (§6.5), and forged key-phase
 /// flips (§6.3).
@@ -1821,14 +1842,9 @@ fn openShortHeader(
     // receive keys and authenticate before mutating any state, so a forged
     // key-phase bit is discarded with zero state change.
     if (!self.app_keys.has_secrets) return error.AuthenticationFailed;
-    var next_recv_secret = protection.updateSecret(self.app_keys.receive_secret, self.version);
+    var next_recv_secret = self.app_keys.receive_secret;
     defer std.crypto.secureZero(u8, &next_recv_secret);
-    var next_recv_keys = protection.updateReceiveKeys(
-        next_recv_secret,
-        space.receive_keys.hp,
-        space.receive_keys.suite,
-        self.version,
-    );
+    var next_recv_keys = nextKeys(&space.receive_keys, &next_recv_secret, self.version);
     errdefer next_recv_keys.deinit();
 
     const opened = try protection.decryptPayloadWith(&next_recv_keys, bytes, hdr, plaintext);
@@ -1852,14 +1868,9 @@ fn openShortHeader(
     // RFC 9001 §6.2: respond to a peer-initiated key update by rotating send
     // keys immediately so all subsequent outgoing 1-RTT packets use the new
     // key phase.
-    var next_send_secret = protection.updateSecret(self.app_keys.send_secret, self.version);
+    var next_send_secret = self.app_keys.send_secret;
     defer std.crypto.secureZero(u8, &next_send_secret);
-    const next_send_keys = protection.updateSendKeys(
-        next_send_secret,
-        space.send_keys.hp,
-        space.send_keys.suite,
-        self.version,
-    );
+    const next_send_keys = nextKeys(&space.send_keys, &next_send_secret, self.version);
     space.send_keys.deinit();
     space.send_keys = next_send_keys;
     self.app_keys.send_secret = next_send_secret;
@@ -1883,23 +1894,13 @@ pub fn initiateKeyUpdate(self: *Conn) Error!void {
         return error.KeyUpdate;
     }
 
-    var next_send_secret = protection.updateSecret(self.app_keys.send_secret, self.version);
+    var next_send_secret = self.app_keys.send_secret;
     defer std.crypto.secureZero(u8, &next_send_secret);
-    const next_send_keys = protection.updateSendKeys(
-        next_send_secret,
-        space.send_keys.hp,
-        space.send_keys.suite,
-        self.version,
-    );
+    const next_send_keys = nextKeys(&space.send_keys, &next_send_secret, self.version);
 
-    var next_recv_secret = protection.updateSecret(self.app_keys.receive_secret, self.version);
+    var next_recv_secret = self.app_keys.receive_secret;
     defer std.crypto.secureZero(u8, &next_recv_secret);
-    const next_recv_keys = protection.updateReceiveKeys(
-        next_recv_secret,
-        space.receive_keys.hp,
-        space.receive_keys.suite,
-        self.version,
-    );
+    const next_recv_keys = nextKeys(&space.receive_keys, &next_recv_secret, self.version);
 
     space.send_keys.deinit();
     space.send_keys = next_send_keys;
@@ -3036,8 +3037,8 @@ fn installSpace(
             self.app = space;
             self.spaces_installed.app = true;
             self.app_keys = AppKeyState.empty;
-            self.app_keys.send_secret = send_secret[0..protection.secret_length].*;
-            self.app_keys.receive_secret = recv_secret[0..protection.secret_length].*;
+            @memcpy(self.app_keys.send_secret[0..send_secret.len], send_secret);
+            @memcpy(self.app_keys.receive_secret[0..recv_secret.len], recv_secret);
             self.app_keys.has_secrets = true;
         },
     }
@@ -7667,7 +7668,7 @@ test "RFC 9000 §12.3, a Handshake packet opens in the handshake space" {
     try testing.expectEqual(@as(?u64, 0), server.handshake.?.largest_received);
     // Not the Initial space: a server that has processed a Handshake packet has
     // let those keys go (§17.2.2.1).
-    try testing.expectEqual(@as(?Space, null), server.initial);
+    try testing.expect(server.initial == null);
     try testing.expect(server.ackOwed(.handshake));
     try testing.expect(!server.ackOwed(.initial));
 
@@ -8189,7 +8190,7 @@ test "RFC 9001 §4.9.2, a stub driver takes a client from Initial to 1-RTT" {
     const second = (try client.writeHandshake(&payload, &datagram, @intCast(datagram.len), 0)) orelse
         return error.TestUnexpectedResult;
     try testing.expect(client.handshake != null);
-    try testing.expectEqual(@as(?Space, null), client.initial);
+    try testing.expect(client.initial == null);
 
     const at_server_handshake = try server.feed(datagram[0..second], &plaintext, &events, &stream_events, &report, 0);
     try testing.expectEqual(@as(usize, 0), at_server_handshake.frames.len);
@@ -8198,7 +8199,7 @@ test "RFC 9001 §4.9.2, a stub driver takes a client from Initial to 1-RTT" {
     try testing.expectEqualStrings(finished, server_stub.fed[hello.len..server_stub.fed_len]);
     try testing.expect(server.handshakeConfirmed());
     // And the server's Initial keys went when it processed that packet.
-    try testing.expectEqual(@as(?Space, null), server.initial);
+    try testing.expect(server.initial == null);
 
     // The driver has nothing left to send, and 1-RTT traffic flows both ways.
     try testing.expect((try client.writeHandshake(&payload, &datagram, @intCast(datagram.len), 0)) == null);
@@ -8225,7 +8226,7 @@ test "RFC 9001 §4.9.2, a stub driver takes a client from Initial to 1-RTT" {
     const at_done = try client.feed(datagram[0..done], &plaintext, &events, &stream_events, &report, 0);
     try testing.expectEqual(@as(usize, 0), at_done.frames.len);
     try testing.expect(client.handshakeConfirmed());
-    try testing.expectEqual(@as(?Space, null), client.handshake);
+    try testing.expect(client.handshake == null);
     try testing.expect(client.app != null);
     try testing.expectError(error.NoKeys, client.writeFrames(.handshake, "\x01", &datagram, .data(0)));
     _ = try client.writeFrames(.app, &app_payload, &datagram, .data(0));
@@ -8361,7 +8362,7 @@ test "RFC 9000 §7.3, a client refuses an original_destination_connection_id tha
     // TRANSPORT_PARAMETER_ERROR, and nothing from the parameters was adopted.
     try testing.expectError(error.TransportParameter, client.installSpaces());
     try testing.expect(client.peer == null);
-    try testing.expectEqual(@as(?Space, null), client.app);
+    try testing.expect(client.app == null);
 
     // The same bytes with the right name are accepted, so the refusal was the
     // name and not the parameters around it.
@@ -8484,7 +8485,7 @@ test "RFC 9001 §8.2, the 1-RTT space waits for the peer's parameters" {
     // guessed limits is not.
     try testing.expectError(error.TransportParameter, client.installSpaces());
     try testing.expect(client.handshake != null);
-    try testing.expectEqual(@as(?Space, null), client.app);
+    try testing.expect(client.app == null);
     try testing.expect(client.peer == null);
 
     // Once they arrive the same call installs it.
@@ -9271,12 +9272,12 @@ test "RFC 9000 §20.1, a driver failure carries the CRYPTO_ERROR to close with" 
 
 test "RFC 8446 §B.4, a suite a driver reports before it is negotiated is not acted on" {
     const dcid = [_]u8{0x96};
-    const sha384: [48]u8 = @splat(0x44);
+    const sha256: [32]u8 = @splat(0x44);
     // Before ServerHello a client has no negotiated suite, so a real driver's
     // answer here is a placeholder. This one is deliberately a suite the
     // package cannot protect with, and the machine must not refuse a handshake
     // over an answer it has no secret to use (§4.1.3 of RFC 8446).
-    var stub: seam.Stub = .{ .cipher_suite = .aes_256_gcm_sha384 };
+    var stub: seam.Stub = .{ .cipher_suite = .aes_128_ccm_sha256 };
     var client_loss: LossTables = .{};
     var client: Conn = .init(.{
         .role = .client,
@@ -9289,16 +9290,17 @@ test "RFC 8446 §B.4, a suite a driver reports before it is negotiated is not ac
     });
 
     try client.installSpaces();
-    try testing.expectEqual(@as(?Space, null), client.handshake);
-    try testing.expectEqual(@as(?Space, null), client.app);
+    try testing.expect(client.handshake == null);
+    try testing.expect(client.app == null);
 
     // The moment a secret exists, the reported suite is the one that would
     // protect it, and it is still refused by name rather than substituted.
-    stub.handshake_secrets = .{ .client = &sha384, .server = &sha384 };
+    stub.handshake_secrets = .{ .client = &sha256, .server = &sha256 };
     try testing.expectError(error.UnsupportedCipherSuite, client.installSpaces());
 }
 
-test "RFC 8446 §B.4, a suite this package cannot do is refused, never substituted" {
+// RFC 9001 §5.1, §5.2 and §5.4.3: TLS does not select the Initial suite.
+test "TLS_AES_256_GCM_SHA384 installs Handshake keys without a change to Initial keys" {
     const dcid = [_]u8{0x95};
     const sha384: [48]u8 = @splat(0x33);
     var stub: seam.Stub = .{
@@ -9316,15 +9318,16 @@ test "RFC 8446 §B.4, a suite this package cannot do is refused, never substitut
         .transport_parameters = identityParameters(.client, &dcid, &.{0x9b}),
     });
 
-    // The driver says AES-256-GCM, which needs SHA-384 and is not implemented.
-    // The machine refuses by name rather than deriving AES-128-GCM and hoping
-    // the peer notices.
-    try testing.expectError(error.UnsupportedCipherSuite, client.installSpaces());
-    try testing.expectEqual(@as(?Space, null), client.handshake);
-    try testing.expectEqual(@as(?Space, null), client.app);
+    defer client.deinit();
+    try client.installSpaces();
+    try testing.expectEqual(.aes_128_gcm, client.initial.?.send_keys.suite);
+    try testing.expectEqual(.aes_256_gcm, client.handshake.?.send_keys.suite);
+    try testing.expectEqual(.aes_256_gcm, client.handshake.?.receive_keys.suite);
+    try testing.expectEqual(32, client.handshake.?.send_keys.headerKeyBytes().len);
+    try testing.expect(client.app == null);
 }
 
-test "RFC 9001 §5.1, a driver's 48-byte secret is refused rather than truncated" {
+test "RFC 9001 §5.1, a SHA-256 suite rejects a 48-byte secret rather than truncate it" {
     const dcid = [_]u8{0x91};
     const sha384: [48]u8 = @splat(0x33);
     var stub: seam.Stub = .{
@@ -9341,12 +9344,16 @@ test "RFC 9001 §5.1, a driver's 48-byte secret is refused rather than truncated
         .transport_parameters = identityParameters(.client, &dcid, &.{0x9a}),
     });
 
-    // A driver that says AES-128-GCM and hands out a 48-byte secret has told two
-    // different stories; `deriveKeys` refuses the length, so no space is built
-    // from a key schedule that does not belong to it.
+    defer client.deinit();
     try testing.expectError(error.SecretLengthMismatch, client.installSpaces());
-    try testing.expectEqual(@as(?Space, null), client.handshake);
-    try testing.expectEqual(@as(?Space, null), client.app);
+    try testing.expect(client.handshake == null);
+
+    // Wrong length in the opposite direction, after the send keys succeed.
+    stub.cipher_suite = .aes_256_gcm_sha384;
+    stub.handshake_secrets.?.server = sha384[0..32];
+    try testing.expectError(error.SecretLengthMismatch, client.installSpaces());
+    try testing.expect(client.handshake == null);
+    try testing.expect(client.app == null);
 }
 
 test "an endpoint with no driver has no handshake to write" {
@@ -12081,7 +12088,7 @@ test "RFC 9001 §4.1.1, a coalesced 1-RTT packet opens once the Finished is fed"
     try testing.expect(!server.handshakeConfirmed());
     // Not yet: nothing has told this endpoint that the handshake's last message
     // arrived, so there is no 1-RTT space to read with.
-    try testing.expectEqual(@as(?Space, null), server.app);
+    try testing.expect(server.app == null);
 
     // The client's Finished and its first 1-RTT packet in one datagram, which
     // §12.2 of RFC 9000 allows and §4.1.1 of RFC 9001 lets it send.
@@ -14174,16 +14181,25 @@ test "RFC 9000 §13.2, writeFlowControl bounds piggybacked ACK by output buffer 
 }
 
 test "RFC 9001 §6, 1-RTT key update rotates phases, handles reordered packets, and resists forged flips" {
+    try expectKeyUpdate(.aes_128_gcm_sha256);
+    try expectKeyUpdate(.aes_256_gcm_sha384);
+    try expectKeyUpdate(.chacha20_poly1305_sha256);
+}
+
+fn expectKeyUpdate(comptime suite: seam.Suite) !void {
     const dcid = [_]u8{ 0x11, 0x22, 0x33, 0x44 };
     const scid = [_]u8{ 0x55, 0x66, 0x77, 0x88 };
-    const app_client: [protection.secret_length]u8 = @splat(0x31);
-    const app_server: [protection.secret_length]u8 = @splat(0x42);
+    const len = comptime (suite.protectionSuite() catch unreachable).secretLength();
+    const app_client: [len]u8 = @splat(0x31);
+    const app_server: [len]u8 = @splat(0x42);
 
     var client_stub: seam.Stub = .{
+        .cipher_suite = suite,
         .app_secrets = .{ .client = &app_client, .server = &app_server },
         .peer_parameters = identityParameters(.server, &dcid, &scid),
     };
     var server_stub: seam.Stub = .{
+        .cipher_suite = suite,
         .app_secrets = .{ .client = &app_client, .server = &app_server },
         .confirmed = true,
         .peer_parameters = identityParameters(.client, &dcid, &dcid),
@@ -14216,6 +14232,8 @@ test "RFC 9001 §6, 1-RTT key update rotates phases, handles reordered packets, 
         .stream_slots = &server_slots,
         .streams = &server_streams,
     });
+    defer client.deinit();
+    defer server.deinit();
     try client.installSpaces();
     try server.installSpaces();
     // Confirm the client handshake via HANDSHAKE_DONE (§4.1.2).
@@ -14240,13 +14258,14 @@ test "RFC 9001 §6, 1-RTT key update rotates phases, handles reordered packets, 
         try testing.expect(!client.app_keys.key_phase);
 
         // Build an authenticated phase-1 packet before client confirmation.
-        const next_secret = protection.updateSecret(server.app_keys.send_secret, .v1);
-        const next_keys = protection.updateKeys(
+        const next_secret = protection.updateSecret(app_server, .v1);
+        var next_keys = protection.updateKeys(
             next_secret,
             server.app.?.send_keys.hp,
             server.app.?.send_keys.suite,
             .v1,
         );
+        defer next_keys.deinit();
         var premature: [128]u8 = undefined;
         var w: Writer = .init(&premature);
         const pn_off = (try packet.writeShort(&w, .{
@@ -14284,6 +14303,10 @@ test "RFC 9001 §6, 1-RTT key update rotates phases, handles reordered packets, 
     const s1 = try server.writeFrames(.app, &pings(1), &buf, .data(0));
     _ = try client.feed(buf[0..s1], &plaintext, &frames_buf, &stream_events, &report, 0);
     try testing.expect(client.app_keys.key_phase);
+    const next_client = protection.updateSecret(app_client, .v1);
+    const next_server = protection.updateSecret(app_server, .v1);
+    try testing.expectEqualSlices(u8, &next_client, client.app_keys.send_secret[0..len]);
+    try testing.expectEqualSlices(u8, &next_server, client.app_keys.receive_secret[0..len]);
 
     // Delayed phase-0 packet still opens using prev_receive_keys without
     // rolling back client.app_keys.key_phase (§6.5).
@@ -14315,8 +14338,9 @@ test "RFC 9001 §6, 1-RTT key update rotates phases, handles reordered packets, 
     // Discarding `.app` zeroes the retained traffic secrets.
     try client.discard(.app);
     try testing.expect(!client.app_keys.has_secrets);
-    try testing.expectEqualSlices(u8, &@as([protection.secret_length]u8, @splat(0)), &client.app_keys.send_secret);
-    try testing.expectEqualSlices(u8, &@as([protection.secret_length]u8, @splat(0)), &client.app_keys.receive_secret);
+    const cleared: [protection.max_secret_length]u8 = @splat(0);
+    try testing.expectEqualSlices(u8, &cleared, &client.app_keys.send_secret);
+    try testing.expectEqualSlices(u8, &cleared, &client.app_keys.receive_secret);
 }
 
 test "Conn tracks inflight_max_stream_data and sent_stream_overflow across ack, loss, and overflow" {

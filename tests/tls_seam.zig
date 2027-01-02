@@ -85,9 +85,7 @@ fn seamSuite(suite: tls.CipherSuite) quic.handshake.Suite {
     };
 }
 
-// RFC 8446 §B.4 — three suites are wire code points, and the seam names all
-// three. A suite this package cannot protect with is refused by name, never
-// substituted.
+// RFC 8446 §B.4 and RFC 9001 §5.3: each TLS suite selects its own AEAD.
 test "RFC 8446 §B.4: tls's suites satisfy the seam's cipher suite vocabulary" {
     try testing.expectEqual(
         quic.handshake.Suite.aes_128_gcm_sha256,
@@ -110,11 +108,9 @@ test "RFC 8446 §B.4: tls's suites satisfy the seam's cipher suite vocabulary" {
         quic.protection.Suite.chacha20_poly1305,
         try seamSuite(.chacha20_poly1305_sha256).protectionSuite(),
     );
-    // RFC 8446 §B.4 — TLS_AES_256_GCM_SHA384 needs SHA-384, which this package
-    // does not implement. The refusal is the answer, not a quiet downgrade.
-    try testing.expectError(
-        error.UnsupportedCipherSuite,
-        seamSuite(.aes_256_gcm_sha384).protectionSuite(),
+    try testing.expectEqual(
+        quic.protection.Suite.aes_256_gcm,
+        try seamSuite(.aes_256_gcm_sha384).protectionSuite(),
     );
 }
 

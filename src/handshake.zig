@@ -79,12 +79,9 @@ pub const Suite = enum {
     pub fn protectionSuite(self: Suite) Error!protection.Suite {
         return switch (self) {
             .aes_128_gcm_sha256 => .aes_128_gcm,
+            .aes_256_gcm_sha384 => .aes_256_gcm,
             .chacha20_poly1305_sha256 => .chacha20_poly1305,
-            // Named so a driver can report them and be refused. AES-256-GCM
-            // needs SHA-384 for the key schedule, and the CCM suites are not
-            // implemented at all; neither is a default this package may quietly
-            // replace.
-            .aes_256_gcm_sha384, .aes_128_ccm_sha256, .aes_128_ccm_8_sha256 => error.UnsupportedCipherSuite,
+            .aes_128_ccm_sha256, .aes_128_ccm_8_sha256 => error.UnsupportedCipherSuite,
         };
     }
 };
@@ -93,9 +90,7 @@ pub const Suite = enum {
 /// machine picks by its own role, exactly as it does for the Initial keys.
 pub const Secrets = struct {
     /// 32 bytes for a SHA-256 suite, 48 for SHA-384.
-    /// `protection.deriveKeys` refuses a length it cannot use rather than
-    /// truncating it, so a driver that reports a suite this package cannot do
-    /// gets a named error instead of a broken handshake.
+    /// `protection.deriveKeys` rejects a mismatch with `error.SecretLengthMismatch`.
     client: []const u8,
     server: []const u8,
 };
@@ -362,11 +357,12 @@ test "the seam binds a driver's context and passes levels through" {
 
 test "RFC 8446 §B.4, a suite this package cannot do is refused by name" {
     try testing.expectEqual(protection.Suite.aes_128_gcm, try Suite.aes_128_gcm_sha256.protectionSuite());
+    try testing.expectEqual(protection.Suite.aes_256_gcm, try Suite.aes_256_gcm_sha384.protectionSuite());
     try testing.expectEqual(protection.Suite.chacha20_poly1305, try Suite.chacha20_poly1305_sha256.protectionSuite());
 
     // The rest exist in the registry and not in this package. Each is a refusal,
     // never a substitution.
-    inline for (.{ Suite.aes_256_gcm_sha384, Suite.aes_128_ccm_sha256, Suite.aes_128_ccm_8_sha256 }) |suite| {
+    inline for (.{ Suite.aes_128_ccm_sha256, Suite.aes_128_ccm_8_sha256 }) |suite| {
         try testing.expectError(error.UnsupportedCipherSuite, suite.protectionSuite());
     }
 }

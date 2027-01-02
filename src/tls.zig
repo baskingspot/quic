@@ -50,7 +50,7 @@ const core = tls.handshake_core;
 
 /// RFC 9001 §5.3: TLS chooses the AEAD for QUIC packets. Keep the backend's
 /// preference order, but omit suites that `Conn` cannot install.
-const client_cipher_suites = blk: {
+const cipher_suites = blk: {
     const allowed = tls.capabilities.cipher_suites;
     var suites: [allowed.len]tls.CipherSuite = undefined;
     var count: u32 = 0;
@@ -782,7 +782,7 @@ pub const Tls = struct {
                     .now_sec = 0,
                     .random = .init(random),
                     .alpn_protocols = client_config.alpn,
-                    .cipher_suites = &client_cipher_suites,
+                    .cipher_suites = &cipher_suites,
                     .hybrid = client_config.hybrid,
                     .advertised_groups = client_config.advertised_groups,
                     .key_share_groups = client_config.key_share_groups,
@@ -794,7 +794,7 @@ pub const Tls = struct {
                 client.useLeafKeyStorage(storage.leaf_key);
                 client.receiveExtensions(&allowed_extensions, self.extension_sink.items);
                 client.offerAlpn(client_config.alpn);
-                client.cipher_suites = &client_cipher_suites;
+                client.cipher_suites = &cipher_suites;
                 client.hybrid = client_config.hybrid;
                 client.advertised_groups = client_config.advertised_groups;
                 client.key_share_groups = client_config.key_share_groups;
@@ -1237,7 +1237,7 @@ pub const Tls = struct {
 
     fn composeServerFirst(self: *Tls, server: *core.Server, hello: []const u8) anyerror!void {
         const parsed = try tls.client_hello.parse(hello, .{});
-        const suite = preferredSuite(parsed.cipher_suites) orelse return error.UnsupportedCipherSuite;
+        const suite = preferredSuite(parsed) orelse return error.UnsupportedCipherSuite;
         try server.provideClientHello(.plaintext, hello, suite);
         // The client's parameters borrow the ClientHello, which is about to be
         // dropped from the reassembly buffer.
@@ -1292,18 +1292,10 @@ fn firstMessage(stream: *const Tls.Stream) ?[]const u8 {
     return stream.buf[0 .. 4 + body];
 }
 
-/// The suite this server picks from the client's list. Both entries are suites
-/// this package can protect packets with, and the order is this package's
-/// preference, not the client's.
-fn preferredSuite(offered: []const u8) ?tls.CipherSuite {
-    const preference = [_]tls.CipherSuite{ .aes_128_gcm_sha256, .chacha20_poly1305_sha256 };
-    for (preference) |suite| {
-        const code: u16 = @backingInt(suite);
-        var index: usize = 0;
-        while (index + 1 < offered.len) : (index += 2) {
-            const candidate = (@as(u16, offered[index]) << 8) | offered[index + 1];
-            if (candidate == code) return suite;
-        }
+/// Both roles use the same TLS policy. The server's order takes precedence.
+fn preferredSuite(hello: tls.client_hello.Parsed) ?tls.CipherSuite {
+    for (cipher_suites) |suite| {
+        if (hello.offersSuite(suite)) return suite;
     }
     return null;
 }
@@ -1399,8 +1391,8 @@ test "RFC 9001 §8.2, transport parameters are refused after the first message" 
     try testing.expectError(error.UnexpectedCall, seam_driver.setTransportParameters("too late"));
 }
 
-// RFC 8446 §4.1.2 and Appendix B.4, RFC 9001 §5.3. Our server prefers
-// AES-128-GCM, so a successful loopback can hide an unusable AES-256-GCM offer.
+// RFC 8446 §4.1.2 and Appendix B.4, RFC 9001 §5.3. The default handshake
+// selects AES-128-GCM and cannot test which other suites the client offers.
 test "ClientHello offers only the suites that TLS permits and QUIC can use" {
     var client: Tls = try .init(test_storage.storage(), .{ .client = .{ .policy = .init } }, test_random);
     defer client.deinit();
@@ -1411,9 +1403,9 @@ test "ClientHello offers only the suites that TLS permits and QUIC can use" {
 
     const parsed = try tls.client_hello.parse(hello.bytes, .{});
     const expected: []const u8 = if (tls.capabilities.approved_only)
-        &.{ 0x13, 0x01 }
+        &.{ 0x13, 0x01, 0x13, 0x02 }
     else
-        &.{ 0x13, 0x01, 0x13, 0x03 };
+        &.{ 0x13, 0x01, 0x13, 0x02, 0x13, 0x03 };
     try testing.expectEqualSlices(u8, expected, parsed.cipher_suites);
 }
 
@@ -1421,11 +1413,14 @@ test "RFC 8446 §B.4, the server prefers the suite it can protect with" {
     // aes_128_gcm_sha256 (0x1301) and aes_256_gcm_sha384 (0x1302) offered, and
     // chacha20_poly1305_sha256 (0x1303) too: the first is the server's choice.
     const offered = [_]u8{ 0x13, 0x02, 0x13, 0x03, 0x13, 0x01 };
-    try testing.expectEqual(tls.CipherSuite.aes_128_gcm_sha256, preferredSuite(&offered).?);
+    try testing.expectEqual(tls.CipherSuite.aes_128_gcm_sha256, preferredSuite(.init(&offered)).?);
+    try testing.expectEqual(tls.CipherSuite.aes_256_gcm_sha384, preferredSuite(.init(offered[0..2])).?);
+    const chacha: ?tls.CipherSuite = if (tls.capabilities.approved_only) null else .chacha20_poly1305_sha256;
+    try testing.expectEqual(chacha, preferredSuite(.init(offered[2..4])));
 
     // Only a suite this package cannot protect with: refused by name.
     const ccm = [_]u8{ 0x13, 0x04 };
-    try testing.expect(preferredSuite(&ccm) == null);
+    try testing.expect(preferredSuite(.init(&ccm)) == null);
 }
 
 // -- Storage -----------------------------------------------------------------

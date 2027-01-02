@@ -56,8 +56,8 @@ record layer:
 2. `next() -> ?Message { level, bytes }` — handshake bytes to put in CRYPTO
    frames at that level, drained until null.
 3. `secrets(level) -> ?Secrets { client, server }` — 32-byte traffic secrets
-   (48 for SHA-384 suites, which `protection.deriveKeys` already refuses by
-   length). The driver says when they become available.
+   for SHA-256 or 48-byte secrets for SHA-384. The driver says when they
+   become available.
 4. A way to set our `quic_transport_parameters` extension (0x0039) before the
    first flight and to return the peer's bytes when they arrive. QUIC encodes
    them; tls carries them opaquely.

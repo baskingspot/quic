@@ -255,6 +255,15 @@ test "RFC 9001 §4, a client and a server complete a TLS handshake through Conn"
 // handshake (hybrid ML-KEM) with zero `std.Io`, exchange bidirectional stream
 // data, survive a peer-initiated key update, and close via pull-mode pollTransmit.
 test "RFC 9001 §4, two Driver instances complete a real TLS 1.3 handshake without std.Io" {
+    try runDriverHandshake(null);
+}
+
+// RFC 9001 §5.1, §5.3 and §6.1: negotiate 0x1302 without an AES-128 fallback.
+test "TLS_AES_256_GCM_SHA384 protects the handshake, a request and a reply after a key update" {
+    try runDriverHandshake(.aes_256_gcm_sha384);
+}
+
+fn runDriverHandshake(comptime only_suite: ?tls.CipherSuite) !void {
     var der: [server_cert_pem.len]u8 = undefined;
     var chain_slots: [1][]const u8 = undefined;
     const chain = try tls.certificate_chain.CertificateChain.fromPem(
@@ -293,6 +302,8 @@ test "RFC 9001 §4, two Driver instances complete a real TLS 1.3 handshake witho
         .key_share_groups = &pq_groups,
     } }, @splat(0x33));
     defer client_tls.deinit();
+    // Restrict the real ClientHello before the TLS core writes its transcript.
+    if (only_suite) |suite| client_tls.engine.client.cipher_suites = &.{suite};
 
     const server_storage: driver.Buffers = .{
         .slots = &server_slots,
@@ -424,6 +435,9 @@ test "RFC 9001 §4, two Driver instances complete a real TLS 1.3 handshake witho
         .max_streams_uni = 1,
     }, t0, &sc, null);
 
+    defer c_driver.deinit();
+    defer s_driver.deinit();
+
     // Pump handshake datagrams between the two sans-I/O drivers.
     for (0..16) |_| {
         var moved = false;
@@ -442,6 +456,16 @@ test "RFC 9001 §4, two Driver instances complete a real TLS 1.3 handshake witho
     try testing.expectEqual(quic.Driver.Phase.established, s_driver.phase);
     try testing.expectEqual(driver.NamedGroup.x25519_mlkem768, client_tls.negotiatedGroup().?);
     try testing.expectEqual(driver.NamedGroup.x25519_mlkem768, server_tls.negotiatedGroup().?);
+
+    const expected = only_suite orelse .aes_128_gcm_sha256;
+    try testing.expectEqual(expected, client_tls.selectedSuite().?);
+    try testing.expectEqual(expected, server_tls.selectedSuite().?);
+    const secret_len: usize = if (expected == .aes_256_gcm_sha384) 48 else 32;
+    const secrets = (try client_tls.driver().secrets(.app)).?;
+    try testing.expectEqual(secret_len, secrets.client.len);
+    try testing.expectEqual(secret_len, secrets.server.len);
+    try testing.expectEqualSlices(u8, secrets.client, c_conn.app_keys.send_secret[0..secrets.client.len]);
+    try testing.expectEqualSlices(u8, secrets.server, c_conn.app_keys.receive_secret[0..secrets.server.len]);
 
     // Open a stream, send request, server updates keys and replies.
     const ch = try c_driver.tryOpenStream(.bidi);
