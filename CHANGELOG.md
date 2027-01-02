@@ -650,7 +650,10 @@ All notable changes to quic are recorded here. The format follows
   the other receives it and sends back the acknowledgment it owes.
 - The `quic-tls` module: a real TLS 1.3 driver for `Conn.tls`, over
   `baskingspot/tls`'s step core. It is built by default and `-Dno-tls` leaves
-  it out. It carries transport parameters both ways (RFC 9001 §8.2), reports
+  it out. The client offers AES-128-GCM and, if the TLS policy permits it,
+  ChaCha20-Poly1305. It omits `TLS_AES_256_GCM_SHA384` because `Conn` cannot
+  protect packets with that suite.
+  The driver carries transport parameters both ways (RFC 9001 §8.2), reports
   handshake and application secrets per level, ALPN, and a server's
   confirmation, and maps a peer's TLS alert to its CRYPTO_ERROR code (§20.1 of
   RFC 9000). `tests/tls_loopback.zig` runs a full handshake between two `Conn`s

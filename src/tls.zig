@@ -48,6 +48,20 @@ const seam = quic.handshake;
 const tls = @import("tls");
 const core = tls.handshake_core;
 
+/// RFC 9001 §5.3: TLS chooses the AEAD for QUIC packets. Keep the backend's
+/// preference order, but omit suites that `Conn` cannot install.
+const client_cipher_suites = blk: {
+    const allowed = tls.capabilities.cipher_suites;
+    var suites: [allowed.len]tls.CipherSuite = undefined;
+    var count: u32 = 0;
+    for (allowed) |suite| {
+        _ = seamSuite(suite).protectionSuite() catch continue;
+        suites[count] = suite;
+        count += 1;
+    }
+    break :blk suites[0..count].*;
+};
+
 /// The transport parameters extension (RFC 9001 §8.2).
 const transport_parameters_type: u16 = 0x0039;
 
@@ -768,6 +782,7 @@ pub const Tls = struct {
                     .now_sec = 0,
                     .random = .init(random),
                     .alpn_protocols = client_config.alpn,
+                    .cipher_suites = &client_cipher_suites,
                     .hybrid = client_config.hybrid,
                     .advertised_groups = client_config.advertised_groups,
                     .key_share_groups = client_config.key_share_groups,
@@ -779,6 +794,7 @@ pub const Tls = struct {
                 client.useLeafKeyStorage(storage.leaf_key);
                 client.receiveExtensions(&allowed_extensions, self.extension_sink.items);
                 client.offerAlpn(client_config.alpn);
+                client.cipher_suites = &client_cipher_suites;
                 client.hybrid = client_config.hybrid;
                 client.advertised_groups = client_config.advertised_groups;
                 client.key_share_groups = client_config.key_share_groups;
@@ -943,11 +959,7 @@ pub const Tls = struct {
                 .sha384 => |arm| arm.aead,
             },
         };
-        return switch (suite) {
-            .aes_128_gcm_sha256 => .aes_128_gcm_sha256,
-            .chacha20_poly1305_sha256 => .chacha20_poly1305_sha256,
-            .aes_256_gcm_sha384 => .aes_256_gcm_sha384,
-        };
+        return seamSuite(suite);
     }
 
     fn nextMessage(ctx: *anyopaque) seam.Error!?seam.Message {
@@ -1252,6 +1264,14 @@ pub const Tls = struct {
     }
 };
 
+fn seamSuite(suite: tls.CipherSuite) seam.Suite {
+    return switch (suite) {
+        .aes_128_gcm_sha256 => .aes_128_gcm_sha256,
+        .chacha20_poly1305_sha256 => .chacha20_poly1305_sha256,
+        .aes_256_gcm_sha384 => .aes_256_gcm_sha384,
+    };
+}
+
 fn seamLevel(level: tls.level.Level) seam.Level {
     return switch (level) {
         .plaintext => .initial,
@@ -1377,6 +1397,24 @@ test "RFC 9001 §8.2, transport parameters are refused after the first message" 
     // Composing the ClientHello is what puts them on the wire.
     driver.first_composed = true;
     try testing.expectError(error.UnexpectedCall, seam_driver.setTransportParameters("too late"));
+}
+
+// RFC 8446 §4.1.2 and Appendix B.4, RFC 9001 §5.3. Our server prefers
+// AES-128-GCM, so a successful loopback can hide an unusable AES-256-GCM offer.
+test "ClientHello offers only the suites that TLS permits and QUIC can use" {
+    var client: Tls = try .init(test_storage.storage(), .{ .client = .{ .policy = .init } }, test_random);
+    defer client.deinit();
+    const driver = client.driver();
+    try driver.setTransportParameters(&.{ 0x0f, 0x01, 0x01 });
+    const hello = (try driver.next()) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(.initial, hello.level);
+
+    const parsed = try tls.client_hello.parse(hello.bytes, .{});
+    const expected: []const u8 = if (tls.capabilities.approved_only)
+        &.{ 0x13, 0x01 }
+    else
+        &.{ 0x13, 0x01, 0x13, 0x03 };
+    try testing.expectEqualSlices(u8, expected, parsed.cipher_suites);
 }
 
 test "RFC 8446 §B.4, the server prefers the suite it can protect with" {
