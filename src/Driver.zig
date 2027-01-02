@@ -529,7 +529,7 @@ failure: Failure,
 conn: *Conn,
 recovery_spaces: [3]*Recovery.Space,
 recovery: RecoveryDriver,
-/// RFC 9002 §7 NewReno congestion controller for this connection.
+/// `Options.congestion` selects the controller for this connection. The default is CUBIC.
 congestion: Congestion,
 /// RFC 9002 §7.7 send pacer smoothing congestion-controlled bursts.
 pacer: Pacer,

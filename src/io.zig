@@ -28,10 +28,10 @@
 //! loaded. The machine in `quic` stays crypto-free; this module is where it
 //! meets TLS.
 //!
-//! What it does not do yet, by name: congestion control (it sends what the
-//! peer's flow control allows), the server side of Version Negotiation and Retry
-//! (a client handles both, a server answers neither), connection migration,
-//! PATH_CHALLENGE, NEW_TOKEN, and new connection IDs (all dropped).
+//! `quic.Driver` uses CUBIC congestion control by default. The congestion
+//! window and the peer's flow control can limit throughput below the caps
+//! that `SizingLimits.stream_ring` and `SizingLimits.sent_packets` impose.
+//! A client handles Version Negotiation and Retry packets. A server sends neither.
 //!
 //! §8.1's anti-amplification limit is enforced here rather than in the machine:
 //! `Conn.amplificationBudget` reports what a server may send before the peer's
@@ -98,13 +98,17 @@ pub const SizingLimits = struct {
     connections: u16 = 1,
     /// The most streams live at once, both directions and both initiators: the
     /// length of the machine's stream table, which `listen` and `connect`
-    /// allocate whole. A stream's buffers are allocated only while it lives.
+    /// allocate whole. The pool supplies buffers for open streams and reserves
+    /// slots for streams the peer can open before the application accepts them.
     streams: u16 = 4,
-    /// Each stream's receive ring and send ring, and so the per-stream window
-    /// this endpoint advertises (§4.1). Acknowledged send bytes free their ring
-    /// storage, so a stream can carry more than this over its life.
+    /// Bytes in each of the two rings per pool slot. The receive ring sets
+    /// the initial window per stream (RFC 9000 §4.1). The send ring holds
+    /// bytes until the peer acknowledges them. At 50 ms per round trip,
+    /// the 4 KiB default caps one stream at about 82 kB/s (4096 / 0.050).
     stream_ring: u32 = 4096,
-    /// Sent packets tracked per packet number space for loss recovery.
+    /// Slots for sent packets per connection in each packet number space.
+    /// All streams share the 1-RTT slots. Even with a larger `stream_ring`,
+    /// the default lets the sender track only 32 such packets at once.
     sent_packets: u16 = 32,
     /// Ack-eliciting 1-RTT packets that trigger an ACK before the delayed-ACK
     /// timer. Larger values cut ACK traffic for bulk receipts.
