@@ -1178,7 +1178,7 @@ pub fn Endpoint(comptime S: type) type {
             var parameters = self.parameters;
             parameters.version_information = .{
                 .chosen = opening.version,
-                .available = if (parameters.version_information) |info| info.available else &deployed_versions,
+                .available = if (self.parameters.version_information) |info| info.available else &deployed_versions,
             };
             parameters.original_destination_connection_id = opening.destination_connection_id;
             parameters.initial_source_connection_id = storage.own_id;
