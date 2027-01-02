@@ -18,11 +18,8 @@ All notable changes to quic are recorded here. The format follows
   transmit. The default remains copying the peer's code (RFC 9000 §3.5).
   A mapped code above `varint.max` fails with `error.Overflow` before the
   send half changes.
-- `quic-io` now sends the `version_information` transport parameter
-  (RFC 9368 §3, required by RFC 9369 §4 for version 2 endpoints) with the
-  connection's version as both Chosen Version and the sole Available Version.
-  The server takes the version from the client's first Initial, and
-  `Endpoint.Connect.version` selects the client's version (default version 1).
+- `quic-io` servers send stateless Version Negotiation replies for unsupported versions in long headers on datagrams of at least 1200 bytes (RFC 9000 §6.1).
+- `quic-io` sends `version_information` (RFC 9368 §3). Servers report v1 and v2 as fully deployed by default. Clients advertise only `Endpoint.Connect.version` (default v1).
 - Bound the sender task's work per turn in `quic-io`: `Core.turn` and
   `flushDirect` stop after 64 datagrams and yield the reactor, so a large sent
   table or congestion window cannot let one fiber encrypt and send a
@@ -421,10 +418,8 @@ All notable changes to quic are recorded here. The format follows
   version is how §2.3 disables a switch this machine does not make.
 - `Conn.Config.version_negotiated` says a client attempt follows a Version
   Negotiation packet, which is when §4 turns a missing `version_information`
-  and an empty Available Versions list into connection errors. `quic-io` still
-  starts every client attempt in version 1, sends no `version_information` of
-  its own, and ends an attempt on a Version Negotiation packet; a caller
-  driving `Conn` reads `.negotiate` and starts a new connection with that
+  and an empty Available Versions list into connection errors. A caller that
+  drives `Conn` reads `.negotiate` and starts a new connection with that
   `Config.version`.
 - QUIC version 2 (RFC 9369): `packet.Version.v2` is `0x6b3343cf`, with its own
   Initial salt, its own HKDF labels, its own Retry integrity key and nonce, and
@@ -433,7 +428,7 @@ All notable changes to quic are recorded here. The format follows
   `Conn.Opening` carries the one the client's first Initial named, and the
   default is version 1, whose bytes are unchanged. A server built from
   `Conn.Opening` therefore answers a version 2 first flight in version 2;
-  `quic-io` clients still start in version 1.
+  `quic-io` clients default to version 1.
 - `protection.initialSecrets`, `protection.deriveKeys`, and
   `connection_setup.Retry.integrityTag` take the `Version` they are for, and
   `Retry.validate` takes the Retry's version. The version 1 constants moved from

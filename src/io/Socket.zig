@@ -36,6 +36,18 @@ const Socket = @This();
 /// is checked against it where the endpoint is built.
 pub const max_connections = 64;
 
+/// RFC 9368 §5: this listener accepts and offers the same versions. A server
+/// deployment can report a smaller fully deployed set in its parameters.
+pub const server_versions = [_]quic.packet.Version{ .v1, .v2 };
+
+comptime {
+    for (server_versions) |wire| assert(quic.packet.supportedVersion(wire));
+    // RFC 9000 §§8.1 and 17.2.1: a reply fits after both borrowed IDs in
+    // the request, even with two 255-byte IDs and no excess padding.
+    const max_header = 7 + 2 * 255;
+    assert(2 * max_header + 4 * server_versions.len <= quic.packet.min_initial_datagram);
+}
+
 /// The connection-ID table's hash. Connection IDs are eight random bytes this
 /// endpoint chose, but a client routes on IDs the *server* chose, so the seed
 /// is what stops a peer from picking IDs that collide on purpose.
@@ -73,6 +85,7 @@ pub const Handler = struct {
 /// What the receive task does with one datagram.
 pub const Routed = union(enum) {
     deliver: *Core,
+    negotiate: quic.packet.Invariant,
     accept,
     drop,
     stop,
@@ -231,7 +244,7 @@ pub fn close(self: *Socket, io: Io) void {
 /// Wait for datagrams and hand each one to its connection.
 fn receiveTask(self: *Socket) Io.Cancelable!void {
     while (true) {
-        // The only wait without the mutex: the sender works meanwhile.
+        // Neither receive nor a stateless reply blocks the sender.
         const message = self.socket.receive(self.io, self.storage.datagram_in) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => |e| {
@@ -241,11 +254,13 @@ fn receiveTask(self: *Socket) Io.Cancelable!void {
             },
         };
         var wakes: Core.PendingWakes = Core.PendingWakes.empty;
+        var reply: []const u8 = &.{};
         {
             try self.mutex.lock(self.io);
             defer self.mutex.unlock(self.io);
             switch (self.route(&message.from, message.data)) {
                 .deliver => |connection| connection.onDatagramFromDeferred(&message.from, message.data, &wakes),
+                .negotiate => |*header| reply = versionReply(message.data, header),
                 .accept => if (self.handler) |handler| handler.accept(handler.context, &message.from, message.data),
                 .drop => {},
                 .stop => return,
@@ -256,7 +271,23 @@ fn receiveTask(self: *Socket) Io.Cancelable!void {
             }
         }
         wakes.flush(self);
+        if (reply.len != 0) {
+            // A failed stateless reply belongs to no connection (§6.1).
+            self.socket.send(self.io, &message.from, reply) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => {},
+            };
+        }
     }
+}
+
+/// RFC 9000 §17.2.1: use the receiver's buffer past the IDs, not the
+/// sender's shared output. The bound above covers both header lengths.
+fn versionReply(data: []u8, header: *const quic.packet.Invariant) []const u8 {
+    assert(data.len >= quic.packet.min_initial_datagram);
+    var writer: quic.Writer = .init(data[header.rest_offset..]);
+    quic.connection_setup.VersionNegotiation.write(&writer, header, &server_versions) catch unreachable;
+    return writer.written();
 }
 
 /// Tell every live connection about a socket failure.
@@ -335,6 +366,16 @@ pub fn unregister(self: *Socket, connection: *Core) void {
 /// keys: eight bytes after the first byte of a short header, or after the
 /// version and its length byte in a long one.
 fn route(self: *Socket, from: *const Io.net.IpAddress, data: []const u8) Routed {
+    // RFC 9000 §§5.2.2 and 6.1: unknown versions have no v1 type bits,
+    // fixed-bit rule or 20-byte ID limit. Only the invariant header applies.
+    if (self.allow_accept and data.len != 0 and data[0] & 0x80 != 0) {
+        const header = quic.packet.parseInvariant(data) catch return .drop;
+        if (header.version == .negotiation) return .drop;
+        if (std.mem.findScalar(quic.packet.Version, &server_versions, header.version) == null) {
+            if (data.len < quic.packet.min_initial_datagram) return .drop;
+            return .{ .negotiate = header };
+        }
+    }
     if (self.destinationId(data)) |id| {
         if (self.routes.get(keyOf(id))) |connection| {
             if (connection.phase == .closed) return .drop;
@@ -499,12 +540,45 @@ test "a connection ID is keyed by its bytes, low first, zero-padded" {
     try testing.expectEqual(@as(u64, 0), keyOf(&.{}));
 }
 
+// RFC 9000 §§5.2.2 and 6.1: inspect the version before the type or route.
+test "only a server negotiates an unsupported version, even with a full pool" {
+    const testing = std.testing;
+    const from: Io.net.IpAddress = .{ .ip4 = .loopback(12345) };
+    var data: [Conn.min_initial_datagram]u8 = @splat(0);
+    data[0..6].* = .{ 0xc3, 0xfa, 0xfa, 0xfa, 0xfa, 8 };
+    var socket: Socket = undefined;
+    socket.id_len = 8;
+    socket.routes = .initContext(.{ .seed = 0 });
+    socket.capacity = 1;
+    socket.live = 0;
+    var cores: [1]Core = undefined;
+    socket.connections = &cores;
+    const core = &cores[0];
+    core.phase = .established;
+    core.peer = from;
+    core.initial_id = data[6..14];
+    socket.register(core, core.initial_id);
+
+    socket.allow_accept = false;
+    try testing.expect(socket.route(&from, &data) != .negotiate);
+    socket.allow_accept = true;
+    try testing.expect(socket.route(&from, &data) == .negotiate);
+    try testing.expect(socket.route(&from, data[0 .. data.len - 1]) == .drop);
+    try testing.expect(socket.route(&from, data[0..10]) == .drop);
+    data[1..5].* = @splat(0);
+    try testing.expect(socket.route(&from, &data) == .drop);
+    data[4] = 1;
+    try testing.expect(socket.route(&from, &data).deliver == core);
+    data[0] = 0x40;
+    try testing.expect(socket.route(&from, &data) != .negotiate);
+}
+
 test "a client refuses an unknown Initial, and a duplicate reaches its first core" {
     const testing = std.testing;
     const from: Io.net.IpAddress = .{ .ip4 = .loopback(12345) };
     var data: [Conn.min_initial_datagram]u8 = @splat(0);
     data[0] = 0xc3;
-    data[1] = 1;
+    data[4] = 1;
     data[5] = 8;
     for (data[6..14], 0..) |*byte, index| byte.* = @intCast(index + 1);
 
@@ -552,7 +626,7 @@ test "a first Initial with the QUIC bit clear is still an Initial" {
     const from: Io.net.IpAddress = .{ .ip4 = .loopback(9) };
     var data: [Conn.min_initial_datagram]u8 = @splat(0);
     data[0] = 0x83; // long header, QUIC bit clear, type Initial
-    data[1] = 1;
+    data[4] = 1;
     data[5] = 8;
     for (data[6..14], 0..) |*byte, index| byte.* = @intCast(index + 1);
 
@@ -578,12 +652,12 @@ test "two connections share a socket, a duplicate reaches its own core, and a fu
     // tell them apart rather than take the first core that will listen.
     var first: [Conn.min_initial_datagram]u8 = @splat(0);
     first[0] = 0xc3;
-    first[1] = 1;
+    first[4] = 1;
     first[5] = 8;
     for (first[6..14], 0..) |*byte, index| byte.* = @intCast(index + 1);
     var second: [Conn.min_initial_datagram]u8 = @splat(0);
     second[0] = 0xc3;
-    second[1] = 1;
+    second[4] = 1;
     second[5] = 8;
     for (second[6..14], 0..) |*byte, index| byte.* = @intCast(index + 0x41);
 
